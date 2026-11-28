@@ -6,7 +6,10 @@
 use std::sync::Mutex;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    TokenIntegrityLevel,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -22,9 +25,9 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThre
 
 use crate::typing;
 
-/// What a client is told while the window in front is one the host's keys and clicks do not reach.
-const ADMINISTRATOR_IN_FRONT: &str =
-    "The window in front runs as administrator. Windows passes it no keys or clicks from the host.";
+/// What a client is told while the window in front is one the host's keys and clicks do not reach. Seen on
+/// Windows 11: a click on another program's window is not passed on either while that one is in front.
+const ADMINISTRATOR_IN_FRONT: &str = "The window in front runs as administrator. While it is in front, Windows passes on no keys or clicks from the host.";
 
 /// The evdev codes of the pointer's buttons, left, right, middle, back and forward, as index.html sends them,
 /// and what Windows calls each going down and up, with the extra buttons' numbers.
@@ -89,8 +92,8 @@ fn send(inputs: &[INPUT]) {
     unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
 }
 
-/// Whether the window in front belongs to a program that runs as administrator while the host does not:
-/// Windows passes such a window nothing of what the host sends.
+/// Whether the window in front belongs to a program that Windows trusts more than the host, as one that runs
+/// as administrator: Windows passes such a window nothing of what the host sends.
 fn administrator_in_front() -> bool {
     let mut process = 0;
     let window = unsafe { GetForegroundWindow() };
@@ -98,25 +101,31 @@ fn administrator_in_front() -> bool {
         return false;
     }
     // A program that does not even let the host ask is above it as well.
-    let above = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) }.map_or(true, |process| {
-        let above = elevated(process);
+    let front = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) }.map_or(u32::MAX, |process| {
+        let front = integrity(process);
         let _ = unsafe { CloseHandle(process) };
-        above
+        front
     });
-    above && !elevated(unsafe { GetCurrentProcess() })
+    front > integrity(unsafe { GetCurrentProcess() })
 }
 
-/// Whether `process` runs as administrator. One that does not show its token is taken to.
-fn elevated(process: HANDLE) -> bool {
-    let (mut token, mut elevation, mut size) = (HANDLE::default(), TOKEN_ELEVATION::default(), 0);
+/// How far Windows trusts `process`: its integrity level, a number that is higher for a program that runs as
+/// administrator than for others. One that does not show it counts as trusted most.
+fn integrity(process: HANDLE) -> u32 {
+    // The level comes as the last number of a security identifier, which follows its label in the buffer.
+    let (mut token, mut label, mut size) = (HANDLE::default(), [0u64; 16], 0);
     unsafe {
         if OpenProcessToken(process, TOKEN_QUERY, &mut token).is_err() {
-            return true;
+            return u32::MAX;
         }
-        let length = size_of::<TOKEN_ELEVATION>() as u32;
-        let asked = GetTokenInformation(token, TokenElevation, Some((&raw mut elevation).cast()), length, &mut size);
+        let (buffer, length) = (label.as_mut_ptr().cast(), size_of_val(&label) as u32);
+        let asked = GetTokenInformation(token, TokenIntegrityLevel, Some(buffer), length, &mut size);
         let _ = CloseHandle(token);
-        asked.is_err() || elevation.TokenIsElevated != 0
+        if asked.is_err() {
+            return u32::MAX;
+        }
+        let identifier = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        *GetSidSubAuthority(identifier, u32::from(*GetSidSubAuthorityCount(identifier)) - 1)
     }
 }
 
