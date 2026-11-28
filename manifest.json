@@ -1,6 +1,5 @@
 {
   "name": "Remote Desktop",
-  "short_name": "Remote",
   "id": "/",
   "start_url": "/",
   "scope": "/",

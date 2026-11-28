@@ -165,7 +165,7 @@ pub fn served_manifest(port: u16) -> Option<Vec<u8>> {
 /// Whether this version of the host answers on `port` of this machine, and not another program.
 #[cfg(target_os = "macos")]
 pub fn serves(port: u16) -> bool {
-    served_manifest(port).is_some_and(|manifest| manifest == server::MANIFEST)
+    served_manifest(port) == server::served(server::MANIFEST_PATH).map(|(_, manifest)| manifest)
 }
 
 /// Runs a command that has to succeed, or else ends with what went wrong.

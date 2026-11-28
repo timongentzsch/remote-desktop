@@ -16,7 +16,10 @@ use crate::{certificate, fail, quic, session, update, ws};
 
 /// The client's manifest, which is also what tells this host from another program on its port (install.rs).
 pub const MANIFEST_PATH: &str = "/manifest.json";
-pub const MANIFEST: &[u8] = include_bytes!("../../manifest.json");
+const MANIFEST: &[u8] = include_bytes!("../../manifest.json");
+/// What the page and the manifest call the app. The host writes the machine's name in its place, so that a
+/// tab and an installed app say which machine they are.
+const APP: &str = "Remote Desktop";
 /// The client, compiled into the binary: path, content type, body.
 const PAGES: [(&str, &str, &[u8]); 6] = [
     ("/", "text/html", include_bytes!("../../index.html")),
@@ -30,6 +33,24 @@ const PAGES: [(&str, &str, &[u8]); 6] = [
 /// The typeface does not change from one build to the next as the page does, so a browser may keep it a week.
 const FONT: &str = "font/woff2";
 const FONT_KEEPING: &str = "max-age=604800";
+/// A file of the client as this machine serves it, with its content type: under the machine's name.
+pub fn served(path: &str) -> Option<(&'static str, Vec<u8>)> {
+    let (_, content_type, body) = PAGES.iter().find(|page| page.0 == path)?;
+    let mut body = body.to_vec();
+    if path == "/" || path == MANIFEST_PATH {
+        body = String::from_utf8_lossy(&body).replace(APP, &app_name(&platform::hostname())).into_bytes();
+    }
+    Some((content_type, body))
+}
+
+/// The app's name on a machine called `hostname`: the name's first part, without what would have to be
+/// escaped where it is written, or the app's own where that leaves nothing.
+fn app_name(hostname: &str) -> String {
+    let kept = |letter: &char| letter.is_alphanumeric() || "-_ ".contains(*letter);
+    let name: String = hostname.split('.').next().unwrap_or("").chars().filter(kept).collect();
+    if name.is_empty() { APP.to_owned() } else { name }
+}
+
 /// The most a request's head may take before it is turned away.
 const LONGEST_HEAD: usize = 8192;
 
@@ -200,17 +221,14 @@ fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
         session::run(&connection, host);
         return Ok(());
     }
-    let response = match PAGES.iter().find(|page| page.0 == path) {
-        Some((_, content_type, body)) => {
+    let response = match served(path) {
+        Some((content_type, mut body)) => {
             // The page hides its password field when none is needed.
-            let open = path == "/" && host.password.is_empty();
-            let body = if open {
-                String::from_utf8_lossy(body).replacen("<html ", "<html class=\"open\" ", 1).into_bytes()
-            } else {
-                body.to_vec()
-            };
+            if path == "/" && host.password.is_empty() {
+                body = String::from_utf8_lossy(&body).replacen("<html ", "<html class=\"open\" ", 1).into_bytes();
+            }
             let length = body.len();
-            let keeping = if *content_type == FONT { FONT_KEEPING } else { "no-cache" };
+            let keeping = if content_type == FONT { FONT_KEEPING } else { "no-cache" };
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {length}\r\nCache-Control: {keeping}\r\nConnection: close\r\n\r\n"
             );
@@ -228,7 +246,21 @@ fn empty_response(status: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::on_tailnet;
+    use super::{app_name, on_tailnet, served};
+
+    #[test]
+    fn the_app_has_the_machine_s_name() {
+        assert_eq!(app_name("timon-desktop"), "timon-desktop");
+        assert_eq!(app_name("Timons-MacBook.local"), "Timons-MacBook");
+        assert_eq!(app_name("a\"<b>&c"), "abc");
+        assert_eq!(app_name(""), "Remote Desktop");
+        // Both files name the app, which is where the machine's name goes.
+        let name = app_name(&crate::platform::hostname());
+        let manifest: serde_json::Value = serde_json::from_slice(&served("/manifest.json").unwrap().1).unwrap();
+        assert_eq!(manifest["name"], name);
+        let page = String::from_utf8(served("/").unwrap().1).unwrap();
+        assert!(page.contains(&format!("<title>{name}</title>")));
+    }
 
     #[test]
     fn udp_follows_the_bound_tcp_address() {
