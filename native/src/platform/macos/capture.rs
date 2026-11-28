@@ -9,8 +9,9 @@ use crate::stream::Stream;
 
 const ERROR_SIZE: usize = 256;
 /// Why there is no picture where macOS does not let the host record the screen, as the client's page says it.
+/// macOS tells a running program that it was allowed only once it starts again, hence the second step.
 const NOT_RECORDING: &str = "macOS does not let it record the screen; at the Mac, allow remote-desktop under \
-System Settings, Privacy & Security, Screen & System Audio Recording";
+System Settings, Privacy & Security, Screen & System Audio Recording, then log out and in again";
 
 unsafe extern "C" {
     fn may_record() -> bool;
