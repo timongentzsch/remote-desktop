@@ -92,7 +92,7 @@ impl Host {
             .unwrap_or_else(|_| fail("no password is set; run `remote-desktop password`"))
             .trim_ascii()
             .to_vec();
-        let input = Input::open().unwrap_or_else(|error| fail(&format!("cannot control the desktop: {error}")));
+        let input = Input::open();
         let tls = certificate::configuration().unwrap_or_else(|error| fail(&error));
         let tailnet_only = certificate::tailscale_name().is_some();
         Arc::new(Self {

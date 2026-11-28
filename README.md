@@ -85,6 +85,10 @@ What it sets up:
 | Log | journal | `~/Library/Logs/remote-desktop.log` | with the password |
 | Besides | udev rule for `/dev/uinput`; port in ufw or firewalld, TCP and UDP; system service for the login screen; with `--auto-update`, a path unit and a service that replace the binary as root | asks for Screen & System Audio Recording and Accessibility, again after each new version | firewall rule, with an administrator's consent |
 
+Where the system keeps the host from something, its page says so: a Mac that was not allowed to record the
+screen or to control, a Linux host without `/dev/uinput`, on Windows a window in front that runs as
+administrator. When the picture stops, it says why.
+
 `remote-desktop uninstall` removes all of it but the password and the certificate. Where Linux reserves low
 ports, the binary gets `CAP_NET_BIND_SERVICE` through `setcap`, and with it ignores `LD_LIBRARY_PATH`; a port
 from 1024 on needs neither.

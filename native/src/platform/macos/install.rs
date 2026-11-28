@@ -6,17 +6,18 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use super::input;
 use crate::install::{check_tcp_port, run, run_quietly, serves, write};
 use crate::{NAME, fail};
 
 pub const BINARY: &str = "/usr/local/bin/remote-desktop";
 const LABEL: &str = NAME;
-/// How long the host takes to start where it is allowed, how long `install` waits for the user to allow it, and
-/// how often it looks.
-const STARTING: Duration = Duration::from_secs(2);
-const LONGEST_WAIT: Duration = Duration::from_secs(600);
+/// How long `install` waits for the host to answer, and how often it looks.
+const LONGEST_WAIT: Duration = Duration::from_secs(30);
 const CHECK: Duration = Duration::from_secs(1);
+/// What the user is told once the host runs: macOS asks them, at the Mac, for what it needs.
+const ALLOWING: &str = "It is running. macOS asks at the Mac to allow it under System Settings, Privacy & \
+Security, in both Screen & System Audio Recording and Accessibility. Until both are allowed, its page says which \
+is missing.";
 
 /// Runs the host at login and again whenever it ends; what it says goes to ~/Library/Logs.
 fn agent() -> String {
@@ -104,7 +105,7 @@ pub fn start(_tailnet_only: bool) {
     wait_until_serving();
 }
 
-/// Waits for the host to answer, which it does once macOS lets it record the screen and control the Mac.
+/// Waits for the host to answer, and says what macOS asks for.
 fn wait_until_serving() {
     let port = crate::port();
     let serving = || {
@@ -119,18 +120,14 @@ fn wait_until_serving() {
         true
     };
     let since = Instant::now();
-    std::thread::sleep(STARTING);
-    if !serving() {
-        println!("On the Mac, remote-desktop is {}.", input::WAITING);
-    }
     while !serving() {
         if since.elapsed() > LONGEST_WAIT {
-            println!("Not allowed yet; the host starts by itself once it is.");
+            println!("It does not answer yet; see ~/Library/Logs/remote-desktop.log.");
             return;
         }
         std::thread::sleep(CHECK);
     }
-    println!("It is allowed and running.");
+    println!("{ALLOWING}");
 }
 
 /// Undoes `start`.

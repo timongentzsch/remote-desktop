@@ -55,9 +55,13 @@ struct AbsoluteSetup {
     info: [i32; 6], // value, minimum, maximum, fuzz, flat, resolution
 }
 
+/// What a client is told of a host that may not make its devices.
+const NO_DEVICES: &str =
+    "The host may not use /dev/uinput, so it cannot control its desktop. On the host, run: remote-desktop install";
+
 pub struct Input {
-    keyboard: File,
-    pointer: File,
+    /// The keyboard and the pointer, once the host could make them.
+    devices: OnceLock<[File; 2]>,
     /// Which of `MODIFIERS` are held down, a bit each.
     modifiers: AtomicU8,
     /// What types text into the desktop, once some was to be typed.
@@ -65,23 +69,40 @@ pub struct Input {
 }
 
 impl Input {
-    pub fn open() -> io::Result<Self> {
-        Self::create()
-            .map_err(|error| io::Error::new(error.kind(), format!("{DEVICE}: {error}; run `remote-desktop install`")))
+    /// A host that may not make its devices, as one whose user has no access to the kernel's device, shows
+    /// the desktop without controlling it, says so to its clients (`problems`), and makes them once it may.
+    pub fn open() -> Self {
+        let input = Self { devices: OnceLock::new(), modifiers: AtomicU8::new(0), typist: OnceLock::new() };
+        if let Err(error) = input.make() {
+            warn!("cannot control the desktop: {DEVICE}: {error}; run `remote-desktop install`");
+        }
+        input
     }
 
-    fn create() -> io::Result<Self> {
-        Ok(Self {
-            keyboard: device("Remote desktop keyboard", &(1..KEYS).collect::<Vec<_>>(), &[], &[])?,
-            pointer: device(
+    /// Makes the keyboard and the pointer, unless they are there.
+    fn make(&self) -> io::Result<()> {
+        if self.devices.get().is_none() {
+            let keyboard = device("Remote desktop keyboard", &(1..KEYS).collect::<Vec<_>>(), &[], &[])?;
+            let pointer = device(
                 "Remote desktop pointer",
                 &(BTN_MOUSE..BTN_MOUSE + BUTTONS).collect::<Vec<_>>(),
                 &[REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES],
                 &[ABS_X, ABS_Y],
-            )?,
-            modifiers: AtomicU8::new(0),
-            typist: OnceLock::new(),
-        })
+            )?;
+            let _ = self.devices.set([keyboard, pointer]);
+        }
+        Ok(())
+    }
+
+    /// What keeps the host from controlling the desktop, in words for the client's page.
+    pub fn problems(&self) -> Vec<&'static str> {
+        if self.make().is_ok() { Vec::new() } else { vec![NO_DEVICES] }
+    }
+
+    fn emit(&self, to_pointer: bool, events: &[(u16, u16, i32)]) {
+        if let Some(devices) = self.devices.get() {
+            emit(&devices[usize::from(to_pointer)], events);
+        }
     }
 
     /// Presses or releases a key or, for codes from BTN_MOUSE up, a pointer button.
@@ -93,7 +114,7 @@ impl Input {
                 self.modifiers.fetch_and(!(1 << modifier), Ordering::Relaxed)
             };
         }
-        emit(if code >= BTN_MOUSE { &self.pointer } else { &self.keyboard }, &[(EV_KEY, code, down as i32)]);
+        self.emit(code >= BTN_MOUSE, &[(EV_KEY, code, down as i32)]);
     }
 
     /// Types text (see typing.rs): as it is where the desktop has a way to, and as keys where it has none,
@@ -112,12 +133,12 @@ impl Input {
 
     /// Moves the pointer to a position given in 0..=65535 on each axis.
     pub fn move_to(&self, x: i32, y: i32) {
-        emit(&self.pointer, &[(EV_ABS, ABS_X, x), (EV_ABS, ABS_Y, y)]);
+        self.emit(true, &[(EV_ABS, ABS_X, x), (EV_ABS, ABS_Y, y)]);
     }
 
     /// Scrolls by high-resolution wheel units, 120 per notch.
     pub fn scroll(&self, horizontal: i32, vertical: i32) {
-        emit(&self.pointer, &[(EV_REL, REL_HWHEEL_HI_RES, horizontal), (EV_REL, REL_WHEEL_HI_RES, vertical)]);
+        self.emit(true, &[(EV_REL, REL_HWHEEL_HI_RES, horizontal), (EV_REL, REL_WHEEL_HI_RES, vertical)]);
     }
 }
 

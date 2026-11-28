@@ -26,7 +26,7 @@
   /* What has the focus is marked inside its own edges: in the ground's colour where it is filled white, and
      around it only where it is too small to hold the mark. */
   :focus-visible { outline: 2px solid var(--text); outline-offset: -2px; }
-  .primary:focus-visible, .slow .pill:focus-visible { outline-color: var(--ground); outline-offset: -4px; }
+  .primary:focus-visible, :is(.slow, .view-only) .pill:focus-visible { outline-color: var(--ground); outline-offset: -4px; }
   :is(.option, .steps, .setting) input:focus-visible { outline-offset: 2px; }
 
   /* Connect screen */
@@ -49,11 +49,11 @@
   .option input, .setting input { appearance: none; flex: none; width: 18px; height: 18px; margin: 0; border: 1px solid var(--text); background: var(--ground); cursor: pointer; }
   :is(.option, .setting) input:checked { background: var(--text); box-shadow: inset 0 0 0 4px var(--ground); }
   .option small { display: block; margin-top: 4px; font-size: 12px; color: var(--muted); }
-  .summary { margin: 0; min-height: 1.4em; font-size: 12px; color: var(--muted); text-align: center; }
+  .summary { margin: 0; max-width: 360px; min-height: 1.4em; font-size: 12px; color: var(--muted); text-align: center; }
   .problem { color: var(--text); }
   /* Before connecting, the panel has only its settings, under the login. */
   .connect .panel { flex: none; max-width: 360px; }
-  .connect .panel > :is(.notice, .newer, .stats, .delay, .actions) { display: none; }
+  .connect .panel > :is(.amiss, .notice, .newer, .stats, .delay, .actions) { display: none; }
 
   /* Session */
   canvas { display: none; width: 100%; height: 100%; object-fit: contain; background: var(--ground); cursor: var(--pointer, default); }
@@ -72,7 +72,8 @@
 
   .pill { height: var(--control); padding: 0 var(--inset); display: flex; align-items: center; gap: 10px; border: 1px solid var(--text); background: var(--ground); }
   .dot { width: 8px; height: 8px; background: currentColor; }
-  .slow .pill { background: var(--text); color: var(--ground); font-weight: 500; }
+  /* Filled while something is in the way: a slow link, or a host that shows its desktop but cannot control it. */
+  :is(.slow, .view-only) .pill { background: var(--text); color: var(--ground); font-weight: 500; }
   /* While a session that ended is being taken up again, the pill stays in sight, hollow and dashed. */
   .waiting .pill { translate: none; border-style: dashed; }
   .waiting .dot { box-sizing: border-box; border: 1px solid currentColor; background: none; }
@@ -87,7 +88,9 @@
 
   .panel { width: 100%; max-width: 400px; box-sizing: border-box; display: flex; flex-direction: column; border: 1px solid var(--text); background: var(--ground); }
   .panel > * { border-bottom: 1px solid var(--line); }
-  .notice { display: none; margin: 0; padding: 8px var(--inset); background: var(--text); color: var(--ground); }
+  .amiss, .notice { margin: 0; padding: 8px var(--inset); background: var(--text); color: var(--ground); }
+  .amiss { white-space: pre-line; }  /* each thing the host says on a line of its own */
+  .notice { display: none; }
   .slow .notice { display: block; }
   .newer { margin: 0; padding: 8px var(--inset); color: var(--muted); }
   .stats, .delay { padding: 10px var(--inset) 8px; display: flex; flex-direction: column; gap: 2px; }
@@ -214,6 +217,7 @@
 
 <div class="overlay">
   <form class="panel" id="settings" hidden>
+    <p class="amiss" id="amiss" hidden></p>
     <p class="notice" id="notice"></p>
     <p class="newer" id="newer" hidden></p>
     <div class="stats">
@@ -746,7 +750,8 @@ function showStatistics(frames, parts, received, allowed, heldBack, way) {
   $('notice').textContent = `This connection carries about ${megabits(allowed)} Mbit/s. Moving pictures are softened so the session stays responsive.`;
   // A phone's pill is short enough to leave the trackpad's buttons beside it free.
   const numbers = [`${frames} fps`, `${delay} ms`, ...(TOUCH ? [] : [`${megabits(received)} Mbit/s`]), way];
-  $('pill-text').textContent = slow ? `Slow link / ${megabits(allowed)} Mbit/s` : numbers.join(' / ');
+  const shown = problems.length ? ['View only', ...(TOUCH ? numbers.slice(0, 1) : numbers)] : numbers;
+  $('pill-text').textContent = slow ? `Slow link / ${megabits(allowed)} Mbit/s` : shown.join(' / ');
   for (const [name, value] of Object.entries(parts)) {
     settings.querySelector(`.bar .${name}`).style.setProperty('--weight', Math.max(value, 0.5));
     settings.querySelector(`output.${name}`).textContent = value.toFixed(value < 10 ? 1 : 0);
@@ -775,6 +780,15 @@ addEventListener('focus', () => connected() && offerClipboard());
 // have restarted, or have handed over between the login screen and the desktop behind it.
 const RETRY = 30000, RECONNECT = 1000;  // ms
 let retryUntil = 0, leaving = false;
+// What the host says is wrong with it: what keeps it from controlling its desktop (`problems`, while that is
+// so), and why it does not show its screen (`ended`, until it shows it again). Both stand at the menu's top.
+let problems = [], ended = '';
+function showProblems() {
+  const said = [...problems, ended].filter(Boolean);
+  $('amiss').textContent = said.join('\n');
+  $('amiss').hidden = !said.length;
+  document.body.classList.toggle('view-only', problems.length > 0);
+}
 
 const PING = 100;  // ms between pings
 const STATUS = 50;  // ms between words to the host on how video over UDP fares
@@ -897,6 +911,8 @@ function connect() {
     if (!live) {
       live = true;
       retryUntil = 0;
+      ended = '';
+      showProblems();
       document.body.classList.remove('waiting');
       setConnected(true);
       // Kept in this browser so the next visit only needs a click. Anyone using this browser profile can read it.
@@ -940,6 +956,8 @@ function connect() {
       $('newer').textContent = `Version ${version} is out. ` + (automatic ? 'The host installs it once nobody is connected.' : 'On the host, run: remote-desktop update');
       $('newer').hidden = false;
     },
+    problems(list) { problems = list; showProblems(); },
+    ended(reason) { ended = `The host does not show its screen: ${reason}.`; showProblems(); },
     ping(sent) { roundTrip = performance.now() - sent; },
     stats(encode, send, kbps, heldBack) { host = { encode, send, kbps, heldBack }; },
     clipboard(text) { navigator.clipboard.writeText(clipboard = text).catch(() => {}); },
@@ -987,6 +1005,7 @@ function connect() {
     ws.send(JSON.stringify(hello));
     greeted = true;
     $('newer').hidden = true;  // until this host says so again
+    told.problems([]);
   };
   ws.onmessage = event => {
     received += event.data.byteLength ?? event.data.length;
@@ -1028,10 +1047,13 @@ function connect() {
       return setTimeout(() => ws === socket && !leaving && connect(), RECONNECT);
     }
     retryUntil = 0;
-    // A session that never came to be was refused, unless it was left while a try was still under way.
-    const refused = !live && !leaving;
+    // A session that never came to be was refused, unless it was left while a try was still under way or the
+    // host said why it has no picture to show.
+    const refused = !live && !leaving && !ended;
     if (refused) try { localStorage.removeItem('password'); } catch {}
-    const problem = undecoded ? 'This browser cannot decode the video.' : refused ? 'Could not connect. Is the password right?' : 'Disconnected';
+    const problem = undecoded ? 'This browser cannot decode the video.' : refused ? 'Could not connect. Is the password right?' : ended || 'Disconnected';
+    [problems, ended] = [[], ''];
+    showProblems();
     setConnected(false, problem);
     if (document.fullscreenElement) document.exitFullscreen();
   };

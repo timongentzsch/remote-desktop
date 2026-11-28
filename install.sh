@@ -38,7 +38,7 @@ case $(uname -s) in
         architecture=aarch64-macos
         echo "This is a Mac. The install asks for your password once, to put the program in /usr/local/bin."
         echo "macOS then asks to allow remote-desktop under System Settings, Privacy & Security, in both"
-        echo "Screen & System Audio Recording and Accessibility. Allow both: the install waits until it is."
+        echo "Screen & System Audio Recording and Accessibility. Allow both: until then, its page says which is missing."
         ;;
     Linux)
         case $(uname -r) in

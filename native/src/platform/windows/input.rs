@@ -3,9 +3,13 @@
 //! pointer comes in the range of the box around all screens (see screen.rs), which is the range Windows takes
 //! absolute positions on its virtual desktop in. Text is typed as Unicode characters.
 
-use std::io;
 use std::sync::Mutex;
 
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
     KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
@@ -14,7 +18,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
 };
 
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
 use crate::typing;
+
+/// What a client is told while the window in front is one the host's keys and clicks do not reach.
+const ADMINISTRATOR_IN_FRONT: &str =
+    "The window in front runs as administrator. Windows passes it no keys or clicks from the host.";
 
 /// The evdev codes of the pointer's buttons, left, right, middle, back and forward, as index.html sends them,
 /// and what Windows calls each going down and up, with the extra buttons' numbers.
@@ -79,9 +89,45 @@ fn send(inputs: &[INPUT]) {
     unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
 }
 
+/// Whether the window in front belongs to a program that runs as administrator while the host does not:
+/// Windows passes such a window nothing of what the host sends.
+fn administrator_in_front() -> bool {
+    let mut process = 0;
+    let window = unsafe { GetForegroundWindow() };
+    if window.is_invalid() || unsafe { GetWindowThreadProcessId(window, Some(&mut process)) } == 0 {
+        return false;
+    }
+    // A program that does not even let the host ask is above it as well.
+    let above = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) }.map_or(true, |process| {
+        let above = elevated(process);
+        let _ = unsafe { CloseHandle(process) };
+        above
+    });
+    above && !elevated(unsafe { GetCurrentProcess() })
+}
+
+/// Whether `process` runs as administrator. One that does not show its token is taken to.
+fn elevated(process: HANDLE) -> bool {
+    let (mut token, mut elevation, mut size) = (HANDLE::default(), TOKEN_ELEVATION::default(), 0);
+    unsafe {
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token).is_err() {
+            return true;
+        }
+        let length = size_of::<TOKEN_ELEVATION>() as u32;
+        let asked = GetTokenInformation(token, TokenElevation, Some((&raw mut elevation).cast()), length, &mut size);
+        let _ = CloseHandle(token);
+        asked.is_err() || elevation.TokenIsElevated != 0
+    }
+}
+
 impl Input {
-    pub fn open() -> io::Result<Self> {
-        Ok(Self { held: Mutex::new(0) })
+    pub fn open() -> Self {
+        Self { held: Mutex::new(0) }
+    }
+
+    /// What keeps the host from controlling the desktop, in words for the client's page.
+    pub fn problems(&self) -> Vec<&'static str> {
+        if administrator_in_front() { vec![ADMINISTRATOR_IN_FRONT] } else { Vec::new() }
     }
 
     pub fn key(&self, code: u16, down: bool) {

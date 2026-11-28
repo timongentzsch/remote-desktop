@@ -2,7 +2,6 @@
 //! key codes here; the pointer comes in the range of the box around all screens (see screen.rs).
 
 use std::ffi::c_void;
-use std::io;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -21,7 +20,7 @@ type Event = *mut c_void;
 unsafe extern "C" {
     /// In capture.m.
     fn ask_permissions();
-    fn permitted() -> bool;
+    fn may_control() -> bool;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -44,10 +43,9 @@ const HID_SYSTEM_STATE: i32 = 1;
 const FLAGS_CHANGED: u32 = 12;
 const MOUSE_MOVED: u32 = 5;
 const SCROLL_IN_PIXELS: u32 = 0;
-/// What the user is told while the host waits for its permissions, and how often it looks whether it has them.
-pub const WAITING: &str = "waiting to be allowed under System Settings, Privacy & Security, in both Screen & \
-System Audio Recording and Accessibility";
-const PERMISSION_CHECK: Duration = Duration::from_secs(1);
+/// What a client is told of a host that macOS does not let control the Mac.
+const NOT_CONTROLLING: &str = "macOS does not let the host control this Mac. At the Mac, allow remote-desktop \
+under System Settings, Privacy & Security, Accessibility.";
 /// The field of a mouse event that says which click of a double or triple click it is.
 const CLICK_STATE: u32 = 1;
 /// Presses of the same button closer together than this are one double (or triple) click: macOS's default.
@@ -121,16 +119,16 @@ fn post(event: Event, flags: u64) {
 }
 
 impl Input {
-    /// Waits until the user has let the host record the screen and control the Mac, which macOS asks them.
-    pub fn open() -> io::Result<Self> {
-        if !unsafe { permitted() } {
-            unsafe { ask_permissions() };
-            eprintln!("{}: {WAITING}", crate::NAME);
-            while !unsafe { permitted() } {
-                std::thread::sleep(PERMISSION_CHECK);
-            }
-        }
-        Ok(Self { source: unsafe { CGEventSourceCreate(HID_SYSTEM_STATE) }, held: Mutex::default() })
+    /// Has macOS ask its user, once, to let the host record the screen and control the Mac. The host serves
+    /// meanwhile, and its clients are told what it may not do yet (`problems`, and capture.rs for the screen).
+    pub fn open() -> Self {
+        unsafe { ask_permissions() };
+        Self { source: unsafe { CGEventSourceCreate(HID_SYSTEM_STATE) }, held: Mutex::default() }
+    }
+
+    /// What keeps the host from controlling the Mac, in words for the client's page.
+    pub fn problems(&self) -> Vec<&'static str> {
+        if unsafe { may_control() } { Vec::new() } else { vec![NOT_CONTROLLING] }
     }
 
     pub fn key(&self, code: u16, down: bool) {

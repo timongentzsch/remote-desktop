@@ -8,8 +8,12 @@ use super::virtual_screen::{self, DISPLAY};
 use crate::stream::Stream;
 
 const ERROR_SIZE: usize = 256;
+/// Why there is no picture where macOS does not let the host record the screen, as the client's page says it.
+const NOT_RECORDING: &str = "macOS does not let it record the screen; at the Mac, allow remote-desktop under \
+System Settings, Privacy & Security, Screen & System Audio Recording";
 
 unsafe extern "C" {
+    fn may_record() -> bool;
     fn display_pixels(display: u32, width: *mut usize, height: *mut usize);
     fn capture_start(
         display: u32,
@@ -47,6 +51,9 @@ fn pixels(display: u32) -> (usize, usize) {
 /// Captures the chosen display at its size, until another is chosen, its size changes, or the stream is no longer
 /// wanted.
 pub fn run(stream: &mut Stream) -> Result<(), String> {
+    if !unsafe { may_record() } {
+        return Err(NOT_RECORDING.into());
+    }
     let display = super::display(stream.settings.screen.as_deref())?;
     let size = pixels(display);
     // A display being made has no number or no size yet.

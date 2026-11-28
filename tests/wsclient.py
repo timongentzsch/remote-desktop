@@ -61,6 +61,8 @@ while time.time() - start < seconds:
             print("screens: %s, showing %s" % (json.dumps(names), shown))
         elif kind == "clipboard":
             print("clipboard text from the host: %r" % values[0][:80])
+        elif kind in ("problems", "ended"):
+            print("the host says, %s: %s" % (kind, json.dumps(values[0])))
 flv.close()
 if stats:
     print("host encode ms per frame, sampled each second: " + " ".join("%.1f" % encode for encode in stats))

@@ -13,7 +13,7 @@ use crate::audio::Sound;
 use crate::capture::{Output, Shared};
 use crate::outbox::{Next, Outbox};
 use crate::platform::virtual_screen::VirtualScreen;
-use crate::platform::{self, clipboard};
+use crate::platform::{self, Input, clipboard};
 use crate::quic::Link;
 use crate::rate::{self, Controller, Reading};
 use crate::server::Host;
@@ -116,8 +116,8 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>) {
     let mut threads = vec![
         thread::spawn({
             let (outbox, connection, shared, told) = (outbox.clone(), connection.clone(), shared.clone(), told.clone());
-            let link = link.clone();
-            move || send(&outbox, &connection, &shared, &told, link.as_deref())
+            let (link, host) = (link.clone(), host.clone());
+            move || send(&outbox, &connection, &shared, &told, link.as_deref(), &host.input)
         }),
         thread::spawn({
             let (outbox, shared) = (outbox.clone(), shared.clone());
@@ -142,8 +142,10 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>) {
                         }
                     }
                 });
+                // The client is told why its picture stops, before the session closes.
                 if let Err(reason) = platform::capture(settings, shared, sink) {
                     warn!("capture ended: {reason}");
+                    outbox.push_control(text(&json!(["ended", reason])));
                 }
                 outbox.close();
             }
@@ -272,7 +274,14 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>) {
 /// how well everything gets through, so it also sets the bitrate (see rate.rs), sends the padding that probing
 /// for a higher one takes, and tells the client once a second how the stream is doing. Video goes over the
 /// link while the client can be reached that way, and over the connection otherwise.
-fn send(outbox: &Outbox, connection: &Connection, shared: &Shared, told: &FromClient, link: Option<&Link>) {
+fn send(
+    outbox: &Outbox,
+    connection: &Connection,
+    shared: &Shared,
+    told: &FromClient,
+    link: Option<&Link>,
+    input: &Input,
+) {
     let mut congestion = connection.congestion();
     let mut controller = Controller::new(Instant::now(), told.ceiling.load(Ordering::Relaxed), 0);
     let (mut written, mut patience, mut noise) = (0, LOOK, NOISE_SEED);
@@ -282,6 +291,7 @@ fn send(outbox: &Outbox, connection: &Connection, shared: &Shared, told: &FromCl
     // How many bytes of sound went out since the last report, and the rate that made, in kbit/s.
     let (mut spoken, mut sound) = (0, 0);
     let mut surplus = 0.0; // what a probe offers beyond the rate (see `rate::Verdict`)
+    let mut problems = Vec::new(); // what keeps the host from controlling the desktop, as the client was told last
     loop {
         // On either way the video begins anew: what the other carried last may never have arrived. A page in
         // sight says how much arrived in each ping, a hidden one does not.
@@ -406,6 +416,12 @@ fn send(outbox: &Outbox, connection: &Connection, shared: &Shared, told: &FromCl
             }
             let tenths = |milliseconds: f64| (milliseconds * 10.0).round() / 10.0;
             outbox.push_control(text(&json!(["stats", tenths(encode), tenths(send), verdict.kbps, verdict.held_back])));
+            // A permission can be given or taken while the session runs: the client is told when it changes.
+            let now = input.problems();
+            if now != problems {
+                problems = now;
+                outbox.push_control(text(&json!(["problems", problems])));
+            }
             (reported, frames, sending) = (Instant::now(), 0, Duration::ZERO);
         }
         // Padding waits for room as video does, or it would keep the link full and the video out.

@@ -87,12 +87,12 @@ impl Outbox {
                 && !pending.closed
         };
         let (mut pending, _) = self.changed.wait_timeout_while(self.pending.lock().unwrap(), patience, idle).unwrap();
-        if pending.closed {
-            return Next::Closed;
-        }
         let pending = &mut *pending;
+        // What a session has yet to say as it closes, such as why it does, still goes out.
         let next = if let Some(message) = pending.control.pop_front() {
             Next::Send(message)
+        } else if pending.closed {
+            return Next::Closed;
         } else if let Some(packet) = pending.audio.pop_front() {
             Next::Sound(packet)
         } else if let Some((piece, ready, frame)) = pending.video.take_if(|_| video) {
@@ -128,6 +128,15 @@ mod tests {
     use std::thread;
 
     use super::*;
+
+    #[test]
+    fn what_was_to_be_said_still_goes_out_when_the_outbox_closes() {
+        let outbox = Outbox::default();
+        outbox.push_control(vec![1]);
+        outbox.close();
+        assert_eq!(outbox.next(Duration::ZERO, true), Next::Send(vec![1]));
+        assert_eq!(outbox.next(Duration::ZERO, true), Next::Closed);
+    }
 
     #[test]
     fn outbox_sends_control_before_video_and_holds_one_piece() {

@@ -159,8 +159,13 @@ void ask_permissions(void)
     AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef) @{(__bridge id)kAXTrustedCheckOptionPrompt : @YES});
 }
 
-/* Whether it may do both. */
-bool permitted(void)
+/* Whether it may record the screen, and whether it may control the Mac. */
+bool may_record(void)
 {
-    return CGPreflightScreenCaptureAccess() && AXIsProcessTrusted();
+    return CGPreflightScreenCaptureAccess();
+}
+
+bool may_control(void)
+{
+    return AXIsProcessTrusted();
 }
