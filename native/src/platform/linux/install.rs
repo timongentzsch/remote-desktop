@@ -29,7 +29,7 @@ fn user_unit() -> String {
 Description=Remote desktop host
 
 [Service]
-ExecStart={BINARY}
+ExecStart={BINARY} serve
 Restart=on-failure
 
 [Install]
@@ -130,7 +130,7 @@ fn desktop_entry() -> String {
 [Desktop Entry]
 Type=Application
 Name=Remote Desktop
-Exec={BINARY}
+Exec={BINARY} serve
 NoDisplay=true
 X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1
 "
@@ -224,9 +224,25 @@ fn restart_service(systemctl: impl Fn() -> Command, unit: &str) {
     }
 }
 
-/// What the user is told to run for a change of password or certificate to take effect.
-pub fn restart_command() -> String {
-    if has_systemd() { format!("systemctl --user restart {USER_UNIT}") } else { format!("{NAME} install") }
+/// Starts the host again, which takes up a changed password or certificate.
+pub fn restart() {
+    if has_systemd() {
+        run("systemctl", &["--user", "restart", USER_UNIT]);
+    } else {
+        start_without_systemd();
+    }
+}
+
+/// Linux asks its user to allow nothing that the install has not set up already.
+pub fn guide() {}
+
+/// Starts the host in a session of its own, so that it outlives this terminal; `setsid` leaves once it has
+/// started it.
+fn start_without_systemd() {
+    stop_host();
+    if !run_quietly("setsid", &["--fork", BINARY, "serve"]) {
+        fail(&format!("cannot start {BINARY}"));
+    }
 }
 
 fn unit_path() -> PathBuf {
@@ -237,9 +253,10 @@ fn autostart_path() -> PathBuf {
     config_directory().join("autostart").join(format!("{NAME}.desktop"))
 }
 
-/// Stops a host that was started without systemd: the process whose whole command line is the binary's path.
+/// Stops a host that was started without systemd: the process whose whole command line is the binary's path
+/// and `serve`, or the path alone, as earlier versions started it.
 fn stop_host() {
-    let _ = Command::new("pkill").args(["-x", "-f", BINARY]).status();
+    let _ = Command::new("pkill").args(["-x", "-f", &format!("{BINARY}( serve)?")]).status();
 }
 
 /// Copies this binary into place, grants access to uinput (both through sudo) and starts the host: as a
@@ -265,13 +282,10 @@ pub fn start(tailnet_only: bool) {
 
     write(&desktop_entry_path(), &desktop_entry());
     if has_systemd() {
-        // What earlier versions had start the service goes: the session's target, and from 0.11.4 the
-        // desktop's autostart beside it.
-        run_quietly("systemctl", &["--user", "--quiet", "disable", USER_UNIT]);
-        let _ = fs::remove_file(autostart_path());
         write(&unit_path(), &user_unit());
         run("systemctl", &["--user", "daemon-reload"]);
-        run("systemctl", &["--user", "enable", USER_UNIT]);
+        // Enabled anew, so that a changed [Install] section takes the place of the one before.
+        run("systemctl", &["--user", "--quiet", "reenable", USER_UNIT]);
         run("systemctl", &["--user", "restart", USER_UNIT]);
         install_system_unit(LOGIN_UNIT, &login_unit());
         let updates = update::wanted_path().exists();
@@ -289,11 +303,7 @@ pub fn start(tailnet_only: bool) {
         println!("and the {LOGIN_UNIT} system service for the login screen.");
     } else {
         write(&autostart_path(), &desktop_entry());
-        stop_host();
-        // In a session of its own, so that it outlives this terminal; `setsid` leaves once it has started it.
-        if !run_quietly("setsid", &["--fork", BINARY]) {
-            fail(&format!("cannot start {BINARY}"));
-        }
+        start_without_systemd();
         println!("Installed {BINARY} and started it. From now on it starts with the desktop session, at login.");
     }
 }

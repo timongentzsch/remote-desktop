@@ -7,4 +7,4 @@ xterm -geometry 80x24+100+100 -e sh -c "ls -la /usr/bin | head -20; sleep 100000
 sleep 1
 xdotool mousemove 1000 600
 ./remote-desktop password --none >/dev/null
-exec ./remote-desktop --listen 0.0.0.0:8765
+exec ./remote-desktop serve 0.0.0.0:8765

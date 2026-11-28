@@ -1,23 +1,19 @@
 //! Installing on macOS: the binary in /usr/local/bin and a LaunchAgent that runs it in the user's session from
 //! login on (see ../../install.rs for the rest). macOS asks once for the permissions the host needs.
 
-use std::net::TcpStream;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::install::{check_tcp_port, run, run_quietly, serves, write};
+use crate::install::{check_tcp_port, run, run_quietly, write};
+use crate::status::{self, Mark};
 use crate::{NAME, fail};
 
 pub const BINARY: &str = "/usr/local/bin/remote-desktop";
 const LABEL: &str = NAME;
-/// How long `install` waits for the host to answer, and how often it looks.
-const LONGEST_WAIT: Duration = Duration::from_secs(30);
+/// How often the guide asks the host whether it may control the Mac now.
 const CHECK: Duration = Duration::from_secs(1);
-/// What the user is told once the host runs: macOS asks them, at the Mac, for what it needs.
-const ALLOWING: &str = "It is running. macOS asks at the Mac to allow it under System Settings, Privacy & \
-Security, in both Screen & System Audio Recording and Accessibility. Until both are allowed, its page says which \
-is missing.";
 
 /// Runs the host at login and again whenever it ends; what it says goes to ~/Library/Logs.
 fn agent() -> String {
@@ -28,7 +24,7 @@ fn agent() -> String {
 <plist version="1.0">
 <dict>
     <key>Label</key><string>{LABEL}</string>
-    <key>ProgramArguments</key><array><string>{BINARY}</string></array>
+    <key>ProgramArguments</key><array><string>{BINARY}</string><string>serve</string></array>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
     <key>ProcessType</key><string>Interactive</string>
@@ -55,10 +51,6 @@ fn domain() -> String {
 
 fn service() -> String {
     format!("{}/{LABEL}", domain())
-}
-
-pub fn restart_command() -> String {
-    format!("launchctl kickstart -k {}", service())
 }
 
 pub fn binary() -> PathBuf {
@@ -102,32 +94,51 @@ pub fn start(_tailnet_only: bool) {
     run_quietly("launchctl", &["bootout", &service()]);
     run("launchctl", &["bootstrap", &domain(), &agent_path().to_string_lossy()]);
     println!("Installed {BINARY} and started it; from now on it starts at login.");
-    wait_until_serving();
 }
 
-/// Waits for the host to answer, and says what macOS asks for.
-fn wait_until_serving() {
-    let port = crate::port();
-    let serving = || {
-        if TcpStream::connect(("127.0.0.1", port)).is_err() {
-            return false;
-        }
-        if !serves(port) {
-            fail(&format!(
-                "port {port} is answering but did not serve the remote desktop client. Check for another HTTPS service."
-            ));
-        }
-        true
-    };
-    let since = Instant::now();
-    while !serving() {
-        if since.elapsed() > LONGEST_WAIT {
-            println!("It does not answer yet; see ~/Library/Logs/remote-desktop.log.");
-            return;
-        }
-        std::thread::sleep(CHECK);
+/// The two permissions macOS has its user give at the Mac, one after the other, each checked with the running
+/// host: a command typed in a terminal has the terminal's permissions, not the host's (see status.rs).
+pub fn guide() {
+    if !std::io::stdin().is_terminal() {
+        return; // nobody to guide: the status says what is missing
     }
-    println!("{ALLOWING}");
+    let ask =
+        || status::ask().unwrap_or_else(|| fail("the host stopped answering; see ~/Library/Logs/remote-desktop.log"));
+    if !ask().records {
+        settings("Privacy_ScreenCapture", "Screen & System Audio Recording", "record the screen", 1);
+        // macOS tells a running host only when it starts again.
+        println!("  Then press Enter here.");
+        loop {
+            let _ = std::io::stdin().read_line(&mut String::new());
+            restart();
+            if status::wait().is_some_and(|running| running.records) {
+                break;
+            }
+            println!("  Not yet. Switch on remote-desktop there, then press Enter.");
+        }
+        status::line(Mark::Fine, "Screen", "allowed");
+    }
+    if !ask().problems.is_empty() {
+        settings("Privacy_Accessibility", "Accessibility", "control keyboard and pointer", 2);
+        println!("  Waiting for it… (Ctrl-C to leave it for later)");
+        while !ask().problems.is_empty() {
+            std::thread::sleep(CHECK);
+        }
+        status::line(Mark::Fine, "Control", "allowed");
+    }
+}
+
+/// Opens System Settings at `pane` and says what to switch on there.
+fn settings(pane: &str, name: &str, what: &str, step: u8) {
+    println!("\nPermission {step} of 2: {what}");
+    println!("  System Settings opens at Privacy & Security, {name}.");
+    println!("  Switch on remote-desktop there.");
+    run_quietly("open", &[&format!("x-apple.systempreferences:com.apple.preference.security?{pane}")]);
+}
+
+/// Starts the host again, which takes up a changed password, certificate or permission.
+pub fn restart() {
+    run_quietly("launchctl", &["kickstart", "-k", &service()]);
 }
 
 /// Undoes `start`.
@@ -135,6 +146,7 @@ pub fn stop() {
     run_quietly("launchctl", &["bootout", &service()]);
     let _ = std::fs::remove_file(agent_path());
     run("sudo", &["rm", "-f", BINARY]);
+    println!("macOS keeps its permissions for remote-desktop: remove them under System Settings, Privacy & Security.");
 }
 
 /// The host itself answers only the tailnet where the certificate is Tailscale's: there is no firewall to follow.

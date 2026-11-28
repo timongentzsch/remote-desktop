@@ -5,7 +5,7 @@ sleep 2
 xterm -geometry 120x40+100+100 -e sh -c 'ls -la /usr/bin | head -30; sleep 100' &
 sleep 1
 ./remote-desktop password --none >/dev/null
-(./remote-desktop --listen 127.0.0.1:8765 >/tmp/host.log 2>&1; echo "host exited with status $?" >>/tmp/host.log) &
+(./remote-desktop serve 127.0.0.1:8765 >/tmp/host.log 2>&1; echo "host exited with status $?" >>/tmp/host.log) &
 sleep 2
 frames() { ffprobe -v error -select_streams v -show_entries packet=size -of csv=p=0 $1 | wc -l; }
 move() { for i in $(seq 1 60); do xdotool mousemove $((300 + i * 5)) $((300 + i * 2)); sleep 0.05; done; }

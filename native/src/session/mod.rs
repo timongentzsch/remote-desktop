@@ -291,7 +291,12 @@ fn send(
     // How many bytes of sound went out since the last report, and the rate that made, in kbit/s.
     let (mut spoken, mut sound) = (0, 0);
     let mut surplus = 0.0; // what a probe offers beyond the rate (see `rate::Verdict`)
-    let mut problems = Vec::new(); // what keeps the host from controlling the desktop, as the client was told last
+    // What keeps the host from controlling the desktop, as the client was told last: at once, before a capture
+    // that cannot start ends the session.
+    let mut problems = input.problems();
+    if !problems.is_empty() {
+        outbox.push_control(text(&json!(["problems", problems])));
+    }
     loop {
         // On either way the video begins anew: what the other carried last may never have arrived. A page in
         // sight says how much arrived in each ping, a hidden one does not.

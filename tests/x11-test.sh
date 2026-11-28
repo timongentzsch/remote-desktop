@@ -12,7 +12,7 @@ fi
 sleep 1
 xdotool mousemove 400 300
 ./remote-desktop password --none >/dev/null
-./remote-desktop --listen 127.0.0.1:8765 >/tmp/host.log 2>&1 &
+./remote-desktop serve 127.0.0.1:8765 >/tmp/host.log 2>&1 &
 sleep 2
 ticks() { awk '{ print $14 + $15 }' /proc/$(pidof remote-desktop)/stat; }
 before=$(ticks)

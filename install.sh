@@ -36,9 +36,8 @@ case $(uname -s) in
     Darwin)
         [ "$architecture" = aarch64 ] || fail "on macOS there is a build for Apple Silicon only"
         architecture=aarch64-macos
-        echo "This is a Mac. The install asks for your password once, to put the program in /usr/local/bin."
-        echo "macOS then asks to allow remote-desktop under System Settings, Privacy & Security, in both"
-        echo "Screen & System Audio Recording and Accessibility. Allow both: until then, its page says which is missing."
+        echo "This is a Mac. The install asks for your password once, to put the program in /usr/local/bin,"
+        echo "and then guides you through the two permissions macOS asks for: Screen Recording and Accessibility."
         ;;
     Linux)
         case $(uname -r) in
@@ -79,7 +78,7 @@ curl -fsSL -o "$directory/remote-desktop" "$release/remote-desktop-$architecture
 chmod +x "$directory/remote-desktop"
 
 # Piped into sh, standard input is this script: the password prompt and sudo need the terminal instead.
-# Without one, as over a plain ssh command, only --no-password and passwordless sudo get through.
+# Without one, as over a plain ssh command, no password is set, nothing is guided, and sudo has to need none.
 if (: </dev/tty) 2>/dev/null; then
     "$directory/remote-desktop" install "$@" </dev/tty
 else

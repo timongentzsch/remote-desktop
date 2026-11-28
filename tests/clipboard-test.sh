@@ -13,7 +13,7 @@ exec dbus-run-session -- sh -c '
   fi
   sleep 5
   ./remote-desktop password --none >/dev/null
-  ./remote-desktop --listen 127.0.0.1:8765 >/tmp/host.log 2>&1 &
+  ./remote-desktop serve 127.0.0.1:8765 >/tmp/host.log 2>&1 &
   sleep 2
   (sleep 3; printf "copied on the desktop: äöü" | wl-copy) &
   python3 wsclient.py "{\"password\":\"\"}" 6 /tmp/out.flv "[\"clipboard\", \"from the client: grüße 123\", 0]" | grep "clipboard\|first video"

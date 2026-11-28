@@ -31,13 +31,13 @@ printf 'a-test-password\n' | /tmp/remote-desktop install 2>&1 | sed -n '1,4p'
 sleep 1
 echo "installed: $(ls /usr/local/bin/remote-desktop /etc/udev/rules.d/70-remote-desktop.rules $HOME/.config/autostart/remote-desktop.desktop $HOME/.local/share/applications/remote-desktop.desktop 2>&1 | tr '\n' ' ')"
 echo "unit written: $(ls $HOME/.config/systemd/user/remote-desktop.service 2>/dev/null || echo no)"
-echo "running: $(pgrep -x -f /usr/local/bin/remote-desktop | wc -l) process, session leader: $(ps -o pid=,sid= -p $(pgrep -x -f /usr/local/bin/remote-desktop) | awk '{ print ($1 == $2) ? "yes" : "no" }')"
+echo "running: $(pgrep -x -f "/usr/local/bin/remote-desktop serve" | wc -l) process, session leader: $(ps -o pid=,sid= -p $(pgrep -x -f "/usr/local/bin/remote-desktop serve") | awk '{ print ($1 == $2) ? "yes" : "no" }')"
 echo "page: $(python3 -c "
 import ssl, urllib.request
 print(urllib.request.urlopen('https://localhost/', context=ssl._create_unverified_context()).status)")"
 /usr/local/bin/remote-desktop install >/dev/null || exit 1
 sleep 1
-echo "after installing again: $(pgrep -x -f /usr/local/bin/remote-desktop | wc -l) process"
+echo "after installing again: $(pgrep -x -f "/usr/local/bin/remote-desktop serve" | wc -l) process"
 # Another port, as where another service has 443: the address says it, and installing again keeps it.
 /usr/local/bin/remote-desktop install --port=8765 | grep -o "Open https://[^ ]*" || exit 1
 /usr/local/bin/remote-desktop install >/dev/null || exit 1
@@ -50,4 +50,4 @@ print(urllib.request.urlopen('https://localhost:8765/', context=ssl._create_unve
 /usr/local/bin/remote-desktop password --none | tail -1
 /usr/local/bin/remote-desktop uninstall 2>&1 | tail -1
 sleep 0.5
-echo "after uninstall: $(pgrep -x -f /usr/local/bin/remote-desktop | wc -l) processes; left: $(ls /usr/local/bin/remote-desktop /etc/udev/rules.d/70-remote-desktop.rules $HOME/.config/autostart/remote-desktop.desktop $HOME/.local/share/applications/remote-desktop.desktop 2>/dev/null | wc -l) files; kept: $(ls $HOME/.config/remote-desktop | tr '\n' ' ')"
+echo "after uninstall: $(pgrep -x -f "/usr/local/bin/remote-desktop serve" | wc -l) processes; left: $(ls /usr/local/bin/remote-desktop /etc/udev/rules.d/70-remote-desktop.rules $HOME/.config/autostart/remote-desktop.desktop $HOME/.local/share/applications/remote-desktop.desktop 2>/dev/null | wc -l) files; kept: $(ls $HOME/.config/remote-desktop | tr '\n' ' ')"

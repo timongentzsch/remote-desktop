@@ -7,7 +7,7 @@ WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 sway -c /tmp
 sleep 3
 export WAYLAND_DISPLAY=wayland-1
 ./remote-desktop password --none >/dev/null
-./remote-desktop --listen 127.0.0.1:8765 >/tmp/host.log 2>&1 &
+./remote-desktop serve 127.0.0.1:8765 >/tmp/host.log 2>&1 &
 sleep 2
 grim /tmp/truth.png
 python3 wsclient.py "{\"password\":\"\",\"bitrate\":$1,$3\"fps\":\"60\"}" $2 /tmp/out.flv

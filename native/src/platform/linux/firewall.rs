@@ -11,8 +11,6 @@ use crate::{NAME, port};
 const TAILNET_INTERFACE: &str = "tailscale0";
 const UFW_PROFILE: &str = "/etc/ufw/applications.d/remote-desktop";
 const FIREWALLD_PROFILE: &str = "/etc/firewalld/services/remote-desktop.xml";
-/// The port of versions before 0.10, whose rules for it an install takes away.
-const OLD_PORT: &str = "8765";
 
 #[derive(Clone, Copy)]
 enum Firewall {
@@ -63,11 +61,6 @@ impl Firewall {
                 for rule in [&all[..], &tailnet[..]] {
                     run_quietly("sudo", &[&["ufw", "delete"][..], rule].concat());
                 }
-                for protocol in ["tcp", "udp"] {
-                    let tailnet = ["in", "on", TAILNET_INTERFACE, "to", "any", "port", OLD_PORT, "proto", protocol];
-                    run_quietly("sudo", &["ufw", "delete", "allow", &format!("{OLD_PORT}/{protocol}")]);
-                    run_quietly("sudo", &[&["ufw", "delete", "allow"][..], &tailnet].concat());
-                }
                 if add {
                     write();
                     let rule = if tailnet_only { &tailnet[..] } else { &all[..] };
@@ -83,13 +76,10 @@ impl Firewall {
                 let zones = sudo_output(&["firewall-cmd", "--permanent", "--get-zones"])
                     .unwrap_or_else(|| crate::fail("cannot list firewall zones"));
                 let remove = format!("--remove-service={NAME}");
-                let old = ["tcp", "udp"].map(|protocol| format!("--remove-port={OLD_PORT}/{protocol}"));
                 let tailnet = tailnet_rules();
                 for zone in zones.split_whitespace() {
                     let zone = format!("--zone={zone}");
-                    // One kind of change a call: a service that is not there ends the call before the ports.
                     run_quietly("sudo", &["firewall-cmd", "--permanent", &zone, &remove]);
-                    run_quietly("sudo", &["firewall-cmd", "--permanent", &zone, &old[0], &old[1]]);
                     for rule in &tailnet {
                         run_quietly(
                             "sudo",

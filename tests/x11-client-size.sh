@@ -10,7 +10,7 @@ sleep 3
 state() { echo "$(xrandr | sed -n 's/.*current \([0-9]*\) x \([0-9]*\),.*/\1x\2/p'), $(xrandr | grep -c remote-desktop) modes made"; }
 echo "before: $(state)"
 ./remote-desktop password --none >/dev/null
-./remote-desktop --listen 127.0.0.1:8765 >/tmp/host.log 2>&1 &
+./remote-desktop serve 127.0.0.1:8765 >/tmp/host.log 2>&1 &
 sleep 2
 session() {  # the client's window; prints the screen during the session and after it, and the picture's size
   (sleep 3; echo "during: $(state)") &

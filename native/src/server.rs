@@ -16,6 +16,8 @@ use crate::{certificate, fail, quic, session, update, ws};
 
 /// The client's manifest, which is also what tells this host from another program on its port (install.rs).
 pub const MANIFEST_PATH: &str = "/manifest.json";
+/// Where the host says how it is (`status`).
+pub const STATUS_PATH: &str = "/status";
 const MANIFEST: &[u8] = include_bytes!("../../manifest.json");
 /// What the page and the manifest call the app. The host writes the machine's name in its place, so that a
 /// tab and an installed app say which machine they are.
@@ -83,6 +85,7 @@ pub struct Host {
     pub viewers: Arc<()>,
     /// A newer version than this one, once the host knows of it, and whether it installs itself (see update.rs).
     pub newer: Mutex<Option<(String, bool)>>,
+    started: Instant,
 }
 
 impl Host {
@@ -104,6 +107,7 @@ impl Host {
             udp: OnceLock::new(),
             viewers: Arc::default(),
             newer: Mutex::default(),
+            started: Instant::now(),
         })
     }
 }
@@ -161,7 +165,7 @@ pub fn listen(address: &str) -> (TcpListener, io::Result<UdpSocket>) {
                 thread::sleep(PORT_RETRY)
             }
             Err(error) => {
-                fail(&format!("cannot listen on {address}: {error}. Use --listen ADDRESS to select another port."))
+                fail(&format!("cannot listen on {address}: {error}. Another port: remote-desktop install --port=PORT"))
             }
         }
     }
@@ -189,6 +193,7 @@ pub fn serve((listener, udp): (TcpListener, io::Result<UdpSocket>), host: Arc<Ho
 }
 
 fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
+    let from_here = socket.peer_addr().is_ok_and(|peer| peer.ip().to_canonical().is_loopback());
     let configuration = host.tls.lock().unwrap().clone();
     let connection = Arc::new(Connection::accept(&configuration, socket, LOGIN_PATIENCE)?);
     let (mut head, began) = (Vec::new(), Instant::now());
@@ -221,22 +226,49 @@ fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
         session::run(&connection, host);
         return Ok(());
     }
+    // How the host is, for `remote-desktop` on this machine (see status.rs), and for nobody else.
+    if path == STATUS_PATH && from_here {
+        return connection.write(&ok("application/json", "no-cache", status(host).to_string().as_bytes()));
+    }
     let response = match served(path) {
         Some((content_type, mut body)) => {
-            // The page hides its password field when none is needed.
-            if path == "/" && host.password.is_empty() {
-                body = String::from_utf8_lossy(&body).replacen("<html ", "<html class=\"open\" ", 1).into_bytes();
+            if path == "/" {
+                // The page hides its password field when none is needed, and says before the login when a newer
+                // version is out.
+                let open = if host.password.is_empty() { "class=\"open\" " } else { "" };
+                let newer = host.newer.lock().unwrap().clone().map_or(String::new(), |(version, automatic)| {
+                    format!("data-newer=\"{version}\" data-automatic=\"{automatic}\" ")
+                });
+                body =
+                    String::from_utf8_lossy(&body).replacen("<html ", &format!("<html {open}{newer}"), 1).into_bytes();
             }
-            let length = body.len();
-            let keeping = if content_type == FONT { FONT_KEEPING } else { "no-cache" };
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {length}\r\nCache-Control: {keeping}\r\nConnection: close\r\n\r\n"
-            );
-            [head.as_bytes(), &body[..]].concat()
+            ok(content_type, if content_type == FONT { FONT_KEEPING } else { "no-cache" }, &body)
         }
         None => empty_response("404 Not Found"),
     };
     connection.write(&response)
+}
+
+/// What `remote-desktop` asks the running host: its version, for how long it has run, how many are connected,
+/// whether it may record the screen, what keeps it from controlling the desktop, and a newer version.
+fn status(host: &Host) -> serde_json::Value {
+    serde_json::json!({
+        "version": crate::VERSION,
+        "seconds": host.started.elapsed().as_secs(),
+        "viewers": Arc::strong_count(&host.viewers) - 1,
+        "records": platform::may_record(),
+        "problems": host.input.problems(),
+        "newer": *host.newer.lock().unwrap(),
+    })
+}
+
+/// A response with `body`.
+fn ok(content_type: &str, keeping: &str, body: &[u8]) -> Vec<u8> {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: {keeping}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    [head.as_bytes(), body].concat()
 }
 
 /// A response with nothing in it but its status, such as "404 Not Found".

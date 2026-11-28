@@ -15,6 +15,8 @@
   @font-face { font-family: "JetBrains Mono"; font-weight: 500; font-display: swap; src: url(JetBrainsMono-Medium.woff2) format("woff2"); }
   :root {
     --ground: #000; --text: #fff; --muted: #a6a6a6; --dim: #8c8c8c; --line: #333;
+    /* The two colours besides: a newer version of the host, and a warning about the host. */
+    --newer: #3ddc84; --warn: #ffd60a;
     --mono: "JetBrains Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", monospace;
     --control: 32px; --field: 48px; --key: 40px; --inset: 12px; --edge: 16px;
     color-scheme: dark;
@@ -26,7 +28,7 @@
   /* What has the focus is marked inside its own edges: in the ground's colour where it is filled white, and
      around it only where it is too small to hold the mark. */
   :focus-visible { outline: 2px solid var(--text); outline-offset: -2px; }
-  .primary:focus-visible, :is(.slow, .view-only) .pill:focus-visible { outline-color: var(--ground); outline-offset: -4px; }
+  .primary:focus-visible, .slow .pill:focus-visible { outline-color: var(--ground); outline-offset: -4px; }
   :is(.option, .steps, .setting) input:focus-visible { outline-offset: 2px; }
 
   /* Connect screen */
@@ -49,8 +51,10 @@
   .option input, .setting input { appearance: none; flex: none; width: 18px; height: 18px; margin: 0; border: 1px solid var(--text); background: var(--ground); cursor: pointer; }
   :is(.option, .setting) input:checked { background: var(--text); box-shadow: inset 0 0 0 4px var(--ground); }
   .option small { display: block; margin-top: 4px; font-size: 12px; color: var(--muted); }
-  .summary { margin: 0; max-width: 360px; min-height: 1.4em; font-size: 12px; color: var(--muted); text-align: center; }
+  .summary { margin: 0; max-width: 360px; min-height: 1.4em; font-size: 12px; color: var(--muted); text-align: center; white-space: pre-line; }
   .problem { color: var(--text); }
+  .summary.warning, .warned :is(.amiss, .pill) { color: var(--warn); }
+  .connect .newer { padding: 0; text-align: center; }
   /* Before connecting, the panel has only its settings, under the login. */
   .connect .panel { flex: none; max-width: 360px; }
   .connect .panel > :is(.amiss, .notice, .newer, .stats, .delay, .actions) { display: none; }
@@ -72,8 +76,9 @@
 
   .pill { height: var(--control); padding: 0 var(--inset); display: flex; align-items: center; gap: 10px; border: 1px solid var(--text); background: var(--ground); }
   .dot { width: 8px; height: 8px; background: currentColor; }
-  /* Filled while something is in the way: a slow link, or a host that shows its desktop but cannot control it. */
-  :is(.slow, .view-only) .pill { background: var(--text); color: var(--ground); font-weight: 500; }
+  .slow .pill { background: var(--text); color: var(--ground); font-weight: 500; }
+  .pill .newer { padding: 0; }
+  .touch .pill .newer { display: none; }  /* a phone's pill leaves the trackpad's buttons free; the menu says it */
   /* While a session that ended is being taken up again, the pill stays in sight, hollow and dashed. */
   .waiting .pill { translate: none; border-style: dashed; }
   .waiting .dot { box-sizing: border-box; border: 1px solid currentColor; background: none; }
@@ -88,11 +93,16 @@
 
   .panel { width: 100%; max-width: 400px; box-sizing: border-box; display: flex; flex-direction: column; border: 1px solid var(--text); background: var(--ground); }
   .panel > * { border-bottom: 1px solid var(--line); }
-  .amiss, .notice { margin: 0; padding: 8px var(--inset); background: var(--text); color: var(--ground); }
+  .amiss, .notice { margin: 0; padding: 8px var(--inset); }
   .amiss { white-space: pre-line; }  /* each thing the host says on a line of its own */
-  .notice { display: none; }
+  .amiss::before { content: "! "; font-weight: 500; }
+  .notice { display: none; background: var(--text); color: var(--ground); }
   .slow .notice { display: block; }
-  .newer { margin: 0; padding: 8px var(--inset); color: var(--muted); }
+  /* A warning about the host colours the whole frame, the menu's edges and the pill, never a block inside it. */
+  .warned :is(.panel, .pill), .warned .settings { border-color: var(--warn); }
+  .warned .actions button + button { border-left-color: var(--warn); }
+  .newer { margin: 0; padding: 8px var(--inset); color: var(--newer); }
+  .newer::before { content: "↑ "; }
   .stats, .delay { padding: 10px var(--inset) 8px; display: flex; flex-direction: column; gap: 2px; }
   .now { display: flex; gap: 18px; font-size: 16px; font-weight: 500; white-space: nowrap; }
   .stats small, .says { font-size: 12px; color: var(--muted); }
@@ -213,6 +223,7 @@
     </label>
   </form>
   <p class="summary" id="summary"></p>
+  <p class="newer" id="newer-here" hidden></p>
 </main>
 
 <div class="overlay">
@@ -316,6 +327,7 @@
   <button type="button" class="pill" id="pill">
     <span class="dot" aria-hidden="true"></span>
     <span id="pill-text">Connecting</span>
+    <span class="newer" id="pill-newer" hidden></span>
     <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"><path d="M2 8l4-4 4 4"/></svg>
   </button>
 </div>
@@ -701,7 +713,8 @@ function setConnecting(on) {
   button.textContent = on ? 'Connecting' : 'Connect';
 }
 
-function setConnected(on, problem = '') {
+// `problem` is said under the login, in the warning's colour where it is the host's (`warning`).
+function setConnected(on, problem = '', warning = false) {
   document.body.classList.toggle('connected', on);
   setConnecting(false);
   if (on) {
@@ -720,6 +733,16 @@ function setConnected(on, problem = '') {
   }
   $('summary').textContent = problem;
   $('summary').classList.toggle('problem', !!problem);
+  $('summary').classList.toggle('warning', warning);
+}
+
+// A newer version of the host than the one that runs, and whether that one installs it by itself: in the menu,
+// on the pill and under the login.
+function showNewer(version, automatic) {
+  $('newer').textContent = $('newer-here').textContent =
+    `Version ${version} is out. ` + (automatic ? 'The host installs it once nobody is connected.' : 'On the host, run: remote-desktop update');
+  $('pill-newer').textContent = version;
+  for (const id of ['newer', 'newer-here', 'pill-newer']) $(id).hidden = !version;
 }
 
 // Refreshes the pill and the panel: `frames` drawn in the last second, where the delay went (`parts`, in ms),
@@ -788,6 +811,7 @@ function showProblems() {
   $('amiss').textContent = said.join('\n');
   $('amiss').hidden = !said.length;
   document.body.classList.toggle('view-only', problems.length > 0);
+  document.body.classList.toggle('warned', said.length > 0);
 }
 
 const PING = 100;  // ms between pings
@@ -952,12 +976,9 @@ function connect() {
     size(width, height) { sourceSize = { width, height }; place(); },
     scale(percent) { windowsScale = percent; },
     // A newer version of the host than the one that runs, and whether that one installs it by itself.
-    update(version, automatic) {
-      $('newer').textContent = `Version ${version} is out. ` + (automatic ? 'The host installs it once nobody is connected.' : 'On the host, run: remote-desktop update');
-      $('newer').hidden = false;
-    },
+    update: showNewer,
     problems(list) { problems = list; showProblems(); },
-    ended(reason) { ended = `The host does not show its screen: ${reason}.`; showProblems(); },
+    ended(reason) { ended = `The host does not show its screen: ${reason}`; showProblems(); },
     ping(sent) { roundTrip = performance.now() - sent; },
     stats(encode, send, kbps, heldBack) { host = { encode, send, kbps, heldBack }; },
     clipboard(text) { navigator.clipboard.writeText(clipboard = text).catch(() => {}); },
@@ -1004,7 +1025,6 @@ function connect() {
     if (hello.size === 'client') clientWindow = hello.window;
     ws.send(JSON.stringify(hello));
     greeted = true;
-    $('newer').hidden = true;  // until this host says so again
     told.problems([]);
   };
   ws.onmessage = event => {
@@ -1051,10 +1071,12 @@ function connect() {
     // host said why it has no picture to show.
     const refused = !live && !leaving && !ended;
     if (refused) try { localStorage.removeItem('password'); } catch {}
-    const problem = undecoded ? 'This browser cannot decode the video.' : refused ? 'Could not connect. Is the password right?' : ended || 'Disconnected';
+    // What the host said is wrong with it stays under the login, all of it.
+    const said = [ended, ...problems].filter(Boolean).join('\n');
+    const problem = undecoded ? 'This browser cannot decode the video.' : refused ? 'Could not connect. Is the password right?' : said || 'Disconnected';
     [problems, ended] = [[], ''];
     showProblems();
-    setConnected(false, problem);
+    setConnected(false, problem, !!said);
     if (document.fullscreenElement) document.exitFullscreen();
   };
 }
@@ -1389,6 +1411,8 @@ login.auto.onchange = () => { try { localStorage.auto = login.auto.checked; } ca
 login.password.required = !document.documentElement.classList.contains('open');
 $('host').textContent = location.hostname.replace(/\.local$/, '') || 'Remote Desktop';
 setConnected(false);
+// The host writes a newer version it knows of into the page (server.rs), so that it shows before the login.
+if (document.documentElement.dataset.newer) showNewer(document.documentElement.dataset.newer, document.documentElement.dataset.automatic === 'true');
 // Asked to connect as soon as the page opens: as if Connect were pressed, where the password is there.
 if (login.auto.checked && login.checkValidity()) login.requestSubmit();
 </script>

@@ -62,6 +62,7 @@ fn start_host(binary: &Path) -> std::io::Result<()> {
     }
     let nothing = std::process::Stdio::null;
     Command::new(binary)
+        .arg("serve")
         .stdin(nothing())
         .stdout(nothing())
         .stderr(nothing())
@@ -70,10 +71,14 @@ fn start_host(binary: &Path) -> std::io::Result<()> {
         .map(drop)
 }
 
-/// Installing again restarts the host.
-pub fn restart_command() -> String {
-    format!("{NAME} install")
+/// Starts the host again, which takes up a changed password or certificate.
+pub fn restart() {
+    end_running(&binary());
+    start_host(&binary()).unwrap_or_else(|error| fail(&format!("cannot start {}: {error}", binary().display())));
 }
+
+/// Windows asks its user to allow nothing that the install has not set up already.
+pub fn guide() {}
 
 /// The installed program may already be serving. A separate copy with the same name is a different host.
 pub fn check_port(port: u16) {
@@ -98,7 +103,7 @@ pub fn start(tailnet_only: bool) {
             .and_then(|()| std::fs::copy(&this, &binary))
             .unwrap_or_else(|error| fail(&format!("cannot copy the program to {}: {error}", binary.display())));
     }
-    let command = format!("\"{}\"", binary.display());
+    let command = format!("\"{}\" serve", binary.display());
     run("reg", &["add", RUN_KEY, "/v", NAME, "/t", "REG_SZ", "/d", &command, "/f"]);
     open_firewall(tailnet_only);
     start_host(&binary).unwrap_or_else(|error| fail(&format!("cannot start {}: {error}", binary.display())));

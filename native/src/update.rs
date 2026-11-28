@@ -25,9 +25,8 @@ use crate::platform::data_directory;
 #[cfg(not(target_os = "macos"))]
 use crate::platform::install as service;
 use crate::server::Host;
-use crate::{NAME, fail};
+use crate::{NAME, VERSION, fail};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
 const RELEASES: &str = "https://github.com/timongentzsch/remote-desktop/releases/latest/download";
 /// Tests name another place here. What is found there has to be signed all the same.
 const RELEASES_ELSEWHERE: &str = "REMOTE_DESKTOP_UPDATE_URL";

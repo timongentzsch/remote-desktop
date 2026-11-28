@@ -15,4 +15,4 @@ WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 sway -c /tmp
 sleep 3
 export WAYLAND_DISPLAY=wayland-1
 ./remote-desktop password --none >/dev/null
-exec ./remote-desktop --listen 0.0.0.0:8765
+exec ./remote-desktop serve 0.0.0.0:8765

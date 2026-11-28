@@ -66,12 +66,14 @@ On Windows, in a terminal, with the same options:
     .\remote-desktop-x86_64-windows.exe install
 
 The script says which system it found and what the install will ask for, downloads the binary and runs
-`remote-desktop install`:
+`remote-desktop install`. That asks for a password for the web page (Enter for none), on a Mac guides through
+its two permissions one at a time, and ends with the status that `remote-desktop` alone shows: installed,
+running, address, what the host may do, updates. Run again, it repairs what is missing.
 
 | Option | |
 |---|---|
 | `--tailscale` | Certificate from Tailscale; only devices on the tailnet are answered (see [Certificates](#certificates)). |
-| `--no-password` | No login password. With `--tailscale`, access is what the tailnet's rules allow. |
+| `--no-password` | No password, without asking. With `--tailscale`, access is what the tailnet's rules allow. |
 | `--port=N` | Another port than 443, where that is taken. Kept by later installs; the address ends in `:N`. |
 | `--auto-update` | Newer versions install themselves (see [Updates](#updates)). Kept by later installs. Linux with systemd, and Windows. |
 
@@ -83,7 +85,7 @@ What it sets up:
 | Started by | systemd user service, or the desktop's autostart | LaunchAgent | Run key, at logon |
 | Password, certificate | `~/.config/remote-desktop/` | `~/Library/Application Support/remote-desktop/` | `%LOCALAPPDATA%\remote-desktop\` |
 | Log | journal | `~/Library/Logs/remote-desktop.log` | with the password |
-| Besides | udev rule for `/dev/uinput`; port in ufw or firewalld, TCP and UDP; system service for the login screen; with `--auto-update`, a path unit and a service that replace the binary as root | asks for Screen & System Audio Recording and Accessibility, again after each new version | firewall rule, with an administrator's consent |
+| Besides | udev rule for `/dev/uinput`; port in ufw or firewalld, TCP and UDP; system service for the login screen; with `--auto-update`, a path unit and a service that replace the binary as root | Screen & System Audio Recording and Accessibility, which the install guides through, again after each new version | firewall rule, with an administrator's consent |
 
 Where the system keeps the host from something, its page says so: a Mac that was not allowed to record the
 screen or to control, a Linux host without `/dev/uinput`, on Windows a window in front that runs as
@@ -97,15 +99,15 @@ The login screen is shown by the system service under the same address and passw
 port to the user's host, and the page reconnects by itself. Seen working with SDDM. It needs systemd and a
 graphical login: without, let the display manager log the user in and lock the session at once.
 
-    remote-desktop install [--tailscale] [--no-password] [--port=N] [--auto-update]
-    remote-desktop uninstall
-    remote-desktop update                      install the newest release, if it is newer
-    remote-desktop password [--none]           set the login password, or allow access without one
-    remote-desktop certificate [--tailscale]   make a new certificate, or switch where it comes from
-    remote-desktop --listen 127.0.0.1:8765     run by hand on another address
+    remote-desktop                 how the host is: installed, running, address, permissions, updates
+    remote-desktop install         set it up, or repair it, guided through what the system asks to allow
+    remote-desktop update          install the newest release, if it is newer
+    remote-desktop password        set the password for the web page (Enter for none; --none without asking)
+    remote-desktop certificate     make a new certificate (--tailscale: take Tailscale's)
+    remote-desktop uninstall       remove what install set up
 
-Versions before 0.10 served on port 8765. Installing moves the host to 443 and removes the old firewall
-rules; bookmarks and a tailnet's access rules need the new address.
+A changed password or certificate is taken up at once: the host starts again, after asking where someone is
+connected. `remote-desktop serve ADDRESS` runs a host by hand on another address.
 
 ## Updates
 
@@ -163,7 +165,7 @@ Whoever logs in controls the desktop session: treat the address and password lik
 - The login-screen service answers before anyone has logged in, behind the same password. It is root until it
   has read the password and the certificate, then the display manager's user.
   `sudo systemctl disable --now remote-desktop-login` switches it off.
-- The host listens on all interfaces unless started with `--listen`.
+- The host listens on all interfaces unless started with `serve ADDRESS`.
 - With `--auto-update`, whoever can publish a release of this repository decides what runs on the host, on
   Linux also as root at the login screen.
 

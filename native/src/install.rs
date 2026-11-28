@@ -2,12 +2,12 @@
 //! What differs between systems, putting the binary in place and running it as a service, is the platform's
 //! (see platform/*/install.rs); the password and the certificate are the same everywhere.
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::process::{Command, Stdio};
 
 use crate::platform::install::{self as service, BINARY};
 use crate::platform::{password_path, without_echo, write_private};
-use crate::{PORT, certificate, fail, port, port_path, server, update};
+use crate::{certificate, fail, port, port_path, server, status, update};
 
 /// How long this machine may take to say whether something listens on a port of its own.
 #[cfg(any(target_os = "macos", windows))]
@@ -15,9 +15,10 @@ const PORT_PATIENCE: std::time::Duration = std::time::Duration::from_millis(500)
 /// Seconds a host on this machine may take to answer with its manifest, as curl is told them.
 const MANIFEST_PATIENCE: &str = "3";
 
-/// `remote-desktop install`: asks for a password unless there is one, makes the certificate unless there is one,
-/// and leaves the host running as a service, on `chosen` where a port is given and else on the one it had.
-/// With `auto_update`, newer versions install themselves from then on, where they can (see update.rs).
+/// `remote-desktop install`: asks for a password unless there is one (none, by default), makes the certificate
+/// unless there is one, leaves the host running as a service, on `chosen` where a port is given and else on the
+/// one it had, guides through what the system has the user allow, and ends with the status. With `auto_update`,
+/// newer versions install themselves from then on, where they can (see update.rs). Run again, it repairs.
 pub fn install(tailscale: bool, no_password: bool, chosen: Option<u16>, auto_update: bool) {
     service::check_port(chosen.unwrap_or_else(port));
     if let Some(chosen) = chosen {
@@ -31,9 +32,9 @@ pub fn install(tailscale: bool, no_password: bool, chosen: Option<u16>, auto_upd
         }
     }
     if no_password {
-        clear_password();
+        write_password("");
     } else if !password_path().exists() {
-        set_password();
+        write_password(&ask_password());
     }
     if tailscale {
         use_tailscale();
@@ -41,17 +42,13 @@ pub fn install(tailscale: bool, no_password: bool, chosen: Option<u16>, auto_upd
         certificate::create().unwrap_or_else(|error| fail(&error));
     }
     // A certificate from Tailscale stays when installing again without --tailscale, and so does what it implies.
-    let tailnet_only = certificate::tailscale_name().is_some();
-    service::start(tailnet_only);
-    if std::fs::read(password_path()).is_ok_and(|password| password.trim_ascii().is_empty()) {
-        let who = if tailnet_only {
-            "on your tailnet who may reach this machine".into()
-        } else {
-            format!("who can reach port {}", port())
-        };
-        println!("No password is set: anyone {who} can see and control this desktop.");
+    service::start(certificate::tailscale_name().is_some());
+    if status::wait().is_some() {
+        service::guide();
     }
-    show_certificate();
+    println!();
+    status::show();
+    show_trust();
 }
 
 /// `remote-desktop uninstall`: undoes `install`. The password and certificate stay, so installing again keeps
@@ -73,8 +70,10 @@ pub fn renew_certificate(tailscale: bool) {
         certificate::create().unwrap_or_else(|error| fail(&error));
     }
     service::follow_certificate(tailscale);
-    println!("The certificate changed. Restart the host to use it: {}", service::restart_command());
-    show_certificate();
+    println!("The certificate changed.");
+    restart();
+    println!("Clients open {}", status::address());
+    show_trust();
 }
 
 fn use_tailscale() {
@@ -82,51 +81,65 @@ fn use_tailscale() {
     certificate::use_tailscale().unwrap_or_else(|error| fail(&error));
 }
 
-/// Tells the user where to connect and, for a self-signed certificate, how to make their browser trust it.
-fn show_certificate() {
-    // A browser takes HTTPS's own port as said.
-    let port = if port() == PORT { String::new() } else { format!(":{}", port()) };
-    if let Some(name) = certificate::tailscale_name() {
-        println!("\nOpen https://{name}{port} in Chrome from any device on your tailnet.");
+/// How a client comes to trust a self-signed certificate. Tailscale's is trusted as it is.
+fn show_trust() {
+    if certificate::tailscale_name().is_some() {
         return;
     }
-    let names = certificate::names();
-    println!("\nOpen https://{}{port} in Chrome. It also answers to: {}", names[0], names[1..].join(", "));
-    println!("The certificate is self-signed, so each client has to trust it once. On a Mac:");
+    println!("\nThe certificate is self-signed, so each client has to trust it once. It also answers to:");
+    println!("    {}", certificate::names()[1..].join(", "));
+    println!("On a Mac:");
     println!("    scp <this machine>:{} remote-desktop.pem", certificate::path().display());
     println!(
         "    security add-trusted-cert -r trustRoot -p ssl -k ~/Library/Keychains/login.keychain-db remote-desktop.pem"
     );
 }
 
-/// `remote-desktop password`: reads a password from the terminal (not echoed) or from standard input and stores
-/// it for the service.
-pub fn set_password() {
-    eprint!("Password for remote access: ");
-    let _ = io::stderr().flush();
-    let mut line = String::new();
-    let read = without_echo(|| io::stdin().read_line(&mut line));
-    eprintln!();
-    let password = line.trim_end_matches(['\r', '\n']);
-    if read.is_err() || password.is_empty() {
-        fail("the password cannot be empty");
+/// `remote-desktop password [--none]`: sets the login password, none where Enter alone is typed or `none`, and
+/// has the host take it up.
+pub fn set_password(none: bool) {
+    let password = if none { String::new() } else { ask_password() };
+    write_password(&password);
+    println!("{}", if password.is_empty() { "No password is asked for now." } else { "The password is set." });
+    restart();
+}
+
+/// A password from the terminal (not echoed), typed twice, or from standard input: empty for none.
+fn ask_password() -> String {
+    let ask = |prompt: &str| {
+        eprint!("{prompt}");
+        let _ = io::stderr().flush();
+        let mut line = String::new();
+        let _ = without_echo(|| io::stdin().read_line(&mut line));
+        eprintln!();
+        line.trim_end_matches(['\r', '\n']).to_owned()
+    };
+    let password = ask("Password for the web page (Enter for none): ");
+    if !password.is_empty() && io::stdin().is_terminal() && ask("Once more: ") != password {
+        fail("the two passwords differ");
     }
+    password
+}
+
+fn write_password(password: &str) {
     write_private(&password_path(), password.as_bytes()).unwrap_or_else(|error| fail(&error));
 }
 
-/// `remote-desktop password --none`: lets anyone who can reach this machine's port control it.
-pub fn remove_password() {
-    clear_password();
-    println!(
-        "No password is needed any more: anyone who can reach port {} on this machine can see and control",
-        port()
-    );
-    println!("this desktop. Restart the host to apply: {}", service::restart_command());
-}
-
-/// An empty password: no password is asked for.
-fn clear_password() {
-    write_private(&password_path(), b"").unwrap_or_else(|error| fail(&error));
+/// Has the running host take up a changed password or certificate: at once while nobody is connected, else
+/// when the user says so, as it ends their sessions.
+fn restart() {
+    let Some(running) = status::ask() else { return };
+    if running.viewers > 0 {
+        eprint!("{} connected. Restart the host now, which ends their session? [Y/n] ", running.viewers);
+        let mut answer = String::new();
+        let _ = io::stdin().read_line(&mut answer);
+        if answer.trim().eq_ignore_ascii_case("n") {
+            println!("It takes it up at its next start, or now with: remote-desktop install");
+            return;
+        }
+    }
+    service::restart();
+    println!("The host started again with it.");
 }
 
 /// Whether the host can have TCP port `port`: nobody answers there, or the installed host that this install
@@ -160,12 +173,6 @@ pub fn served_manifest(port: u16) -> Option<Vec<u8>> {
     let patience = ["--max-time", MANIFEST_PATIENCE];
     let reply = curl().args(["--noproxy", "*", "--insecure", "--fail"]).args(patience).arg(url).output().ok()?;
     reply.status.success().then_some(reply.stdout)
-}
-
-/// Whether this version of the host answers on `port` of this machine, and not another program.
-#[cfg(target_os = "macos")]
-pub fn serves(port: u16) -> bool {
-    served_manifest(port) == server::served(server::MANIFEST_PATH).map(|(_, manifest)| manifest)
 }
 
 /// Runs a command that has to succeed, or else ends with what went wrong.

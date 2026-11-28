@@ -10,7 +10,7 @@ session() {  # the settings to log in with; prints what the host listed and the 
 }
 run() {
   ./remote-desktop password --none >/dev/null
-  ./remote-desktop --listen 127.0.0.1:8765 >/tmp/host.log 2>&1 &
+  ./remote-desktop serve 127.0.0.1:8765 >/tmp/host.log 2>&1 &
   sleep 2
   echo "no screen asked for:"; session "" | tee /tmp/first.txt
   second=$(sed -n "s/^screens: \(.*\), showing .*/\1/p" /tmp/first.txt | python3 -c "import json, sys; print(json.load(sys.stdin)[1])")

@@ -44,8 +44,7 @@ const FLAGS_CHANGED: u32 = 12;
 const MOUSE_MOVED: u32 = 5;
 const SCROLL_IN_PIXELS: u32 = 0;
 /// What a client is told of a host that macOS does not let control the Mac.
-const NOT_CONTROLLING: &str = "macOS does not let the host control this Mac. At the Mac, allow remote-desktop \
-under System Settings, Privacy & Security, Accessibility.";
+const NOT_CONTROLLING: &str = "The host may not control this Mac. At the Mac, run: remote-desktop install";
 /// The field of a mouse event that says which click of a double or triple click it is.
 const CLICK_STATE: u32 = 1;
 /// Presses of the same button closer together than this are one double (or triple) click: macOS's default.

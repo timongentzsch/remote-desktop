@@ -6,4 +6,4 @@ sleep 3
 export WAYLAND_DISPLAY=wayland-1 SWAYSOCK=$(ls $XDG_RUNTIME_DIR/sway-ipc.*.sock)
 swaymsg create_output >/dev/null && swaymsg output HEADLESS-2 resolution 1280x720 position 1920 0 >/dev/null
 ./remote-desktop password --none >/dev/null
-exec ./remote-desktop --listen 0.0.0.0:8765
+exec ./remote-desktop serve 0.0.0.0:8765

@@ -5,7 +5,7 @@ sleep 2
 xterm -geometry 120x40+100+100 -e sh -c 'ls -la /usr/bin | head -30; sleep 100' 2>/dev/null &
 sleep 1
 ./remote-desktop password --none >/dev/null
-(./remote-desktop --listen 127.0.0.1:8765 >/tmp/host.log 2>&1; echo "host exited with status $?" >>/tmp/host.log) &
+(./remote-desktop serve 127.0.0.1:8765 >/tmp/host.log 2>&1; echo "host exited with status $?" >>/tmp/host.log) &
 sleep 2
 paste() { timeout 3 xclip -selection clipboard -o "$@" 2>&1 | tr '\n' ' '; }
 printf 'on the desktop before anyone connected' | xclip -selection clipboard -i

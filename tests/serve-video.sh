@@ -17,5 +17,5 @@ exec dbus-run-session -- sh -c "
   export WAYLAND_DISPLAY=wayland-1
   $player >/tmp/mpv.log 2>&1 &
   ./remote-desktop password --none >/dev/null
-  exec ./remote-desktop --listen 0.0.0.0:8765
+  exec ./remote-desktop serve 0.0.0.0:8765
 "

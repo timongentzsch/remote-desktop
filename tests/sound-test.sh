@@ -8,7 +8,7 @@ exec dbus-run-session -- sh -c '
   WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 sway >/tmp/sway.log 2>&1 & sleep 3
   export WAYLAND_DISPLAY=wayland-1
   ./remote-desktop password --none >/dev/null
-  ./remote-desktop --listen 127.0.0.1:8765 >/tmp/host.log 2>&1 & sleep 2
+  ./remote-desktop serve 127.0.0.1:8765 >/tmp/host.log 2>&1 & sleep 2
   sox -n -r 48000 -c 2 /tmp/tone.wav synth 8 sine 440 sine 880 vol 0.5
   # two seconds of silence, then the tone: left 440 Hz, right 880 Hz
   (sleep 2; paplay /tmp/tone.wav) &

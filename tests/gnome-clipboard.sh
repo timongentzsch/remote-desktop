@@ -9,7 +9,7 @@ exec dbus-run-session -- sh -c '
   foot -F sh -c "while :; do date; sleep 0.5; done" >/tmp/foot.log 2>&1 &
   sleep 1
   ./remote-desktop password --none >/dev/null
-  (./remote-desktop --listen 127.0.0.1:8765 >/tmp/host.log 2>&1; echo "host exited with status $?" >>/tmp/host.log) &
+  (./remote-desktop serve 127.0.0.1:8765 >/tmp/host.log 2>&1; echo "host exited with status $?" >>/tmp/host.log) &
   sleep 2
   # Applications reach the clipboard here through the X server Mutter runs: its Wayland seat has no keyboard,
   # which Wayland clipboard tools need.
