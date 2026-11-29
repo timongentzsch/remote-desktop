@@ -85,11 +85,14 @@ fn listens_on(pid: u32, port: u16) -> bool {
     })
 }
 
-/// Copies this binary into place (through sudo) and starts the host as the user's LaunchAgent.
+/// Copies this binary into place (through sudo), unless it is the one there, and starts the host as the user's
+/// LaunchAgent.
 pub fn start(_tailnet_only: bool) {
     let this = std::env::current_exe().unwrap_or_else(|error| fail(&format!("cannot locate this program: {error}")));
-    run("sudo", &["mkdir", "-p", "/usr/local/bin"]);
-    run("sudo", &["install", "-m755", &this.to_string_lossy(), BINARY]);
+    if this != std::path::Path::new(BINARY) {
+        run("sudo", &["mkdir", "-p", "/usr/local/bin"]);
+        run("sudo", &["install", "-m755", &this.to_string_lossy(), BINARY]);
+    }
     write(&agent_path(), &agent());
     run_quietly("launchctl", &["bootout", &service()]);
     run("launchctl", &["bootstrap", &domain(), &agent_path().to_string_lossy()]);
