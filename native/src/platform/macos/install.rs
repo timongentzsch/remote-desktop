@@ -10,6 +10,10 @@ use crate::status::{self, Mark};
 use crate::{NAME, fail};
 
 pub const BINARY: &str = "/usr/local/bin/remote-desktop";
+/// Where the host looks for programs, such as Tailscale's command for its certificate. A LaunchAgent gets the
+/// system's directories alone; this adds where Tailscale and Homebrew put theirs, and the Tailscale app itself.
+const PATH: &str =
+    "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Applications/Tailscale.app/Contents/MacOS";
 const LABEL: &str = NAME;
 /// Runs the host at login and again whenever it ends; what it says goes to ~/Library/Logs.
 fn agent() -> String {
@@ -23,6 +27,7 @@ fn agent() -> String {
     <key>ProgramArguments</key><array><string>{BINARY}</string><string>serve</string></array>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
+    <key>EnvironmentVariables</key><dict><key>PATH</key><string>{PATH}</string></dict>
     <key>ProcessType</key><string>Interactive</string>
     <key>StandardErrorPath</key><string>{}</string>
 </dict>
