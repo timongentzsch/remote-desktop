@@ -13,7 +13,7 @@ use crate::platform::{self, install::binary, password_path};
 use crate::{PORT, certificate, port, server};
 
 /// How long the host may take to answer once started, and how often it is asked meanwhile.
-const STARTING: Duration = Duration::from_secs(30);
+const STARTING: Duration = Duration::from_secs(10);
 const LOOK: Duration = Duration::from_secs(1);
 
 /// What the running host says of itself.
