@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::capture::Settings;
+use crate::capture::{HEIGHTS, Settings};
 use crate::rate;
 use crate::screen::Window;
 
@@ -59,8 +59,11 @@ impl Login {
             auto_chroma: !matches!(chroma, Some(CHROMA_FULL | CHROMA_REDUCED)),
             height: None,
             auto_size,
-            // The client's display, the longer side in device pixels; only Auto leaves the size to the host.
-            longest: number(&login["display"]).filter(|&pixels| auto_size && pixels > 0).map(|pixels| pixels as usize),
+            // The client's display, the longer side in device pixels; only Auto leaves the size to the host. One
+            // smaller than the smallest step is no display.
+            longest: number(&login["display"])
+                .map(|pixels| pixels as usize)
+                .filter(|&pixels| auto_size && pixels >= HEIGHTS[HEIGHTS.len() - 1]),
             screen: login["screen"].as_str().filter(|name| !name.is_empty()).map(str::to_owned),
             hevc: login["hevc"] == true,
         };
@@ -176,5 +179,6 @@ mod tests {
         assert_eq!(Login::read(&serde_json::json!({"display": 2532})).settings.longest, Some(2532));
         assert_eq!(Login::read(&serde_json::json!({"display": 2532, "size": "host"})).settings.longest, None);
         assert_eq!(defaults.settings.longest, None);
+        assert_eq!(Login::read(&serde_json::json!({"display": 0})).settings.longest, None);
     }
 }

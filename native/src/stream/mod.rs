@@ -648,9 +648,9 @@ mod tests {
         assert!(!next_chroma(false, quick, budget, true, true), "coarse frames want the bits elsewhere");
     }
 
-    #[test]
-    fn fixed_cap_shrinks_poor_motion_and_restores_native_idle_detail_once() {
-        let settings = Settings {
+    /// A stream's settings with Size on Auto and nothing else asked for.
+    fn auto_size_settings() -> Settings {
+        Settings {
             kbps: 2000,
             fps: 60,
             cursor: false,
@@ -661,7 +661,12 @@ mod tests {
             longest: None,
             screen: None,
             hevc: false,
-        };
+        }
+    }
+
+    #[test]
+    fn fixed_cap_shrinks_poor_motion_and_restores_native_idle_detail_once() {
+        let settings = auto_size_settings();
         let (sizes, observed) = std::sync::mpsc::channel();
         let mut stream = Stream::new(
             settings,
@@ -720,18 +725,7 @@ mod tests {
 
     #[test]
     fn a_picture_is_no_larger_than_the_clients_display() {
-        let settings = Settings {
-            kbps: 2000,
-            fps: 60,
-            cursor: false,
-            full_chroma: false,
-            auto_chroma: false,
-            height: None,
-            auto_size: true,
-            longest: Some(633),
-            screen: None,
-            hevc: false,
-        };
+        let settings = Settings { longest: Some(633), ..auto_size_settings() };
         let mut stream = Stream::new(settings, Arc::new(Shared::default()), Box::new(|_| true));
         let (width, height) = (864, 558); // the shape of a 3456x2234 screen, a quarter of it
         stream.picture(&vec![90; width * height * 4], width * 4, width, height);
