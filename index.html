@@ -810,7 +810,6 @@ function showProblems() {
   const said = [...problems, ended].filter(Boolean);
   $('amiss').textContent = said.join('\n');
   $('amiss').hidden = !said.length;
-  document.body.classList.toggle('view-only', problems.length > 0);
   document.body.classList.toggle('warned', said.length > 0);
 }
 

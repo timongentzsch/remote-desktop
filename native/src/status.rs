@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::install::{curl, run_quietly, served_manifest};
+use crate::install::{curl, served_manifest};
 use crate::platform::{self, install::binary, password_path};
 use crate::{PORT, certificate, port, server};
 
@@ -99,9 +99,6 @@ pub fn show() {
         // An earlier version serves its page but says nothing of itself.
         None if served_manifest(port()).is_some() => {
             (Mark::Limited, "Running", "an earlier version, which says no more of itself".into())
-        }
-        None if !run_quietly("curl", &["--version"]) => {
-            (Mark::Limited, "Running", "cannot tell: it is asked with curl, which is not installed".into())
         }
         None => (Mark::InTheWay, "Running", "no".into()),
     });
