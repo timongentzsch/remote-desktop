@@ -49,6 +49,7 @@ impl Login {
         let fps = number(&login["fps"]).and_then(|fps| FRAME_RATES.into_iter().find(|&rate| rate as i64 == fps));
         let chroma = login["chroma"].as_str();
         let size = login["size"].as_str();
+        let auto_size = !matches!(size, Some(SIZE_HOST | SIZE_CLIENT));
         let settings = Settings {
             kbps: rate::start(ceiling),
             fps: fps.unwrap_or(FRAME_RATES[0]),
@@ -57,7 +58,9 @@ impl Login {
             full_chroma: chroma != Some(CHROMA_REDUCED),
             auto_chroma: !matches!(chroma, Some(CHROMA_FULL | CHROMA_REDUCED)),
             height: None,
-            auto_size: !matches!(size, Some(SIZE_HOST | SIZE_CLIENT)),
+            auto_size,
+            // The client's display, the longer side in device pixels; only Auto leaves the size to the host.
+            longest: number(&login["display"]).filter(|&pixels| auto_size && pixels > 0).map(|pixels| pixels as usize),
             screen: login["screen"].as_str().filter(|name| !name.is_empty()).map(str::to_owned),
             hevc: login["hevc"] == true,
         };
@@ -170,5 +173,8 @@ mod tests {
         assert!(!Login::read(&serde_json::json!({"size": "client"})).settings.auto_size);
         assert!(Login::read(&serde_json::json!({"size": "auto"})).settings.auto_size);
         assert!(Login::read(&serde_json::json!({"size": "720"})).settings.auto_size, "an old choice means Auto");
+        assert_eq!(Login::read(&serde_json::json!({"display": 2532})).settings.longest, Some(2532));
+        assert_eq!(Login::read(&serde_json::json!({"display": 2532, "size": "host"})).settings.longest, None);
+        assert_eq!(defaults.settings.longest, None);
     }
 }

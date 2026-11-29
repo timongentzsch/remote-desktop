@@ -1018,6 +1018,8 @@ function connect() {
     if (ws.readyState !== WebSocket.OPEN) return;
     const hello = {
       password: login.password.value, window: windowSize(), hevc,
+      // The display's longer side in device pixels: the host sends no larger a picture than it shows.
+      display: Math.round(Math.max(screen.width, screen.height) * devicePixelRatio),
       ...Object.fromEntries(new FormData(settings)),
     };
     if (!full) hello.chroma = REDUCED;

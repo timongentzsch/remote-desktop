@@ -18,6 +18,10 @@ pub struct Settings {
     pub height: Option<usize>,
     /// Let the stream choose `height` itself among `HEIGHTS`, as the link allows (see stream/mod.rs).
     pub auto_size: bool,
+    /// The most pixels the picture's longer side may have: the client's display, which shows no more. A phone
+    /// that is sent more cannot keep up decoding (an iPhone fell behind and failed at 3456x2234, not at 2532
+    /// wide). None leaves it at the screen's own size.
+    pub longest: Option<usize>,
     /// The screen to capture, by name (see screen.rs). None, or a name no screen has, means the first.
     pub screen: Option<String>,
     /// The client decodes HEVC, which the GPU's encoder then uses where it has it.

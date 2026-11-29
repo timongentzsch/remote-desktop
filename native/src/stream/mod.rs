@@ -478,9 +478,14 @@ impl Stream {
             Some(most) if height > most => (width * most / height, most),
             _ => (width, height),
         };
+        let longer = width.max(height);
+        let (width, height) = match self.settings.longest {
+            Some(most) if longer > most => (width * most / longer, height * most / longer),
+            _ => (width, height),
+        };
+        let shrinking = (width, height) != self.screen;
         // 4:2:0 needs even dimensions; an odd last row or column is dropped.
         let (width, height) = (width & !1, height & !1);
-        let shrinking = self.settings.height.is_some_and(|most| self.screen.1 > most);
         self.shrinker = if shrinking { Some(Shrinker::new(self.screen, (width, height))?) } else { None };
         let (fps, kbps, full_chroma) = (self.settings.fps, self.settings.kbps, self.settings.full_chroma);
         let buffer = moving_buffer(self.shared.patience.load(Ordering::Relaxed), fps);
@@ -653,6 +658,7 @@ mod tests {
             auto_chroma: false,
             height: None,
             auto_size: true,
+            longest: None,
             screen: None,
             hevc: false,
         };
@@ -710,6 +716,33 @@ mod tests {
         poor_motion(&mut stream);
         assert_eq!(stream.settings.height, Some(360), "poor motion again: straight back to the size it had");
         assert_eq!(stream.size_rest.until, rest, "which is no reason for a longer rest");
+    }
+
+    #[test]
+    fn a_picture_is_no_larger_than_the_clients_display() {
+        let settings = Settings {
+            kbps: 2000,
+            fps: 60,
+            cursor: false,
+            full_chroma: false,
+            auto_chroma: false,
+            height: None,
+            auto_size: true,
+            longest: Some(633),
+            screen: None,
+            hevc: false,
+        };
+        let mut stream = Stream::new(settings, Arc::new(Shared::default()), Box::new(|_| true));
+        let (width, height) = (864, 558); // the shape of a 3456x2234 screen, a quarter of it
+        stream.picture(&vec![90; width * height * 4], width * 4, width, height);
+        let encoder = stream.encoder.as_ref().unwrap();
+        assert_eq!((encoder.width, encoder.height), (632, 408), "the longer side fits the display, the shape kept");
+        stream.settings.longest = Some(1000);
+        stream.reopen = true;
+        stream.picture(&vec![90; width * height * 4], width * 4, width, height);
+        let encoder = stream.encoder.as_ref().unwrap();
+        assert_eq!((encoder.width, encoder.height), (width, height), "a larger display takes the screen as it is");
+        assert!(stream.shrinker.is_none());
     }
 
     #[test]
