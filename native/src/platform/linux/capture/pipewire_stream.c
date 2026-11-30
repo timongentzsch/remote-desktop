@@ -130,7 +130,7 @@ void screen_close(struct screen *screen)
 
 /* Starts receiving the stream of PipeWire node `node`, asking for at most `fps` pictures a second.
    NULL if PipeWire is not available or refuses. */
-struct screen *screen_open(uint32_t node, int fps)
+struct screen *screen_open(uint32_t node, int fps, int width, int height)
 {
     pthread_once(&once, load);
     if (!loaded)
@@ -149,7 +149,10 @@ struct screen *screen_open(uint32_t node, int fps)
     pw.pw_stream_add_listener(screen->stream, &screen->listener, &events, screen);
 
     /* Wanted: pixels as blue, green, red and a fourth byte, at any size, and no faster than the frame rate.
-       Not naming a GPU buffer modifier is what asks for plain memory. */
+       Not naming a GPU buffer modifier is what asks for plain memory. The size preferred is `width` x `height`
+       where given: a desktop that makes a screen for the stream (GNOME's virtual monitor) makes it that size. */
+    struct spa_rectangle preferred = width > 0 && height > 0 ? SPA_RECTANGLE(width, height)
+                                                             : SPA_RECTANGLE(SCREEN_DEFAULT_WIDTH, SCREEN_DEFAULT_HEIGHT);
     uint8_t storage[1024];
     struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(storage, sizeof storage);
     const struct spa_pod *format = spa_pod_builder_add_object(&builder,
@@ -157,7 +160,7 @@ struct screen *screen_open(uint32_t node, int fps)
         SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
         SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
         SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(3, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA),
-        SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&SPA_RECTANGLE(SCREEN_DEFAULT_WIDTH, SCREEN_DEFAULT_HEIGHT), &SPA_RECTANGLE(1, 1), &SPA_RECTANGLE(SCREEN_LARGEST, SCREEN_LARGEST)),
+        SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&preferred, &SPA_RECTANGLE(1, 1), &SPA_RECTANGLE(SCREEN_LARGEST, SCREEN_LARGEST)),
         SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&SPA_FRACTION(0, 1)),
         SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction(&SPA_FRACTION(fps, 1), &SPA_FRACTION(1, 1), &SPA_FRACTION(fps, 1)));
     if (pw.pw_stream_connect(screen->stream, PW_DIRECTION_INPUT, node, PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, &format, 1) < 0) {

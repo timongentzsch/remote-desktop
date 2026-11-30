@@ -5,6 +5,7 @@ pub mod audio;
 pub mod capture;
 pub mod clipboard;
 mod compositor;
+mod display_config;
 pub mod displays;
 mod firewall;
 mod gnome;

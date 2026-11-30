@@ -93,6 +93,11 @@ impl VirtualScreen {
         self.scale.as_ref()?.percent()
     }
 
+    /// The screen is made here, not by the capture.
+    pub fn made_by_capture(&self) -> Option<crate::screen::Window> {
+        None
+    }
+
     pub fn resize(&mut self, window: Window) -> Result<(), String> {
         // Resizing can change the permitted scales, so observe manual edits before the mode switch
         // and choose the new scale afterwards. This also applies DPR changes at the same resolution.

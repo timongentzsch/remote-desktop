@@ -65,6 +65,7 @@ impl Login {
                 .map(|pixels| pixels as usize)
                 .filter(|&pixels| auto_size && pixels >= HEIGHTS[HEIGHTS.len() - 1]),
             screen: login["screen"].as_str().filter(|name| !name.is_empty()).map(str::to_owned),
+            virtual_window: None,
             hevc: login["hevc"] == true,
         };
         Self {

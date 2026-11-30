@@ -670,6 +670,7 @@ mod tests {
             auto_size: true,
             longest: None,
             screen: None,
+            virtual_window: None,
             hevc: false,
         }
     }

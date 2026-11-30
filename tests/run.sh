@@ -40,6 +40,7 @@ echo "== install with ufw and firewalld"; run --cap-add NET_ADMIN rd-test-oldswa
 echo "== GNOME: motion";                run rd-test-gnome ./cast-test.sh mutter 8 "" motion | grep "$keep"
 echo "== GNOME: clipboard";             run rd-test-gnome ./gnome-clipboard.sh | grep "$keep"
 echo "== GNOME: two screens";           run rd-test-gnome ./screens-test.sh mutter | grep "$screens"
+echo "== GNOME: client size";           run rd-test-gnome ./client-size-test.sh mutter | grep "before\|during\|after\|left\|picture"
 echo "== GNOME: pointer shapes";        run rd-test-gnome ./pointer-test.sh mutter | grep "pointer\|shapes"
 echo "== KDE: motion";                  run --device /dev/dri rd-test-kde ./cast-test.sh kwin 8 "" motion | grep "$keep"
 echo "== KDE: clipboard";               run --device /dev/dri rd-test-kde ./clipboard-test.sh kwin | grep "$keep"

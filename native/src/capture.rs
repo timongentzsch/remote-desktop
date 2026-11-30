@@ -24,6 +24,9 @@ pub struct Settings {
     pub longest: Option<usize>,
     /// The screen to capture, by name (see screen.rs). None, or a name no screen has, means the first.
     pub screen: Option<String>,
+    /// A window whose size the capture makes a screen of itself, where the desktop makes one only for a screen
+    /// cast that asks for it (GNOME, see platform/linux/virtual_screen/gnome.rs).
+    pub virtual_window: Option<crate::screen::Window>,
     /// The client decodes HEVC, which the GPU's encoder then uses where it has it.
     pub hevc: bool,
 }

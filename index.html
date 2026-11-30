@@ -302,7 +302,7 @@
         </select>
       </label>
       <label class="setting">Size
-        <select name="size" title="Auto lowers resolution during coarse motion and restores detail when the screen is still. Host keeps the desktop's resolution. Client matches this window on macOS, Hyprland and X11. On Windows it selects the closest supported resolution and display scale.">
+        <select name="size" title="Auto lowers resolution during coarse motion and restores detail when the screen is still. Host keeps the desktop's resolution. Client gives the host a screen of this window's size while connected: a virtual one on macOS, Hyprland, Sway, KDE and GNOME, the display's own mode on X11. On Windows it selects the closest supported resolution and display scale.">
           <option value="auto">Auto</option>
           <option value="host">Host</option>
           <option value="client">Client</option>

@@ -11,7 +11,8 @@ use crate::stream::Stream;
 /// Feeds the pictures of PipeWire node `node` to the stream until the stream is no longer wanted or the
 /// desktop, named for the error message, ends the cast.
 pub fn run(node: u32, mut stream: Stream, desktop: &str) -> Result<(), String> {
-    let open = |fps| Screen::open(node, fps).ok_or("could not receive the screen from PipeWire");
+    let size = stream.settings.virtual_window.map_or((0, 0), |window| window.pixels());
+    let open = |fps| Screen::open(node, fps, size).ok_or("could not receive the screen from PipeWire");
     let mut screen = open(stream.settings.fps)?;
     while stream.wanted() {
         match screen.next(stream.patience()) {
@@ -38,7 +39,7 @@ struct Raw {
 }
 
 unsafe extern "C" {
-    fn screen_open(node: u32, fps: c_int) -> *mut Raw;
+    fn screen_open(node: u32, fps: c_int, width: c_int, height: c_int) -> *mut Raw;
     fn screen_next(
         screen: *mut Raw,
         timeout_ms: c_int,
@@ -71,8 +72,8 @@ struct Screen(*mut Raw);
 impl Screen {
     /// Starts receiving the stream of PipeWire node `node`, at no more than `fps` pictures a second.
     /// None if PipeWire is missing or refuses.
-    fn open(node: u32, fps: u32) -> Option<Self> {
-        let raw = unsafe { screen_open(node, fps as c_int) };
+    fn open(node: u32, fps: u32, (width, height): (u32, u32)) -> Option<Self> {
+        let raw = unsafe { screen_open(node, fps as c_int, width as c_int, height as c_int) };
         (!raw.is_null()).then(|| Self(raw))
     }
 

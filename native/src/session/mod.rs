@@ -87,6 +87,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>) {
     });
     if let Some(display) = &made {
         settings.screen = Some(display.name().to_owned());
+        settings.virtual_window = display.made_by_capture();
     }
     // A client that draws the pointer itself must not get the desktop's in the picture as well; it shows
     // again when the session ends, before the screens made for it go.

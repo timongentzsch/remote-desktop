@@ -24,8 +24,9 @@ Your running Linux desktop, Mac or Windows PC in a browser tab. One binary on th
   the same network, or through a port you open.
 - **Not a game streamer.** No gamepads, no HDR.
 - **Not a session of its own.** It shows the machine's own screen, login screen included. The size Client
-  gives it a screen of the browser window's size while connected: a virtual one on Hyprland and macOS, the
-  display's own mode on X11 and, with its scale, on Windows, restored afterwards.
+  gives it a screen of the browser window's size while connected, the machine's own switched off meanwhile: a
+  virtual one on Hyprland, Sway, KDE, GNOME and macOS (on GNOME and KDE it keeps its size until the client
+  connects again), the display's own mode on X11 and, with its scale, on Windows, restored afterwards.
 
 ## What it runs on
 

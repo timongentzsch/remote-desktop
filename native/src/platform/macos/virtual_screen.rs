@@ -137,6 +137,11 @@ impl VirtualScreen {
         None
     }
 
+    /// The screen is made here, not by the capture.
+    pub fn made_by_capture(&self) -> Option<crate::screen::Window> {
+        None
+    }
+
     /// Makes the display for `window` at `fps` frames a second.
     pub fn create(window: Window, fps: u32, _screen: Option<&str>) -> Result<Self, String> {
         let taken = || IN_USE.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok();
