@@ -28,7 +28,7 @@
   /* What has the focus is marked inside its own edges: in the ground's colour where it is filled white, and
      around it only where it is too small to hold the mark. */
   :focus-visible { outline: 2px solid var(--text); outline-offset: -2px; }
-  .primary:focus-visible, .slow .pill:focus-visible { outline-color: var(--ground); outline-offset: -4px; }
+  .primary:focus-visible, .slow .pill:focus-visible, .offer button:focus-visible { outline-color: var(--ground); outline-offset: -4px; }
   :is(.option, .steps, .setting) input:focus-visible { outline-offset: 2px; }
 
   /* Connect screen */
@@ -77,15 +77,14 @@
   .connected .overlay { display: flex; }
   .remote-cursor canvas { cursor: none; }
 
-  .pill { height: var(--control); padding: 0 var(--inset); display: flex; align-items: center; gap: 10px; border: 1px solid var(--text); background: var(--ground); }
+  /* The pill waits below the bottom edge and slides in when asked for; it lingers a moment before leaving. */
+  .pill { height: var(--control); padding: 0 var(--inset); display: flex; align-items: center; gap: 10px; border: 1px solid var(--text); background: var(--ground); translate: 0 calc(var(--away, 1) * (100% + 2 * var(--edge))); transition: translate .25s ease .4s; }
   .dot { width: 8px; height: 8px; background: currentColor; }
   .slow .pill { background: var(--text); color: var(--ground); font-weight: 500; }
   /* While a session that ended is being taken up again, the pill stays in sight, hollow and dashed. */
   .waiting .pill { translate: none; border-style: dashed; }
   .waiting .dot { box-sizing: border-box; border: 1px solid currentColor; background: none; }
   .pill svg { transition: rotate .15s; }
-  /* The pill waits below the bottom edge and slides in when asked for; it lingers a moment before leaving. */
-  .pill { translate: 0 calc(var(--away, 1) * (100% + 2 * var(--edge))); transition: translate .25s ease .4s; }
   :is(.pill-shown, .pinned, .panel-open, .transferring) .pill, .pill:focus-visible { translate: none; transition-delay: 0s; }
   @media (hover: none) { .pill { translate: none; } }
   @media (prefers-reduced-motion: reduce) { .pill { transition-duration: 0s; } }
@@ -118,7 +117,6 @@
   .offer > span { height: var(--control); padding: 0 var(--inset); display: flex; align-items: center; gap: 10px; }
   .offer small { color: var(--muted); font-size: inherit; }
   .offer button { align-self: stretch; padding: 0 14px; border: 0; border-left: 1px solid var(--text); background: var(--text); color: var(--ground); font-weight: 500; }
-  .offer button:focus-visible { outline-color: var(--ground); outline-offset: -4px; }
   .drop { position: fixed; inset: var(--edge); border: 1px dashed var(--text); display: flex; align-items: flex-end; justify-content: center; padding-bottom: var(--edge); pointer-events: none; z-index: 2; }
   .drop span { padding: 6px 10px; background: var(--ground); }
   .now { display: flex; gap: 18px; font-size: 16px; font-weight: 500; white-space: nowrap; }
@@ -169,8 +167,6 @@
      nor pans the page, marks nothing of it as text and offers no menu for what is pressed long. The panel
      still scrolls, and the field typed into still takes text. */
   .touch.connected { touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
-  .touch .panel { touch-action: pan-y; }
-  .touch .typing { user-select: text; -webkit-user-select: text; }
   .pad { position: fixed; left: 0; right: 0; bottom: var(--below, 0px); height: calc((100% - var(--below, 0px)) * .42); box-sizing: border-box; padding: var(--inset); align-items: flex-start; gap: 8px; border-top: 1px solid var(--text); background: rgb(255 255 255 / .25); }
   .keys .pad { bottom: calc(var(--below, 0px) + var(--key) + 1px); }
   .pad button { height: var(--control); min-width: var(--control); padding: 0 var(--inset); display: flex; align-items: center; justify-content: center; border: 1px solid var(--text); background: var(--ground); }
@@ -180,7 +176,7 @@
   .pad .buttons button + button { border-left: 1px solid var(--text); }
   .pad button[aria-pressed="true"], .pad .buttons button.down { background: var(--text); color: var(--ground); }
   .touch .overlay { bottom: calc(var(--below, 0px) + var(--pad, 0px) - var(--control) - var(--inset)); padding: 0 var(--inset); align-items: flex-end; }
-  .touch .panel { max-height: calc(100vh - var(--below, 0px) - var(--pad, 0px) - var(--edge)); overflow-y: auto; }
+  .touch .panel { touch-action: pan-y; max-height: calc(100vh - var(--below, 0px) - var(--pad, 0px) - var(--edge)); overflow-y: auto; }
   .touch.connected:not(.remote-cursor) .point { display: block; }
   .point { position: fixed; left: var(--point-x, 50%); top: var(--point-y, 50%); width: calc(var(--point-size, 12px) * 2 / 3); height: var(--point-size, 12px); background: 0 0 / 100% 100% no-repeat url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 21"><path d="M.5.9v17l4.500-4 3.500 6.600 3-1.600-3.500-6.400h5.500z" fill="white" stroke="black"/></svg>'); pointer-events: none; }
   .touch.connected.keys .keybar { display: flex; }
@@ -188,7 +184,7 @@
   .keybar button { flex: 1 1 0; min-width: 0; height: var(--key); padding: 0; border: 0; border-right: 1px solid var(--line); background: var(--ground); }
   .keybar button[aria-pressed="true"] { background: var(--text); color: var(--ground); font-weight: 500; }
   /* The field the phone's keyboard types into: out of sight, and large enough in type that Safari does not zoom to it. */
-  .touch .typing { display: block; position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; font-size: 16px; }
+  .touch .typing { user-select: text; -webkit-user-select: text; display: block; position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; font-size: 16px; }
   .actions { display: flex; border-bottom: 0; }
   .actions button { flex: 1 1 0; height: var(--control); border: 0; background: var(--ground); }
   .actions button + button { border-left: 1px solid var(--text); }
@@ -527,12 +523,15 @@ function videoPlayer(failed) {
     waiting = frame;
     if (unpacking) return;
     unpacking = (async () => {
-      while (waiting) {
-        const next = waiting;
-        waiting = null;
-        decodeTime += await unpacker(next, draw);
+      try {
+        while (waiting) {
+          const next = waiting;
+          waiting = null;
+          decodeTime += await unpacker(next, draw);
+        }
+      } finally {
+        unpacking = null;  // a picture that could not be unpacked is skipped, not the ones after it
       }
-      unpacking = null;
     })();
   };
   const decoder = new VideoDecoder({
@@ -577,7 +576,11 @@ function videoPlayer(failed) {
       frames = decodeTime = 0;
       return measured;
     },
-    close: () => decoder.state !== 'closed' && decoder.close(),
+    close() {
+      waiting?.close();
+      waiting = null;
+      if (decoder.state !== 'closed') decoder.close();
+    },
   };
 }
 
@@ -942,12 +945,7 @@ async function offerClipboard() {
       clipboard = seen;
       const bytes = new Uint8Array(await image.arrayBuffer());
       send('clipboard', { type: PNG, size: bytes.length });
-      for (let at = 0; at < bytes.length; at += LONGEST_MESSAGE) {
-        const piece = new Uint8Array(1 + Math.min(LONGEST_MESSAGE, bytes.length - at));
-        piece[0] = CLIPBOARD;
-        piece.set(bytes.subarray(at, at + piece.length - 1), 1);
-        socket.send(piece);
-      }
+      for (let at = 0; at < bytes.length; at += LONGEST_MESSAGE) socket.send(tagged(CLIPBOARD, bytes.subarray(at, at + LONGEST_MESSAGE)));
     }
   } catch {}  // not permitted, or the window is not focused
 }
@@ -985,13 +983,24 @@ let finished = null;   // what the pill says for a moment once a transfer is don
 const sizeText = bytes => bytes < 1e6 ? `${Math.max(1, Math.round(bytes / 1e3))} kB` : bytes < 1e9 ? `${(bytes / 1e6).toFixed(1)} MB` : `${(bytes / 1e9).toFixed(2)} GB`;
 const plural = (count, one) => `${count} ${one}${count === 1 ? '' : 's'}`;
 const pause = ms => new Promise(done => setTimeout(done, ms));
+const hostName = location.hostname.split('.')[0];
+// A piece of an image or a file for the host: its kind, then its bytes.
+const tagged = (kind, bytes) => { const piece = new Uint8Array(1 + bytes.length); piece[0] = kind; piece.set(bytes, 1); return piece; };
+// A transfer begins: whatever went wrong with the one before is no longer said.
+function beginTransfer(down, files) {
+  transfer = { down, files, index: 0, done: 0, total: files.reduce((sum, file) => sum + file.size, 0), started: performance.now() };
+  failed = '';
+  showProblems();
+  showTransfer();
+  return transfer;
+}
 
 function showTransfer() {
   document.body.classList.toggle('transferring', Boolean(transfer || finished));
   $('transfer').hidden = !transfer;
   $('offer').hidden = !offer.length || Boolean(transfer?.down);
   if (offer.length) {
-    $('offer-text').textContent = `${plural(offer.length, 'file')} on ${location.hostname.split('.')[0]}`;
+    $('offer-text').textContent = `${plural(offer.length, 'file')} on ${hostName}`;
     $('offer-size').textContent = sizeText(offer.reduce((sum, file) => sum + file.size, 0));
   }
   if (!transfer) return;
@@ -1022,12 +1031,8 @@ function stopTransfer(why = '', words = '') {
 
 async function upload(files) {
   if (!files.length || transfer || !connected()) return;
-  transfer = { down: false, files, index: 0, done: 0, total: files.reduce((sum, file) => sum + file.size, 0), started: performance.now() };
-  failed = '';
-  showProblems();
-  showTransfer();
   // The upload belongs to this connection: a new one, after a reconnect, does not take up its pieces.
-  const [mine, way] = [transfer, socket];
+  const [mine, way] = [beginTransfer(false, files), socket];
   pacing.rate = 1e6;  // each upload starts gently, as the rate rose without limit while nothing went up
   const going = () => transfer === mine && socket === way && way.readyState === WebSocket.OPEN;
   for (const [index, file] of files.entries()) {
@@ -1035,12 +1040,11 @@ async function upload(files) {
     send('file', { name: file.name, size: file.size, index, count: files.length });
     for (let at = 0; at < file.size; at += LONGEST_MESSAGE) {
       while (going() && (way.bufferedAmount > UPLOAD_BACKLOG || performance.now() < mine.next)) await pause(5);
-      const bytes = going() && new Uint8Array(await file.slice(at, at + LONGEST_MESSAGE).arrayBuffer());
+      let bytes;
+      try { bytes = going() && new Uint8Array(await file.slice(at, at + LONGEST_MESSAGE).arrayBuffer()); }
+      catch (error) { if (going()) cancelTransfer(`Upload stopped: ${error.message}`); return; }
       if (!going()) return;
-      const piece = new Uint8Array(1 + bytes.length);
-      piece[0] = FILE;
-      piece.set(bytes, 1);
-      way.send(piece);
+      way.send(tagged(FILE, bytes));
       mine.done += bytes.length;
       mine.next = Math.max(mine.next ?? 0, performance.now()) + 1000 * bytes.length / pacing.rate;
     }
@@ -1055,11 +1059,8 @@ async function download() {
   let folder = null;
   try { folder = await showDirectoryPicker({ id: 'remote-desktop', mode: 'readwrite', startIn: 'downloads' }); }
   catch (error) { if (error.name === 'AbortError') return; }  // no picker in this browser: each file downloads
-  transfer = { down: true, files: offer, index: 0, done: 0, total: offer.reduce((sum, file) => sum + file.size, 0), started: performance.now() };
+  beginTransfer(true, offer);
   landing = { folder, chain: Promise.resolve(), file: null };
-  failed = '';
-  showProblems();
-  showTransfer();
   send('fetch');
 }
 function fileComing(header) {
@@ -1083,7 +1084,7 @@ function fileComing(header) {
       };
     }
     if (header.size === 0) await landed(mine);
-  });
+  }).catch(error => cancelTransfer(`Download stopped: ${error.message}`));
 }
 async function landed(mine) {
   await mine.file.close();
@@ -1105,12 +1106,15 @@ function pieceArrived(data) {
     if (mine.file.got >= mine.file.header.size) await landed(mine);
   }).catch(error => cancelTransfer(`Download stopped: ${error.message}`));
 }
+function dropLanding() {
+  landing?.file?.abort();
+  landing = null;
+}
 function cancelTransfer(why = '') {
   if (!transfer) return;
   if (transfer.down) {
     send('fetch', null);
-    landing?.file?.abort();
-    landing = null;
+    dropLanding();
   } else {
     send('file', null);
   }
@@ -1124,7 +1128,7 @@ addEventListener('dragenter', event => {
   event.preventDefault();
   dragging++;
   const count = event.dataTransfer.items.length;
-  $('drop-text').textContent = `Upload ${count ? plural(count, 'file') : 'files'} to ${location.hostname.split('.')[0]}`;
+  $('drop-text').textContent = `Upload ${count ? plural(count, 'file') : 'files'} to ${hostName}`;
   $('drop').hidden = false;
 });
 addEventListener('dragover', event => { if (!$('drop').hidden) event.preventDefault(); });
@@ -1425,10 +1429,10 @@ function connect() {
     joiner.close();
     showPointer(shape = null);
     // A transfer stops with the session; on the host the half-written file is removed.
-    landing?.file?.abort();
-    landing = null;
+    dropLanding();
     offer = [];
     if (transfer) stopTransfer(`${transfer.down ? 'Download' : 'Upload'} stopped: the connection ended`);
+    else showTransfer();
     ws.onmessage = null;
     ws.close();
     video.close();
@@ -1782,10 +1786,11 @@ if (TOUCH) settings.shown.closest('label').hidden = true;
 if (!document.documentElement.requestFullscreen) login.fullscreen.closest('label').hidden = $('fullscreen').hidden = true;
 showChoices();
 try { login.password.value = localStorage.password ?? ''; } catch {}
-try { login.fullscreen.checked = localStorage.fullscreen !== 'false'; } catch {}
-try { login.auto.checked = localStorage.auto === 'true'; } catch {}
-login.fullscreen.onchange = () => { try { localStorage.fullscreen = login.fullscreen.checked; } catch {} };
-login.auto.onchange = () => { try { localStorage.auto = login.auto.checked; } catch {} };
+// Each box keeps what it was set to, and is as the page marks it until it is set.
+for (const box of [login.fullscreen, login.auto]) {
+  try { box.checked = (localStorage[box.name] ?? String(box.defaultChecked)) === 'true'; } catch {}
+  box.onchange = () => { try { localStorage[box.name] = box.checked; } catch {} };
+}
 login.password.required = !document.documentElement.classList.contains('open');
 $('host').textContent = location.hostname.replace(/\.local$/, '') || 'Remote Desktop';
 setConnected(false);

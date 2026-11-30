@@ -26,7 +26,8 @@ Beside the regression there are tools for looking at one thing closely. They sta
     udp-test.sh       the video's way back to TCP when UDP is cut off, and to UDP when it returns
     page-check.mjs    drives the client page in headless Chrome and prints what it shows
     fingers-check.mjs the page as a phone has it: each gesture on the picture and the trackpad, and what is sent
-    decoder-check.mjs the page in a browser that does not decode what the host sends: it asks for less, once
+    decoder-check.mjs the page in a browser that does not decode what the host sends, or has no WebGL 2 to
+                      unstack full colour detail with: it asks for less, or says it cannot
     clipboard-check.mjs images through the page's clipboard, both ways, against any host (noise-png.py makes
                       images that do not compress, for the clipboard tests)
     unstack.py        rebuilds a full-colour picture from a stacked frame, for quality-test.sh
