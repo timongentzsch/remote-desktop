@@ -88,7 +88,7 @@
   :is(.pill-shown, .pinned, .panel-open, .transferring) .pill, .pill:focus-visible { translate: none; transition-delay: 0s; }
   @media (hover: none) { .pill { translate: none; } }
   @media (prefers-reduced-motion: reduce) { .pill { transition-duration: 0s; } }
-  .panel-open .pill svg, [data-pin^="top"] .pill svg { rotate: 180deg; }
+  .panel-open .pill svg, [data-pin^="top"] .pill svg, .touch.side .pill svg { rotate: 180deg; }
   [data-pin^="top"].panel-open .pill svg { rotate: none; }
 
   .panel { width: 100%; max-width: 400px; box-sizing: border-box; display: flex; flex-direction: column; border: 1px solid var(--text); background: var(--ground); }
@@ -176,6 +176,16 @@
   .pad .buttons button + button { border-left: 1px solid var(--text); }
   .pad button[aria-pressed="true"], .pad .buttons button.down { background: var(--text); color: var(--ground); }
   .touch .overlay { bottom: calc(var(--below, 0px) + var(--pad, 0px) - var(--control) - var(--inset)); padding: 0 var(--inset); align-items: flex-end; }
+  /* A window wider than tall has the trackpad as a column beside the picture, which takes the whole height.
+     The keyboard's button and the pill share the column's top row, as they share the trackpad's top row below
+     a picture; the menu opens downwards from there (see `place`), and the pill gives way to the button. */
+  .touch.side .pad { top: 0; left: auto; width: var(--side); height: auto; border-top: 0; border-left: 1px solid var(--text); }
+  .touch.side .overlay { top: var(--inset); bottom: auto; flex-direction: column-reverse; }
+  /* Too little left above the phone's keyboard for a trackpad: the picture and the key bar have it. */
+  .touch.connected.cramped :is(.pad, .overlay) { display: none; }
+  .touch.side #keys { width: var(--control); padding: 0; }
+  .touch.side .pill { max-width: calc(var(--side) - var(--control) - 2 * var(--inset) - 8px); }
+  .touch.side #pill-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .touch .panel { touch-action: pan-y; max-height: calc(100vh - var(--below, 0px) - var(--pad, 0px) - var(--edge)); overflow-y: auto; }
   .touch.connected:not(.remote-cursor) .point { display: block; }
   .point { position: fixed; left: var(--point-x, 50%); top: var(--point-y, 50%); width: calc(var(--point-size, 12px) * 2 / 3); height: var(--point-size, 12px); background: 0 0 / 100% 100% no-repeat url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 21"><path d="M.5.9v17l4.500-4 3.500 6.600 3-1.600-3.500-6.400h5.500z" fill="white" stroke="black"/></svg>'); pointer-events: none; }
@@ -908,11 +918,13 @@ function showStatistics(frames, parts, received, allowed, heldBack, way) {
   $('now-picture').textContent =
     `${canvas.width} × ${canvas.height}${requested}${scale}, ${colourDetail} colour detail, ${way}, up to ${megabits(allowed)} Mbit/s`;
   $('notice').textContent = `This connection carries about ${megabits(allowed)} Mbit/s. Moving pictures are softened so the session stays responsive.`;
-  // A phone's pill is short enough to leave the trackpad's buttons beside it free.
-  const numbers = [`${frames} fps`, `${delay} ms`, ...(TOUCH ? [] : [`${megabits(received)} Mbit/s`]), way];
-  const shown = problems.length ? ['View only', ...(TOUCH ? numbers.slice(0, 1) : numbers)] : numbers;
+  // A phone's pill is short enough to leave the trackpad's buttons beside it free; in the trackpad's column it
+  // says only what the menu below it does not: no way, a state without its numbers, a transfer alone.
+  const side = document.body.classList.contains('side');
+  const numbers = [`${frames} fps`, `${delay} ms`, ...(TOUCH ? [] : [`${megabits(received)} Mbit/s`]), ...(side ? [] : [way])];
+  const shown = problems.length ? ['View only', ...(side ? [] : TOUCH ? numbers.slice(0, 1) : numbers)] : numbers;
   const transferring = transferWords();
-  $('pill-text').textContent = slow ? `Slow link / ${megabits(allowed)} Mbit/s` : [...shown, ...(transferring ? [transferring] : [])].join(' / ');
+  $('pill-text').textContent = slow ? `Slow link${side ? '' : ` / ${megabits(allowed)} Mbit/s`}` : (side && transferring ? [transferring] : [...shown, ...(transferring ? [transferring] : [])]).join(' / ');
   showTransfer();
   for (const [name, value] of Object.entries(parts)) {
     settings.querySelector(`.bar .${name}`).style.setProperty('--weight', Math.max(value, 0.5));
@@ -923,7 +935,7 @@ function showStatistics(frames, parts, received, allowed, heldBack, way) {
 // ---- Clipboard ----
 
 // The clipboard is kept the same on both sides: text, or else an image as PNG. The local one is offered whenever
-// this window gains focus (the browser asks for permission once), and what was copied remotely is written to the
+// this window gains focus, and on a computer as the session starts (the browser asks for permission once), and what was copied remotely is written to the
 // local clipboard. An image goes as a header, then in pieces the host takes one message at a time (ws.rs).
 const PNG = 'image/png', IMAGE_LIMIT = 16 << 20;
 let clipboard = '';   // the text last passed, or the hash of the image
@@ -1190,30 +1202,43 @@ function showPointer() {
 }
 
 // On a phone the picture is placed so that the remote pointer, `at` in the picture's pixels, is in the middle of
-// what is seen of it: the part of the window that the phone's keyboard, the key bar and the trackpad leave. At
-// `zoom` 1 the whole picture fits there, in the middle of what it does not fill. Zoomed in, the picture stays
+// what is seen of it: the part of the window that the phone's keyboard, the key bar and the trackpad leave. The
+// trackpad is below the picture, or beside it in a window wider than tall: a column of what the picture leaves of
+// the width at the window's full height, at least SIDE_LEAST px wide. Where the phone's keyboard leaves less than
+// CRAMPED px above the key bar, there is no trackpad. At `zoom` 1 the whole picture fits there, in the middle of
+// what it does not fill. Zoomed in, the picture stays
 // where it is near its edges and the pointer leaves the middle instead, so that nothing beside it is seen.
 const ARROW = 24;  // a desktop pointer's height in its pixels
+const SIDE_LEAST = 260, CRAMPED = 120;
 let at = null, zoom = 1;
 function place(resizePointer = true) {
   if (TOUCH) {
-    const seen = visualViewport, root = document.documentElement.style;
+    const seen = visualViewport, root = document.documentElement.style, keybar = $('keybar').offsetHeight;
     root.setProperty('--below', `${Math.max(innerHeight - seen.height - seen.offsetTop, 0)}px`);
-    const under = $('pad').offsetHeight + $('keybar').offsetHeight, height = Math.max(seen.height - under, 1);
-    const scale = pictureScale(innerWidth, height) * zoom;
+    const cramped = seen.height - keybar < CRAMPED, side = !cramped && innerWidth > innerHeight;
+    document.body.classList.toggle('cramped', cramped);
+    const column = Math.round(Math.max(innerWidth - (seen.height - keybar) * canvas.width / canvas.height, SIDE_LEAST));
+    document.body.classList.toggle('side', side);
+    root.setProperty('--side', `${column}px`);
+    const width = side ? innerWidth - column : innerWidth;
+    const under = side || cramped ? keybar : $('pad').offsetHeight + keybar, height = Math.max(seen.height - under, 1);
+    const scale = pictureScale(width, height) * zoom;
     at ??= { x: canvas.width / 2, y: canvas.height / 2 };  // until it is moved: the middle
     // Where the picture begins along one side of the window, of which `room` is seen from `start` on.
     const begin = (start, room, at, size) =>
       size <= room ? start + (room - size) / 2 : Math.min(start, Math.max(start + room - size, start + room / 2 - at));
-    const x = begin(0, innerWidth, at.x * scale, canvas.width * scale);
+    const x = begin(0, width, at.x * scale, canvas.width * scale);
     const y = begin(seen.offsetTop, height, at.y * scale, canvas.height * scale);
     canvas.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
-    root.setProperty('--pad', `${under}px`);
+    // What the menu leaves free: below the pill in the trackpad's top row; in the column, the pill's row and the
+    // key bar.
+    const row = $('keys').offsetHeight + 2 * parseFloat(getComputedStyle($('pad')).paddingTop);
+    root.setProperty('--pad', `${side ? keybar + row : under}px`);
     root.setProperty('--point-x', `${x + at.x * scale}px`);
     root.setProperty('--point-y', `${y + at.y * scale}px`);
     // The arrow that stands in for a pointer whose shape the host does not tell is part of the picture: as
     // large as a desktop's is in the host's pixels, shown as large as those are here.
-    root.setProperty('--point-size', `${ARROW * pictureScale(innerWidth, height, sourceSize) * zoom}px`);
+    root.setProperty('--point-size', `${ARROW * pictureScale(width, height, sourceSize) * zoom}px`);
     $('fit').hidden = zoom === 1;
   }
   if (resizePointer) showPointer();
@@ -1287,7 +1312,9 @@ function connect() {
       setConnected(true);
       // Kept in this browser so the next visit only needs a click. Anyone using this browser profile can read it.
       try { localStorage.password = login.password.value; } catch {}
-      offerClipboard();
+      // A phone asks before the page reads its clipboard: not as the session starts, over the picture, but
+      // when the page is come back to, as after copying in another app.
+      if (!TOUCH) offerClipboard();
     }
     video.feed(piece);
   }
