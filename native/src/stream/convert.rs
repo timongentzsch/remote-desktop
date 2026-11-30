@@ -26,32 +26,29 @@ pub fn bgrx_to_yuv(
     stride: usize,
     (width, height): (usize, usize),
     planes: [Plane; 3],
-    stacked: Option<&mut Vec<u8>>,
+    mut stacked: Option<&mut Vec<u8>>,
     red_first: bool,
 ) {
     let [y, u, v] = planes;
-    let Some(colour) = stacked else {
-        let convert = if red_first { yuv::rgba_to_yuv420 } else { yuv::bgra_to_yuv420 };
-        let mut image = planar((y.bytes, y.stride), (u.bytes, u.stride), (v.bytes, v.stride), (width, height));
-        convert(
-            &mut image,
-            pixels,
-            stride as u32,
-            YuvRange::Full,
-            YuvStandardMatrix::Bt709,
-            YuvConversionMode::Balanced,
-        )
-        .expect("the planes were allocated for this picture size");
-        return;
+    // Stacked, the brightness goes straight to the top half; the colour, at full size, first to `colour`.
+    let (convert, u_plane, v_plane) = match stacked.as_deref_mut() {
+        Some(colour) => {
+            colour.resize(2 * width * height, 0);
+            let (full_u, full_v) = colour.split_at_mut(width * height);
+            let convert = if red_first { yuv::rgba_to_yuv444 } else { yuv::bgra_to_yuv444 };
+            (convert, (full_u, width), (full_v, width))
+        }
+        None => {
+            let convert = if red_first { yuv::rgba_to_yuv420 } else { yuv::bgra_to_yuv420 };
+            (convert, (&mut *u.bytes, u.stride), (&mut *v.bytes, v.stride))
+        }
     };
-    // The brightness goes straight to the top half; the colour, at full size, first to `colour`.
-    colour.resize(2 * width * height, 0);
-    let (full_u, full_v) = colour.split_at_mut(width * height);
-    let convert = if red_first { yuv::rgba_to_yuv444 } else { yuv::bgra_to_yuv444 };
-    let mut image = planar((&mut y.bytes[..], y.stride), (full_u, width), (full_v, width), (width, height));
+    let mut image = planar((&mut *y.bytes, y.stride), u_plane, v_plane, (width, height));
     convert(&mut image, pixels, stride as u32, YuvRange::Full, YuvStandardMatrix::Bt709, YuvConversionMode::Balanced)
         .expect("the planes were allocated for this picture size");
-    stack(colour, (width, height), [y, u, v]);
+    if let Some(colour) = stacked {
+        stack(colour, (width, height), [y, u, v]);
+    }
 }
 
 fn planar<'a>(
