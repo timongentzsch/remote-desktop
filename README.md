@@ -114,7 +114,7 @@ connected. `remote-desktop serve ADDRESS` runs a host by hand on another address
 An installed host asks GitHub once a day for the newest release's `update` file: the version and the SHA-256
 of each binary, signed with Ed25519. The public key is in the binary, the private one a secret of the workflow
 that publishes releases. Only a signed list with a higher version counts, and only a binary with the listed
-hash is installed. The menu on the page says when there is a newer version.
+hash is installed. The login page says when there is a newer version.
 
 `remote-desktop update` installs it by hand, as `install` would. With `install --auto-update` the host does it
 itself, while nobody is connected:

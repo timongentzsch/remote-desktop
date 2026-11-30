@@ -233,14 +233,16 @@ fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
     let response = match served(path) {
         Some((content_type, mut body)) => {
             if path == "/" {
-                // The page hides its password field when none is needed, and says before the login when a newer
-                // version is out.
+                // The page hides its password field when none is needed, and says before the login which version
+                // runs and whether a newer one is out.
                 let open = if host.password.is_empty() { "class=\"open\" " } else { "" };
                 let newer = host.newer.lock().unwrap().clone().map_or(String::new(), |(version, automatic)| {
                     format!("data-newer=\"{version}\" data-automatic=\"{automatic}\" ")
                 });
-                body =
-                    String::from_utf8_lossy(&body).replacen("<html ", &format!("<html {open}{newer}"), 1).into_bytes();
+                let version = format!("data-version=\"{}\" ", crate::VERSION);
+                body = String::from_utf8_lossy(&body)
+                    .replacen("<html ", &format!("<html {open}{version}{newer}"), 1)
+                    .into_bytes();
             }
             ok(content_type, if content_type == FONT { FONT_KEEPING } else { "no-cache" }, &body)
         }

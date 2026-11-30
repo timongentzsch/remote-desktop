@@ -54,10 +54,13 @@
   .summary { margin: 0; max-width: 360px; min-height: 1.4em; font-size: 12px; color: var(--muted); text-align: center; white-space: pre-line; }
   .problem { color: var(--text); }
   .summary.warning, .warned :is(.amiss, .pill) { color: var(--warn); }
-  .connect .newer { padding: 0; text-align: center; }
+  /* Which version runs, and a newer one, in the corner of the login page. */
+  .version { position: absolute; right: max(var(--edge), env(safe-area-inset-right)); bottom: max(var(--edge), env(safe-area-inset-bottom)); margin: 0; display: flex; gap: 12px; font-size: 12px; color: var(--muted); }
+  .version a { text-decoration: none; }
+  .version a:hover { text-decoration: underline; }
   /* Before connecting, the panel has only its settings, under the login. */
   .connect .panel { flex: none; max-width: 360px; }
-  .connect .panel > :is(.amiss, .notice, .newer, .stats, .delay, .actions) { display: none; }
+  .connect .panel > :is(.amiss, .notice, .stats, .delay, .actions) { display: none; }
 
   /* Session */
   canvas { display: none; width: 100%; height: 100%; object-fit: contain; background: var(--ground); cursor: var(--pointer, default); }
@@ -77,8 +80,6 @@
   .pill { height: var(--control); padding: 0 var(--inset); display: flex; align-items: center; gap: 10px; border: 1px solid var(--text); background: var(--ground); }
   .dot { width: 8px; height: 8px; background: currentColor; }
   .slow .pill { background: var(--text); color: var(--ground); font-weight: 500; }
-  .pill .newer { padding: 0; }
-  .touch .pill .newer { display: none; }  /* a phone's pill leaves the trackpad's buttons free; the menu says it */
   /* While a session that ended is being taken up again, the pill stays in sight, hollow and dashed. */
   .waiting .pill { translate: none; border-style: dashed; }
   .waiting .dot { box-sizing: border-box; border: 1px solid currentColor; background: none; }
@@ -101,7 +102,7 @@
   /* A warning about the host colours the whole frame, the menu's edges and the pill, never a block inside it. */
   .warned :is(.panel, .pill), .warned .settings { border-color: var(--warn); }
   .warned .actions button + button { border-left-color: var(--warn); }
-  .newer { margin: 0; padding: 8px var(--inset); color: var(--newer); }
+  .newer { color: var(--newer); }
   .newer::before { content: "↑ "; }
   .stats, .delay { padding: 10px var(--inset) 8px; display: flex; flex-direction: column; gap: 2px; }
   .now { display: flex; gap: 18px; font-size: 16px; font-weight: 500; white-space: nowrap; }
@@ -223,14 +224,13 @@
     </label>
   </form>
   <p class="summary" id="summary"></p>
-  <p class="newer" id="newer-here" hidden></p>
+  <p class="version"><span id="running"></span><a class="newer" id="newer-here" target="_blank" rel="noopener" hidden></a></p>
 </main>
 
 <div class="overlay">
   <form class="panel" id="settings" hidden>
     <p class="amiss" id="amiss" hidden></p>
     <p class="notice" id="notice"></p>
-    <p class="newer" id="newer" hidden></p>
     <div class="stats">
       <div class="now"><output id="now-fps">–</output><output id="now-delay">–</output><output id="now-bitrate">–</output></div>
       <small id="now-picture">–</small>
@@ -327,7 +327,6 @@
   <button type="button" class="pill" id="pill">
     <span class="dot" aria-hidden="true"></span>
     <span id="pill-text">Connecting</span>
-    <span class="newer" id="pill-newer" hidden></span>
     <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"><path d="M2 8l4-4 4 4"/></svg>
   </button>
 </div>
@@ -736,13 +735,15 @@ function setConnected(on, problem = '', warning = false) {
   $('summary').classList.toggle('warning', warning);
 }
 
-// A newer version of the host than the one that runs, and whether that one installs it by itself: in the menu,
-// on the pill and under the login.
+// The version that runs, and a newer one with its release notes, in the login page's corner only. Hovering the
+// newer one says whether the host installs it by itself.
+$('running').textContent = document.documentElement.dataset.version ?? '';
 function showNewer(version, automatic) {
-  $('newer').textContent = $('newer-here').textContent =
-    `Version ${version} is out. ` + (automatic ? 'The host installs it once nobody is connected.' : 'On the host, run: remote-desktop update');
-  $('pill-newer').textContent = version;
-  for (const id of ['newer', 'newer-here', 'pill-newer']) $(id).hidden = !version;
+  const link = $('newer-here');
+  link.textContent = version;
+  link.href = `https://github.com/timongentzsch/remote-desktop/releases/tag/v${version}`;
+  link.title = automatic ? 'The host installs it once nobody is connected.' : 'On the host, run: remote-desktop update';
+  link.hidden = !version;
 }
 
 // Refreshes the pill and the panel: `frames` drawn in the last second, where the delay went (`parts`, in ms),
