@@ -1,7 +1,7 @@
-/* Hardware encoding on NVIDIA GPUs: H.264, at 4:2:0 or with full colour detail, or HEVC at 4:2:0 for a client
-   that decodes it. Not HEVC with full colour detail: Chrome on a Mac (158, macOS 27) took it and showed nothing,
-   without a word of error. The driver's libraries are loaded at run time, so the binary needs them neither to build nor
-   to start; where they are missing or the GPU has no encoder, nvenc_open fails and the caller uses x264. */
+/* Hardware encoding on NVIDIA GPUs: H.264, or HEVC for a client that decodes it, at 4:2:0 (full colour detail is
+   stacked into it before, see stream/convert.rs). The driver's libraries are loaded at run time, so the binary
+   needs them neither to build nor to start; where they are missing or the GPU has no encoder, nvenc_open fails
+   and the caller uses x264. */
 /* The loader reports what it cannot find; here a missing library is an ordinary case and needs no message. */
 #define FFNV_LOG_FUNC(logctx, msg, ...) ((void)(logctx))
 #define FFNV_DEBUG_LOG_FUNC(logctx, msg, ...) ((void)(logctx))
@@ -153,8 +153,7 @@ static int rows_of(const struct nvenc *encoder, int plane)
    encoders is destroyed while another is still in use. So this process has one encoder at a time. A second
    one is asked for when a client reconnects before its old session has wound down, and then the wait is
    short. If the encoder stays taken, because someone else is watching, the newcomer gets none and the caller
-   encodes with x264. Who was refused a moment ago does not wait again: the caller tries twice, the second
-   time with less colour detail. */
+   encodes with x264. Who was refused a moment ago does not wait again. */
 static pthread_mutex_t turn = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t released = PTHREAD_COND_INITIALIZER;
 static int taken;

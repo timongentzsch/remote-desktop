@@ -184,16 +184,23 @@ struct Probe {
     latest: Mark,
 }
 
-/// The client's shortest round trip of the last minute or two.
-struct Fastest {
+/// The shortest round trip of the last stretch of `memory` and the one before it. Older ones are forgotten:
+/// the way may have become longer for good, as when a relay takes over from a direct path.
+#[derive(Clone, Copy)]
+pub struct Fastest {
+    memory: Duration,
     recent: Option<Duration>,
     earlier: Option<Duration>,
     turned: Instant,
 }
 
 impl Fastest {
-    fn note(&mut self, now: Instant, round_trip: Option<Duration>) {
-        if now.duration_since(self.turned) >= MEMORY {
+    pub fn new(now: Instant, memory: Duration) -> Self {
+        Self { memory, recent: None, earlier: None, turned: now }
+    }
+
+    pub fn note(&mut self, now: Instant, round_trip: Option<Duration>) {
+        if now.duration_since(self.turned) >= self.memory {
             self.earlier = self.recent.take();
             self.turned = now;
         }
@@ -202,7 +209,7 @@ impl Fastest {
         }
     }
 
-    fn get(&self) -> Option<Duration> {
+    pub fn get(&self) -> Option<Duration> {
         [self.recent, self.earlier].into_iter().flatten().min()
     }
 }
@@ -234,7 +241,7 @@ impl Controller {
             patience: REST,
             raised: None,
             before: None,
-            fastest: Fastest { recent: None, earlier: None, turned: now },
+            fastest: Fastest::new(now, MEMORY),
         }
     }
 
@@ -420,6 +427,22 @@ mod tests {
 
     const TICK: Duration = Duration::from_millis(5);
     const ROUND_TRIP: Duration = Duration::from_millis(20);
+
+    /// A reading at `now` of a connection that carries nothing: one frame, nothing coarse, nothing held up.
+    fn reading(now: Instant) -> Reading {
+        Reading {
+            now,
+            written: 0,
+            received: None,
+            round_trip: Some(ROUND_TRIP),
+            lost: None,
+            frames: 1,
+            coarse: 0,
+            held_up: Duration::ZERO,
+            ceiling: HIGHEST,
+            patience: PATIENCE,
+        }
+    }
     const PATIENCE: Duration = Duration::from_millis(75);
 
     /// A session on a made-up link that carries `capacity` kbit/s, with a client that reports ten times a
@@ -508,16 +531,13 @@ mod tests {
                 let delay = if self.queues { queued } else { Duration::ZERO };
                 self.worst_delay = self.worst_delay.max(delay);
                 let verdict = self.controller.step(&Reading {
-                    now: self.now,
                     written: self.written,
                     received: self.report,
                     round_trip: Some(self.round_trip + delay),
-                    lost: None,
                     frames,
-                    coarse: 0,
                     held_up,
                     ceiling: self.ceiling,
-                    patience: PATIENCE,
+                    ..reading(self.now)
                 });
                 let padding = (verdict.padding as u64).min(room);
                 self.written += padding;
@@ -591,18 +611,7 @@ mod tests {
         let mut probed = false;
         for tick in 0..600 {
             let at = now + tick * TICK;
-            let verdict = controller.step(&Reading {
-                now: at,
-                written: 0,
-                received: Some((at, 0)),
-                round_trip: Some(ROUND_TRIP),
-                lost: None,
-                frames: 1,
-                coarse: 1,
-                held_up: Duration::ZERO,
-                ceiling: HIGHEST,
-                patience: PATIENCE,
-            });
+            let verdict = controller.step(&Reading { received: Some((at, 0)), coarse: 1, ..reading(at) });
             probed |= verdict.probing;
         }
         assert!(probed, "an encoder that cannot make do with its rate gets the link probed");
@@ -625,18 +634,7 @@ mod tests {
         let now = Instant::now();
         let mut controller = Controller::new(now, HIGHEST, 0);
         for tick in 0..2000 {
-            let verdict = controller.step(&Reading {
-                now: now + tick * TICK,
-                written: 0,
-                received: None,
-                round_trip: None,
-                lost: None,
-                frames: 1,
-                coarse: 0,
-                held_up: Duration::ZERO,
-                ceiling: HIGHEST,
-                patience: PATIENCE,
-            });
+            let verdict = controller.step(&Reading { round_trip: None, ..reading(now + tick * TICK) });
             assert_eq!((verdict.kbps, verdict.padding), (start(HIGHEST), 0));
         }
     }
@@ -649,16 +647,10 @@ mod tests {
         for tick in 1..=600u64 {
             let (now, written) = (start + TICK * tick as u32, tick * 2500);
             let verdict = controller.step(&Reading {
-                now,
                 written,
                 received: Some((now, written / 2)),
-                round_trip: Some(ROUND_TRIP),
                 lost: Some(0.5),
-                frames: 1,
-                coarse: 0,
-                held_up: Duration::ZERO,
-                ceiling: HIGHEST,
-                patience: PATIENCE,
+                ..reading(now)
             });
             kbps = verdict.kbps;
         }
@@ -690,7 +682,7 @@ mod tests {
     #[test]
     fn the_shortest_round_trip_is_forgotten_after_a_while() {
         let start = Instant::now();
-        let mut fastest = Fastest { recent: None, earlier: None, turned: start };
+        let mut fastest = Fastest::new(start, MEMORY);
         fastest.note(start, Some(Duration::from_millis(20)));
         fastest.note(start + MEMORY, Some(Duration::from_millis(300)));
         assert_eq!(fastest.get(), Some(Duration::from_millis(20)));

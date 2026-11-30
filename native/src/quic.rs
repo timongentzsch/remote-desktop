@@ -27,7 +27,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::certificate::{self, RENEWAL};
 use crate::platform::Waker;
-use crate::rate::Mark;
+use crate::rate::{Fastest, Mark};
 
 /// Browsers accept a certificate by its fingerprint alone, without anyone having to trust it first, if it is
 /// valid for no more than two weeks. So the endpoint makes its own, and a new one every day.
@@ -128,14 +128,10 @@ struct Counts {
 struct Counting {
     counts: Arc<Counts>,
     started: Instant,
-    /// The shortest round trip since `turned`, and that of the stretch before, in microseconds. Older ones are
-    /// forgotten: the way may have become longer for good, as when a relay takes over from a direct path.
-    recent: u32,
-    earlier: u32,
-    turned: Instant,
+    fastest: Fastest,
 }
 
-/// How long a stretch is of which the shortest round trip is remembered. The one before it counts as well.
+/// How long a stretch is of which the shortest round trip is remembered.
 const MEMORY: Duration = Duration::from_secs(10);
 
 impl Controller for Counting {
@@ -147,11 +143,9 @@ impl Controller for Counting {
         self.counts.acknowledged_at.store(now.duration_since(self.started).as_micros() as u64, Ordering::Relaxed);
         self.counts.round_trip_micros.store(rtt.get().as_micros() as u32, Ordering::Relaxed);
         let took = now.duration_since(sent);
-        if now.duration_since(self.turned) >= MEMORY {
-            (self.earlier, self.recent, self.turned) = (self.recent, u32::MAX, now);
-        }
-        self.recent = self.recent.min(took.as_micros() as u32);
-        self.counts.shortest_micros.store(self.recent.min(self.earlier), Ordering::Relaxed);
+        self.fastest.note(now, Some(took));
+        let shortest = self.fastest.get().map_or(u32::MAX, |shortest| shortest.as_micros() as u32);
+        self.counts.shortest_micros.store(shortest, Ordering::Relaxed);
         let off = took.abs_diff(rtt.get()).as_micros() as u32;
         let swing = self.counts.swing_micros.load(Ordering::Relaxed);
         self.counts.swing_micros.store(swing - swing / 8 + off / 8, Ordering::Relaxed);
@@ -190,7 +184,7 @@ impl ControllerFactory for Counters {
     fn build(self: Arc<Self>, now: Instant, _: u16) -> Box<dyn Controller> {
         let counts = Arc::new(Counts::default());
         *self.latest.lock().unwrap() = Some(counts.clone());
-        Box::new(Counting { counts, started: self.started, recent: u32::MAX, earlier: u32::MAX, turned: now })
+        Box::new(Counting { counts, started: self.started, fastest: Fastest::new(now, MEMORY) })
     }
 }
 

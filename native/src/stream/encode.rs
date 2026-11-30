@@ -80,18 +80,21 @@ const FRAME_COARSE: c_int = 1;
 const FRAME_HELD_BACK: c_int = 2;
 const FRAME_POOR: c_int = 4;
 const FRAME_RECOVERED: c_int = 8;
+/// What `encoder_codec` says of HEVC.
+const CODEC_HEVC: c_int = 1;
 
-/// What the next frame is to be.
+/// What the next frame is to be, by the number encoder.h gives it.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(i32)]
 pub enum Want {
     /// Whatever the encoder makes next.
-    Next,
+    Next = 0,
     /// One that needs no frame before it.
-    Keyframe,
+    Keyframe = 1,
     /// One that a client can decode which has the frame confirmed (see `Encoder::encode`) but perhaps none
     /// after it: one that refers to no later frame where the encoder can make it (`Encoded::recovered`), a
     /// keyframe otherwise.
-    Recover,
+    Recover = 2,
 }
 
 /// A frame to encode, as `struct encode_request` in encoder.h.
@@ -172,13 +175,9 @@ fn gpu_can_encode() -> bool {
     })
 }
 
-/// The picture the probe opens an encoder for: width, height, frame rate and bitrate.
-const PROBE_PICTURE: (usize, usize, u32, u32) = (256, 256, 30, 1000);
-
 /// What the `PROBE` command answers: whether a small ordinary picture can be encoded on the GPU.
 pub fn probe() -> bool {
-    let (width, height, fps, kbps) = PROBE_PICTURE;
-    Encoder::open_on(true, Setup::new(width, height, fps, kbps, 0)).is_some()
+    Encoder::open_on(true, Setup::new(256, 256, 30, 1000, 0)).is_some()
 }
 
 pub struct Encoder {
@@ -206,7 +205,7 @@ impl Encoder {
         }
         // The name is a string constant of the C side's.
         let name = unsafe { CStr::from_ptr(encoder_name(raw)) }.to_str().unwrap_or("?");
-        let codec = if unsafe { encoder_codec(raw) } == 1 { Codec::Hevc } else { Codec::H264 };
+        let codec = if unsafe { encoder_codec(raw) } == CODEC_HEVC { Codec::Hevc } else { Codec::H264 };
         Some(Self { raw, width, height, gpu, name, codec })
     }
 
@@ -265,13 +264,8 @@ impl Encoder {
     /// Encodes the picture in `planes` as frame `id`, which counts up from frame to frame, and as `want` says.
     /// `confirmed` is the latest frame the client is known to have, which tells the encoder what to keep.
     pub fn encode(&mut self, id: u64, want: Want, confirmed: Option<u64>) -> Option<Encoded<'_>> {
-        let kind = match want {
-            Want::Next => 0,
-            Want::Keyframe => 1,
-            Want::Recover => 2,
-        };
         let confirmed = confirmed.map_or(-1, |frame| frame as i64);
-        let request = Request { id: id as i64, kind, confirmed };
+        let request = Request { id: id as i64, kind: want as c_int, confirmed };
         let (mut data, mut keyframe, mut flags) = (ptr::null_mut(), 0, 0);
         let size = unsafe { encoder_encode(self.raw, &request, &mut data, &mut keyframe, &mut flags) };
         // The access unit stays valid until the next call into the encoder, which needs `&mut self`.

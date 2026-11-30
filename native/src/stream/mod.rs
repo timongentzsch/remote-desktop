@@ -100,8 +100,10 @@ const FIRST_EFFORT: u32 = 1;
 /// `FULL_CHROMA_COST`th of the budget and fine as they are, after a `Rest`.
 const FULL_CHROMA_COST: u32 = 2;
 /// The largest picture, in pixels, that full colour detail is sent for: stacked at twice the height it must fit a
-/// decoder at H.264's level 5.1 (36864 blocks of 16x16), which every decoder the page uses takes.
+/// decoder at H.264's level 5.1 (36864 blocks of 16x16), or HEVC's at 5.0 and 5.1, which every decoder the page
+/// uses takes.
 const STACKED_MOST: usize = 36864 * 256;
+const STACKED_MOST_HEVC: usize = 8912896;
 
 /// Where the client leaves the picture's size to the host, a settled bitrate cap at which most new
 /// frames come out poor (see encoder.h) makes the picture a step smaller (see `capture::HEIGHTS`): fewer pixels,
@@ -318,10 +320,7 @@ impl Stream {
     /// green, red and a fourth byte that is ignored.
     pub fn picture(&mut self, pixels: &[u8], stride: usize, width: usize, height: usize) {
         let started = Instant::now();
-        if (self.encoder.is_none() || self.screen != (width, height) || self.reopen)
-            && let Err(reason) = self.open(width, height)
-        {
-            self.ended = Some(Err(reason));
+        if !self.ready(width, height) {
             return;
         }
         let Some(encoder) = &mut self.encoder else { return };
@@ -336,18 +335,24 @@ impl Stream {
         self.encode_picture(started);
     }
 
+    /// Whether an encoder is open for a screen of `width` x `height`, opening one where none is or another is
+    /// due; where that fails, the stream ends.
+    fn ready(&mut self, width: usize, height: usize) -> bool {
+        if (self.encoder.is_none() || self.screen != (width, height) || self.reopen)
+            && let Err(reason) = self.open(width, height)
+        {
+            self.ended = Some(Err(reason));
+            return false;
+        }
+        true
+    }
+
     /// A buffer on the GPU for a screen of `width` x `height` to be copied into, where the encoder takes its
     /// pictures that way, and which encoder it belongs to (see `gpu_picture`). None where it does not, or where
     /// the pictures carry full colour detail, which is packed in memory: the capture then hands over pictures in
     /// memory (`picture`).
     pub fn gpu_buffer(&mut self, width: usize, height: usize) -> Option<(GpuBuffer, u64)> {
-        if (self.encoder.is_none() || self.screen != (width, height) || self.reopen)
-            && let Err(reason) = self.open(width, height)
-        {
-            self.ended = Some(Err(reason));
-            return None;
-        }
-        if self.stacked {
+        if !self.ready(width, height) || self.stacked {
             return None;
         }
         let buffer = self.encoder.as_mut()?.gpu_buffer(width, height)?;
@@ -500,7 +505,8 @@ impl Stream {
         self.shrinker = if shrinking { Some(Shrinker::new(self.screen, (width, height))?) } else { None };
         let (fps, kbps) = (self.settings.fps, self.settings.kbps);
         // Full colour detail doubles the encoded picture's height, which decoders take up to a size.
-        self.stacked = self.settings.full_chroma && 2 * width * height <= STACKED_MOST;
+        let most = if self.settings.hevc { STACKED_MOST_HEVC } else { STACKED_MOST };
+        self.stacked = self.settings.full_chroma && 2 * width * height <= most;
         let buffer = moving_buffer(self.shared.patience.load(Ordering::Relaxed), fps);
         let encoded_height = if self.stacked { 2 * height } else { height };
         let setup = Setup {
