@@ -26,6 +26,6 @@ done
 until docker exec rd-rate-host python3 -c "import socket; socket.create_connection(('127.0.0.1', 8765), 1)" 2>/dev/null; do sleep 1; done
 sleep 3
 printf '%-5s round trip %3s ms%s, loss %s: ' $cc $rtt "${5:+ swinging by $swing}" "${LOSS:-$loss%}"
-# Without WebTransport in the page, video stays on TCP.
-docker exec ${DETAIL:+-e DETAIL=1} ${TELL:+-e TELL="$TELL"} -e SET="${TCP:+window.WebTransport = undefined; }$SET" rd-rate-client node late-check.mjs https://rd-rate-host:8765/ $seconds
+# Without WebTransport in the page, video stays on TCP. Frames are asked for in 4:2:0, whose lateness can be told.
+docker exec ${DETAIL:+-e DETAIL=1} ${TELL:+-e TELL="$TELL"} -e SET="settings.chroma.value = \"420\"; ${TCP:+window.WebTransport = undefined; }$SET" rd-rate-client node late-check.mjs https://rd-rate-host:8765/ $seconds
 clean

@@ -1,7 +1,9 @@
 // Watches the stream through the client page in headless Chrome and tells how late frames were drawn: each
 // frame carries the time the host finished encoding it, so the time from there to the picture, less the same
-// for the run's quickest frame, is what the way in between added. Host and browser must share a clock, as two
-// containers on one machine do. Browser refresh callbacks sample which draws can reach distinct refreshes.
+// for the run's quickest frame, is what the way in between added. Only frames drawn as decoded carry it, not
+// those with full colour detail, which are put together first: ask for 4:2:0 (settings.chroma.value = "420").
+// Host and browser must share a clock, as two containers on one machine do. Browser refresh callbacks sample
+// which draws can reach distinct refreshes.
 // Arguments: the page's address, seconds to watch.
 import { sleep, withPage } from './browser.mjs';
 
@@ -24,7 +26,8 @@ const measured = await withPage(address, async ({ evaluate }) => {
     context.drawImage = (frame, ...place) => {
       draw(frame, ...place);
       drawn.push(performance.now());
-      took.push(performance.timeOrigin + performance.now() - frame.timestamp / 1000);
+      // A stacked picture is drawn from the canvas it was put together in, which has no time of its own.
+      if (frame.timestamp !== undefined) took.push(performance.timeOrigin + performance.now() - frame.timestamp / 1000);
     };
     const start = performance.now();
     await new Promise(done => setTimeout(done, ${+seconds * 1000}));
