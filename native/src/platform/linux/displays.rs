@@ -18,7 +18,6 @@ fn asleep(connectors: impl Iterator<Item = (String, String)>) -> bool {
     connected.peek().is_some() && connected.all(|(_, power)| power != "On\n")
 }
 
-/// Capture gets no frames from a sleeping display, and a key press wakes it.
 pub fn wake_displays(input: &Input) {
     let asleep = || {
         asleep(fs::read_dir(DISPLAYS).into_iter().flatten().flatten().map(|connector| {

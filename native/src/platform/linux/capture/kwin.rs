@@ -9,7 +9,6 @@ use crate::platform::linux::compositor::{self, bind, lost};
 use crate::platform::linux::kwin::{Cast, POINTER_EMBEDDED, POINTER_METADATA};
 use crate::stream::Stream;
 
-/// Captures the chosen output until the stream is no longer wanted or KDE ends the cast.
 pub fn run(stream: Stream) -> Result<(), String> {
     let (_connection, globals, mut events) = compositor::connect::<Cast>()?;
     let queue = events.handle();

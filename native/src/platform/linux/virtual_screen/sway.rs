@@ -16,7 +16,6 @@ pub struct Output {
 }
 
 impl Output {
-    /// Makes the output for `window` at `fps` frames a second and switches the machine's own screens off.
     pub fn create(window: Window, fps: u32) -> Result<Self, String> {
         let before = sway::outputs()?;
         sway::command("create_output")?;
@@ -42,7 +41,6 @@ impl Output {
         &self.name
     }
 
-    /// Gives the screen the size of the client's window as it is now.
     pub fn resize(&self, window: Window) -> Result<(), String> {
         let (width, height) = window.pixels();
         let (name, fps, scale) = (&self.name, self.fps, window.scale());
@@ -56,7 +54,6 @@ impl Drop for Output {
     }
 }
 
-/// Brings the machine's screens back if a host ended with a virtual screen up, as one that crashed would.
 pub fn restore_leftover() {
     if NOTE.read().is_some() && sway::running() {
         restore(None);

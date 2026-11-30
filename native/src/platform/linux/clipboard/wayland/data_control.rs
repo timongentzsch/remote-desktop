@@ -62,7 +62,6 @@ struct Clipboard {
 }
 
 impl Clipboard {
-    /// Puts what the client copied on the desktop's clipboard.
     fn set(&mut self, clip: Clip, queue: &QueueHandle<Self>) {
         if !fresh(&mut self.last, &clip) {
             return;
@@ -77,7 +76,7 @@ impl Clipboard {
         }
     }
 
-    /// Reads an offer as `kind`. The owning application writes it into a pipe; one that stalls is given up on.
+    /// Reads an offer as `kind`, which its application writes into a pipe.
     fn receive(&self, offer: &Offer, kind: &str) -> Option<Clip> {
         let (reading, writing) = std::io::pipe().ok()?;
         offer.receive(kind.to_string(), writing.as_fd());
@@ -134,8 +133,7 @@ impl Dispatch<Source, ()> for Clipboard {
                     std::thread::spawn(move || drop(File::from(fd).write_all(&content(&clip, &mime_type))));
                 }
             }
-            // Something else was copied on the desktop, so what this side copied is no longer the
-            // clipboard's.
+            // Something else was copied on the desktop.
             source::Event::Cancelled => {
                 if current.is_some() {
                     state.own = None;

@@ -35,7 +35,6 @@ pub struct Output {
 }
 
 impl Output {
-    /// Makes the output for `window` at `fps` frames a second and switches the machine's own screens off.
     pub fn create(window: Window, fps: u32) -> Result<Self, String> {
         let own: Vec<String> = screen::list().into_iter().map(|screen| screen.name).collect();
         let stop = Arc::new(AtomicBool::new(false));

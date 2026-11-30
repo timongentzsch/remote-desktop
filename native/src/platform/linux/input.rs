@@ -79,7 +79,6 @@ impl Input {
         input
     }
 
-    /// Makes the keyboard and the pointer, unless they are there.
     fn make(&self) -> io::Result<()> {
         if self.devices.get().is_none() {
             let keyboard = device("Remote desktop keyboard", &(1..KEYS).collect::<Vec<_>>(), &[], &[])?;

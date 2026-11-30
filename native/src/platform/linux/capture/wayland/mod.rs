@@ -33,7 +33,6 @@ pub fn offered(protocols: &[String]) -> bool {
     protocols.iter().any(|name| name == ext::PROTOCOL || name == wlr::PROTOCOL)
 }
 
-/// Captures the chosen output until the stream is no longer wanted or the compositor ends the capture.
 pub fn run(mut stream: Stream) -> Result<(), String> {
     while stream.wanted() {
         stream = capture(stream)?;
@@ -272,7 +271,6 @@ impl Capture {
     }
 }
 
-/// Turns a picture whose rows run from the bottom up the right way round.
 fn flip(pixels: &mut [u8], stride: usize, height: usize) {
     for row in 0..height / 2 {
         let (upper, lower) = pixels.split_at_mut((height - 1 - row) * stride);
@@ -344,7 +342,6 @@ delegate_noop!(Capture: ZwlrOutputPowerManagerV1);
 mod tests {
     #[test]
     fn flipping_reverses_the_rows() {
-        // Three rows of two bytes, the middle one staying where it is.
         let mut pixels = [1, 1, 2, 2, 3, 3];
         super::flip(&mut pixels, 2, 3);
         assert_eq!(pixels, [3, 3, 2, 2, 1, 1]);

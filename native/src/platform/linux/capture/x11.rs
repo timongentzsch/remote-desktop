@@ -16,7 +16,6 @@ use crate::platform::linux::xserver::{self, Events};
 use crate::screen;
 use crate::stream::Stream;
 
-/// Captures the chosen screen until the stream is no longer wanted.
 pub fn run(mut stream: Stream) -> Result<(), String> {
     // A screen that changes size is simply captured anew.
     while capture(&mut stream).map_err(|error| format!("no Wayland compositor, and the X server: {error}"))?

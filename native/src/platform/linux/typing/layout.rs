@@ -46,7 +46,6 @@ impl Dispatch<WlKeyboard, ()> for Hearing {
     }
 }
 
-/// The layout of the desktop's keyboard, as the compositor tells every client that asks for the keyboard.
 pub fn of_desktop() -> Option<Layout> {
     let (_, globals, mut events) = compositor::connect::<Hearing>().ok()?;
     let seat: WlSeat = compositor::bind(&globals, &events.handle()).ok()?;

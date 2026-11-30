@@ -1,6 +1,5 @@
-//! The clipboard in both directions. One thread per session watches the desktop's clipboard and tells the
-//! client when it changes, and puts what the client copied onto the desktop's clipboard. How that is
-//! done on a kind of desktop is a module here with one function, `run`.
+//! The clipboard in both directions: one thread per session tells the client what the desktop copies and puts
+//! what the client copied on the desktop's clipboard. Each kind of desktop is a module here with a `run`.
 
 mod mutter;
 mod x11;
@@ -74,7 +73,6 @@ fn candidates(offered: &[String]) -> Vec<&'static str> {
     [Some(URI_LIST).filter(|kind| has(kind)), text, Some(PNG).filter(|kind| has(kind))].into_iter().flatten().collect()
 }
 
-/// The types to offer for `clip`.
 fn kinds(clip: &Clip) -> &'static [&'static str] {
     match clip {
         Clip::Text(_) => &TEXT_TYPES,

@@ -29,21 +29,16 @@ pub fn run(inbox: &Inbox, shared: &Shared, mut copied: Copied) -> Result<(), Str
     mutter.call(&session, SESSION, "Start", &[])?;
     mutter.call(&session, SESSION, "EnableClipboard", &[gnome::options(Vec::new())])?;
 
-    // What this side offers, and what was last passed in either direction, so that it is not passed straight
-    // back.
     let (mut own, mut last) = (None::<Clip>, None::<Clip>);
     while !shared.stop.load(Ordering::Relaxed) {
         if let Some(signal) = mutter.signal(LOOK)? {
             match signal.dynheader.member.as_deref() {
-                // Something was copied on the desktop: fetch it if it is text, an image or files,
-                // and not this side's own.
                 Some("SelectionOwnerChanged") => {
                     let change = signal.body.parser().get::<HashMap<String, Variant>>().map_err(unreadable)?;
                     let ours = change.get("session-is-owner").and_then(|ours| ours.get::<bool>().ok()).unwrap_or(false);
                     let offered =
                         change.get("mime-types").and_then(|kinds| kinds.get::<Vec<String>>().ok()).unwrap_or_default();
-                    // Each type in turn, until one gives a clip. By the time it is asked for, the content may have
-                    // been replaced; then Mutter refuses.
+                    // By the time a type is asked for, the content may have been replaced; then Mutter refuses.
                     let kinds = if ours { Vec::new() } else { candidates(&offered) };
                     let clip = kinds.into_iter().find_map(|kind| {
                         let reply = mutter.call(&session, SESSION, "SelectionRead", &[kind.into()]).ok()?;

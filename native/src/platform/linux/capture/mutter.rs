@@ -24,7 +24,6 @@ const CURSOR_EMBEDDED: u32 = 1;
 /// Not in the picture, but its shape told beside it, for the client to draw.
 const CURSOR_METADATA: u32 = 2;
 
-/// Captures the chosen monitor until the stream is no longer wanted or GNOME ends the cast.
 pub fn run(stream: Stream) -> Result<(), String> {
     let unavailable = "this desktop offers no screen capture this program knows: it needs a Wayland capture protocol, GNOME, KDE or X11";
     let mut mutter = Service::connect(SERVICE).map_err(|_| unavailable)?;

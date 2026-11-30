@@ -31,7 +31,6 @@ impl Output {
         Ok(Self { window })
     }
 
-    /// The window the capture makes the monitor for.
     pub fn window(&self) -> Window {
         self.window
     }

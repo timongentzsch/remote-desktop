@@ -215,8 +215,7 @@ fn own_desktop() -> Desktop {
     LEADING.iter().filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?))).collect()
 }
 
-/// Makes `desktop` the one this process is in: what it knew of a session goes, and what leads to this one is
-/// set.
+/// Makes `desktop` the one this process is in.
 fn take_over(desktop: &Desktop) {
     for name in OF_THE_SESSION {
         unsafe { std::env::remove_var(name) };

@@ -59,7 +59,6 @@ impl Typist {
         }
     }
 
-    /// The desktop's own keyboard layout, for what is typed as keys.
     pub fn layout(&self) -> Option<&Layout> {
         self.layout.as_ref()
     }

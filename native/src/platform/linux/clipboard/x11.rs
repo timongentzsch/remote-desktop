@@ -63,9 +63,7 @@ fn share(inbox: &Inbox, shared: &Shared, mut copied: Copied) -> Result<(), Failu
     // What is on the clipboard already goes to the client too.
     x.convert_selection(window, atoms.clipboard, atoms.targets, atoms.received, x11rb::CURRENT_TIME)?;
 
-    // What this side offers while it owns the selection, what was last passed in either direction, so that it is
-    // not passed straight back, the types still to ask the owner for, and the content an owner is handing over in
-    // instalments, by its type.
+    // The types still to ask the owner for, and the content an owner is handing over in instalments, by its type.
     let (mut own, mut last) = (None::<Clip>, None::<Clip>);
     let mut asking: Vec<&str> = Vec::new();
     let mut instalments: Option<(Atom, Vec<u8>)> = None;
@@ -174,7 +172,6 @@ impl Atoms {
     }
 }
 
-/// Asks the owner for the next of the types still to ask for, if any are left.
 fn ask_next(x: &RustConnection, window: u32, atoms: &Atoms, asking: &mut Vec<&str>, time: u32) -> Result<(), Failure> {
     if !asking.is_empty()
         && let Some(kind) = atoms.atom(asking.remove(0))

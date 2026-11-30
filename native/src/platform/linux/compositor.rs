@@ -112,7 +112,6 @@ pub fn turn<State>(
     Ok(())
 }
 
-/// The names of the protocols the compositor offers.
 pub fn protocols() -> Result<Vec<String>, String> {
     let (_, globals, _) = connect::<Listing>()?;
     Ok(globals.contents().with_list(|list| list.iter().map(|global| global.interface.clone()).collect()))
@@ -211,7 +210,6 @@ fn outputs() -> Result<Vec<(u32, Screen)>, String> {
     Ok(found.into_iter().map(|(number, _)| number).zip(listing.0.into_iter().enumerate().map(screen)).collect())
 }
 
-/// The compositor's outputs as screens, in its own order.
 pub fn screens() -> Result<Vec<Screen>, String> {
     Ok(outputs()?.into_iter().map(|(_, screen)| screen).collect())
 }

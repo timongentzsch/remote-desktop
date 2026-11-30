@@ -79,7 +79,6 @@ impl VirtualScreen {
         }
     }
 
-    /// Makes the screen for `window` at `fps` frames a second.
     pub fn create(window: Window, fps: u32, _screen: Option<&str>) -> Result<Self, String> {
         let turn = Turn::take()?;
         let made = if hyprland::running() {
@@ -98,7 +97,6 @@ impl VirtualScreen {
         Ok(Self { made, _turn: turn })
     }
 
-    /// Gives the screen the size of the client's window as it is now.
     pub fn resize(&mut self, window: Window) -> Result<(), String> {
         match &mut self.made {
             Made::Headless(output) => output.resize(window),

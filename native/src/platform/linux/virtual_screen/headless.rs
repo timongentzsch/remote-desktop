@@ -43,7 +43,6 @@ impl Set {
 pub struct Output(());
 
 impl Output {
-    /// Makes the output for `window` at `fps` frames a second and switches the machine's own screens off.
     pub fn create(window: Window, fps: u32) -> Result<Self, String> {
         // From here on, dropping it undoes what was done, also after a failure halfway.
         let made = Self(());
@@ -71,7 +70,6 @@ impl Output {
         Ok(made)
     }
 
-    /// Gives the screen the size of the client's window as it is now.
     pub fn resize(&self, window: Window) -> Result<(), String> {
         let mut set = SET.lock().unwrap();
         let Some(set) = &mut *set else { return Ok(()) };
@@ -95,7 +93,6 @@ impl Drop for Output {
     }
 }
 
-/// Brings the machine's screens back if a host ended with a virtual screen up, as one that crashed would.
 pub fn restore_leftover() {
     if NOTE.read().is_some() && hyprland::running() {
         restore();
