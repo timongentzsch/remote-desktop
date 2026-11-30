@@ -1,5 +1,6 @@
-//! What goes over the clipboard, on every system: text, or else an image as PNG. Where what was copied comes as
-//! both, as a spreadsheet's cells do, the text is taken.
+//! What goes over the clipboard, on every system: files, text, or an image as PNG, in that order where what was
+//! copied comes as several: a file manager offers its files' paths as text too, and a spreadsheet's cells a
+//! picture of themselves.
 
 /// Longer texts and larger images are not passed on.
 pub const TEXT_LIMIT: usize = 1 << 20;
@@ -11,6 +12,8 @@ pub const PNG: &str = "image/png";
 pub enum Clip {
     Text(String),
     Image(Vec<u8>),
+    /// Files on the host: offered to the client, which may download them, and what it uploaded, to be pasted.
+    Files(Vec<std::path::PathBuf>),
 }
 
 /// Receives what is newly on the desktop's clipboard.

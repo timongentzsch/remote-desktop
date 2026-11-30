@@ -1,4 +1,4 @@
-/* The Mac's clipboard, for clipboard.rs: its text or image, and how many times it changed. */
+/* The Mac's clipboard, for clipboard.rs: its files, text or image, and how many times it changed. */
 #import <AppKit/AppKit.h>
 
 long pasteboard_changes(void)
@@ -25,6 +25,37 @@ long pasteboard_read(char *out, long capacity, int *image)
         return -1;
     memcpy(out, bytes.bytes, bytes.length);
     return (long)bytes.length;
+}
+
+/* Copies the paths of the files on the clipboard into `out` as UTF-8, one a line. Returns their length, or -1
+   where there are none or they do not fit in `capacity` bytes. */
+long pasteboard_read_files(char *out, long capacity)
+{
+    NSArray<NSURL *> *urls = [[NSPasteboard generalPasteboard] readObjectsForClasses:@[ [NSURL class] ]
+                                                                             options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}];
+    if (urls.count == 0)
+        return -1;
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    for (NSURL *url in urls)
+        [paths addObject:url.path];
+    NSData *bytes = [[paths componentsJoinedByString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+    if ((long)bytes.length > capacity)
+        return -1;
+    memcpy(out, bytes.bytes, bytes.length);
+    return (long)bytes.length;
+}
+
+/* Puts files on the clipboard, given as UTF-8 paths, one a line, as Finder does when it copies them. */
+void pasteboard_write_files(const char *paths, long length)
+{
+    NSString *all = [[NSString alloc] initWithBytes:paths length:length encoding:NSUTF8StringEncoding];
+    NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+    for (NSString *path in [all componentsSeparatedByString:@"\n"])
+        if (path.length)
+            [urls addObject:[NSURL fileURLWithPath:path]];
+    NSPasteboard *board = [NSPasteboard generalPasteboard];
+    [board clearContents];
+    [board writeObjects:urls];
 }
 
 /* Puts text, or a PNG image, on the clipboard. An image goes as TIFF too, which older programs paste. */

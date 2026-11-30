@@ -170,6 +170,21 @@ pub fn data_directory() -> PathBuf {
     config_directory().join(NAME)
 }
 
+/// Where files the client uploads are saved: the folder the desktop's user-dirs.dirs names for downloads, as in
+/// `XDG_DOWNLOAD_DIR="$HOME/Downloads"`, else ~/Downloads.
+pub fn downloads() -> PathBuf {
+    let home = user_directory("HOME", "");
+    let named = fs::read_to_string(config_directory().join("user-dirs.dirs")).ok().and_then(|dirs| {
+        let line = dirs.lines().find_map(|line| line.trim().strip_prefix("XDG_DOWNLOAD_DIR="))?;
+        let path = line.trim_matches('"');
+        Some(match path.strip_prefix("$HOME") {
+            Some(rest) => home.join(rest.trim_start_matches('/')),
+            None => PathBuf::from(path),
+        })
+    });
+    named.filter(|path| path.is_absolute() && *path != home).unwrap_or_else(|| home.join("Downloads"))
+}
+
 /// Whether systemd runs the user's services. Where it does not, the desktop's autostart starts the host.
 fn has_systemd() -> bool {
     run_quietly("systemctl", &["--user", "show-environment"])

@@ -8,6 +8,9 @@ use crate::capture::Frame;
 
 /// How many packets of sound may wait, at 20 ms each a fifth of a second; the oldest give way beyond that.
 const AUDIO_BACKLOG: usize = 10;
+/// How much of a file may wait to be sent: its reader waits beyond that, so that it reads only as fast as the
+/// link takes it.
+const BULK_BACKLOG: usize = 512 << 10;
 
 /// The queue between a session's sources and its writer. It holds at most one piece of video, so a slow link makes the
 /// capture skip frames instead of queueing them, while control messages and sound are never stuck behind video.
@@ -29,8 +32,9 @@ struct Pending {
     waiting_since: Option<Instant>,
     audio: VecDeque<Vec<u8>>,
     control: VecDeque<Vec<u8>>,
-    /// The pieces of the transfer under way, and whether the last thing taken was one of them.
-    bulk: VecDeque<Vec<u8>>,
+    /// The pieces of the transfers under way, each with its kind (ws.rs's first byte), and whether the last thing
+    /// taken was one of them.
+    bulk: VecDeque<(u8, Vec<u8>)>,
     bulk_last: bool,
     closed: bool,
 }
@@ -81,12 +85,40 @@ impl Outbox {
         self.changed.notify_all();
     }
 
-    /// Starts a transfer: `header` goes out as a control message, then `pieces` in turns with video. What is left of
-    /// an earlier transfer is dropped, as it is out of date.
-    pub fn push_transfer(&self, header: Vec<u8>, pieces: impl IntoIterator<Item = Vec<u8>>) {
+    /// Starts a transfer of `kind` whose pieces are all at hand: `header` goes out as a control message, then
+    /// `pieces` in turns with video. What is left of an earlier transfer of that kind is dropped, as it is out of
+    /// date.
+    pub fn push_transfer(&self, kind: u8, header: Vec<u8>, pieces: impl IntoIterator<Item = Vec<u8>>) {
         let mut pending = self.pending.lock().unwrap();
         pending.control.push_back(header);
-        pending.bulk = pieces.into_iter().collect();
+        pending.bulk.retain(|(queued, _)| *queued != kind);
+        pending.bulk.extend(pieces.into_iter().map(|piece| (kind, piece)));
+        self.changed.notify_all();
+    }
+
+    /// Queues the next message of a transfer of `kind` that is read as it goes, its headers included, so that
+    /// they keep their order. Waits while much of it is still to go out; false once the session is over.
+    pub fn push_piece(&self, kind: u8, message: Vec<u8>) -> bool {
+        let pending = self.pending.lock().unwrap();
+        let waiting = |pending: &mut Pending| {
+            !pending.closed
+                && pending
+                    .bulk
+                    .iter()
+                    .filter(|(queued, _)| *queued == kind)
+                    .map(|(_, piece)| piece.len())
+                    .sum::<usize>()
+                    >= BULK_BACKLOG
+        };
+        let mut pending = self.changed.wait_while(pending, waiting).unwrap();
+        pending.bulk.push_back((kind, message));
+        self.changed.notify_all();
+        !pending.closed
+    }
+
+    /// Drops what is left of a transfer of `kind`.
+    pub fn drop_transfer(&self, kind: u8) {
+        self.pending.lock().unwrap().bulk.retain(|(queued, _)| *queued != kind);
         self.changed.notify_all();
     }
 
@@ -109,8 +141,10 @@ impl Outbox {
             return Next::Closed;
         } else if let Some(packet) = pending.audio.pop_front() {
             Next::Sound(packet)
-        } else if let Some(piece) =
-            (!(pending.bulk_last && video && pending.video.is_some())).then(|| pending.bulk.pop_front()).flatten()
+        } else if let Some(piece) = (!(pending.bulk_last && video && pending.video.is_some()))
+            .then(|| pending.bulk.pop_front())
+            .flatten()
+            .map(|(_, piece)| piece)
         {
             pending.bulk_last = true;
             Next::Send(piece)
@@ -194,8 +228,8 @@ mod tests {
     #[test]
     fn a_transfer_takes_turns_with_video_and_a_newer_one_replaces_it() {
         let outbox = Outbox::default();
-        outbox.push_transfer(vec![0], [vec![1], vec![2]]);
-        outbox.push_transfer(vec![10], [vec![11], vec![12], vec![13]]);
+        outbox.push_transfer(1, vec![0], [vec![1], vec![2]]);
+        outbox.push_transfer(1, vec![10], [vec![11], vec![12], vec![13]]);
         assert!(outbox.push_video(vec![20], None));
         let mut sent = Vec::new();
         loop {
@@ -213,5 +247,28 @@ mod tests {
         }
         // Both headers, then pieces of the newer transfer only, never two in a row while video waits.
         assert_eq!(sent, [0, 10, 11, 20, 12, 21, 13, 22]);
+    }
+
+    #[test]
+    fn a_file_read_as_it_goes_waits_for_room_and_keeps_its_place_beside_an_image() {
+        let outbox = Arc::new(Outbox::default());
+        let piece = vec![2; BULK_BACKLOG / 2];
+        assert!(outbox.push_piece(2, piece.clone()));
+        assert!(outbox.push_piece(2, piece.clone()));
+        // A third piece of the file waits until one has gone out.
+        let third = thread::spawn({
+            let (outbox, piece) = (outbox.clone(), piece.clone());
+            move || outbox.push_piece(2, piece)
+        });
+        thread::sleep(Duration::from_millis(50));
+        assert!(!third.is_finished());
+        // A new image replaces only images.
+        outbox.push_transfer(1, vec![0], [vec![1]]);
+        assert_eq!(outbox.next(Duration::ZERO, true), Next::Send(vec![0]));
+        assert_eq!(outbox.next(Duration::ZERO, true), Next::Send(piece.clone()));
+        assert!(third.join().unwrap());
+        outbox.drop_transfer(2);
+        assert_eq!(outbox.next(Duration::ZERO, true), Next::Send(vec![1]));
+        assert_eq!(outbox.next(Duration::ZERO, true), Next::Nothing);
     }
 }

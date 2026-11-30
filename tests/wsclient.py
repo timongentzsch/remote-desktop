@@ -1,6 +1,7 @@
 """Test client: log in, optionally send input messages, record the video stream for a few seconds. With IMAGE set
 to a PNG file, it copies that image to the host after a second, as the page does; an image the host copies is
-saved as /tmp/from-host.png."""
+saved as /tmp/from-host.png. With UPLOAD set to files (separated by ":"), it uploads them after a second; files
+the host offers are downloaded into /tmp/fetched/."""
 import hashlib, json, os, ssl, struct, sys, time
 
 from websocket_client import WebSocket, video_frame
@@ -23,6 +24,7 @@ stats = []
 sent = 0
 received, rtt, last_ping = 0, 0.0, 0.0
 image, image_sent, incoming = os.environ.get("IMAGE"), False, None
+uploads, uploaded, fetching = [path for path in os.environ.get("UPLOAD", "").split(":") if path], False, None
 digest = lambda data: hashlib.sha256(data).hexdigest()[:12]
 while time.time() - start < seconds:
     if time.time() - last_ping >= 0.1:  # as a browser does: the host sets the bitrate by what these report
@@ -38,6 +40,14 @@ while time.time() - start < seconds:
         for at in range(0, len(png), 60000):
             ws.send(b"\x0a" + png[at:at + 60000])
         print("clipboard image to the host: %d bytes, %s" % (len(png), digest(png)))
+    if uploads and not uploaded and time.time() - start > 1:  # each a header, then its pieces
+        uploaded = True
+        for index, path in enumerate(uploads):
+            content = open(path, "rb").read()
+            ws.send(json.dumps(["file", {"name": os.path.basename(path), "size": len(content), "index": index, "count": len(uploads)}]))
+            for at in range(0, len(content), 60000):
+                ws.send(b"\x0b" + content[at:at + 60000])
+            print("uploaded %s: %d bytes, %s" % (os.path.basename(path), len(content), digest(content)))
     opcode, data = ws.receive(0.05)
     if opcode == 8:
         print("server closed after %.2fs" % (time.time() - start))
@@ -52,6 +62,14 @@ while time.time() - start < seconds:
                 open("/tmp/from-host.png", "wb").write(incoming[1])
                 print("clipboard image from the host: %d bytes, %s" % (len(incoming[1]), digest(bytes(incoming[1]))))
                 incoming = None
+            continue
+        if data[0] == 11 and fetching:  # a piece of a file being downloaded
+            fetching[1].extend(data[1:])
+            if len(fetching[1]) >= fetching[0]["size"]:
+                os.makedirs("/tmp/fetched", exist_ok=True)
+                open("/tmp/fetched/" + fetching[0]["name"], "wb").write(fetching[1])
+                print("downloaded %s: %d bytes, %s" % (fetching[0]["name"], len(fetching[1]), digest(bytes(fetching[1]))))
+                fetching = None
             continue
         if data[0] == 7:  # the pointer's shape: sizes, tip, then red, green, blue, alpha
             width, height, tip_x, tip_y = struct.unpack_from(">4H", data, 1)
@@ -76,6 +94,16 @@ while time.time() - start < seconds:
         elif kind == "screens":
             names, shown = values
             print("screens: %s, showing %s" % (json.dumps(names), shown))
+        elif kind == "files" and values[0]:
+            print("offered: %s" % ", ".join("%s (%d bytes)" % (file["name"], file["size"]) for file in values[0]))
+            ws.send(json.dumps(["fetch"]))
+        elif kind == "file" and values[0]:
+            fetching = (values[0], bytearray())
+            if values[0]["size"] == 0:
+                print("downloaded %s: 0 bytes" % values[0]["name"])
+                fetching = None
+        elif kind in ("saved", "file-failed"):
+            print("the host says, %s: %s" % (kind, json.dumps(values[0], ensure_ascii=False)))
         elif kind == "clipboard" and isinstance(values[0], dict):
             incoming = (values[0]["size"], bytearray())
         elif kind == "clipboard":

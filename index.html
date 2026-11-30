@@ -86,7 +86,7 @@
   .pill svg { transition: rotate .15s; }
   /* The pill waits below the bottom edge and slides in when asked for; it lingers a moment before leaving. */
   .pill { translate: 0 calc(var(--away, 1) * (100% + 2 * var(--edge))); transition: translate .25s ease .4s; }
-  :is(.pill-shown, .pinned, .panel-open) .pill, .pill:focus-visible { translate: none; transition-delay: 0s; }
+  :is(.pill-shown, .pinned, .panel-open, .transferring) .pill, .pill:focus-visible { translate: none; transition-delay: 0s; }
   @media (hover: none) { .pill { translate: none; } }
   @media (prefers-reduced-motion: reduce) { .pill { transition-duration: 0s; } }
   .panel-open .pill svg, [data-pin^="top"] .pill svg { rotate: 180deg; }
@@ -105,6 +105,22 @@
   .newer { color: var(--newer); }
   .newer::before { content: "↑ "; }
   .stats, .delay { padding: 10px var(--inset) 8px; display: flex; flex-direction: column; gap: 2px; }
+  /* Files: what is being uploaded or downloaded, in the menu; files copied on the host, offered above the pill;
+     and the frame that shows where dropped files go. */
+  .transfer { padding: 10px var(--inset); display: flex; flex-direction: column; gap: 6px; }
+  .transfer .line { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  .transfer .line > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .transfer small { font-size: 12px; color: var(--muted); }
+  .transfer button { height: 24px; padding: 0 8px; border: 1px solid var(--text); background: var(--ground); }
+  .progress { height: 6px; display: flex; background: var(--line); }
+  .progress i { flex: 0 0 var(--done, 0%); background: var(--text); }
+  .offer { display: flex; align-items: center; border: 1px solid var(--text); background: var(--ground); white-space: nowrap; }
+  .offer > span { height: var(--control); padding: 0 var(--inset); display: flex; align-items: center; gap: 10px; }
+  .offer small { color: var(--muted); font-size: inherit; }
+  .offer button { align-self: stretch; padding: 0 14px; border: 0; border-left: 1px solid var(--text); background: var(--text); color: var(--ground); font-weight: 500; }
+  .offer button:focus-visible { outline-color: var(--ground); outline-offset: -4px; }
+  .drop { position: fixed; inset: var(--edge); border: 1px dashed var(--text); display: flex; align-items: flex-end; justify-content: center; padding-bottom: var(--edge); pointer-events: none; z-index: 2; }
+  .drop span { padding: 6px 10px; background: var(--ground); }
   .now { display: flex; gap: 18px; font-size: 16px; font-weight: 500; white-space: nowrap; }
   .stats small, .says { font-size: 12px; color: var(--muted); }
   .delay { gap: 6px; }
@@ -203,6 +219,9 @@
 </div>
 <input class="typing" id="typing" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Typing goes to the remote computer">
 
+<div class="drop" id="drop" hidden><span id="drop-text"></span></div>
+<input type="file" id="upload-files" multiple hidden>
+
 <main class="connect">
   <form class="card" id="login">
     <div class="host">
@@ -234,6 +253,11 @@
     <div class="stats">
       <div class="now"><output id="now-fps">–</output><output id="now-delay">–</output><output id="now-bitrate">–</output></div>
       <small id="now-picture">–</small>
+    </div>
+    <div class="transfer" id="transfer" hidden>
+      <div class="line"><span id="transfer-name"></span><small id="transfer-count"></small></div>
+      <div class="progress" role="progressbar" aria-label="Transferred" id="transfer-bar"><i></i></div>
+      <div class="line"><small id="transfer-detail"></small><button type="button" id="transfer-cancel">Cancel</button></div>
     </div>
     <div class="delay" title="Estimated video delay from encoding, sending, half the control connection’s round trip, and decoding. Capture and display time are excluded.">
       <div class="bar" role="img" aria-label="Delay split into encoding, sending, network and decoding">
@@ -320,10 +344,15 @@
       </label>
     </div>
     <div class="actions">
+      <button type="button" id="upload">Upload</button>
       <button type="button" id="fullscreen">Full screen</button>
       <button type="button" id="leave">Disconnect</button>
     </div>
   </form>
+  <div class="offer" id="offer" hidden>
+    <span><svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"><path d="M6 1v7M3 5l3 3 3-3M1 11h10"/></svg><span id="offer-text"></span><small id="offer-size"></small></span>
+    <button type="button" id="download">Download</button>
+  </div>
   <button type="button" class="pill" id="pill">
     <span class="dot" aria-hidden="true"></span>
     <span id="pill-text">Connecting</span>
@@ -339,7 +368,7 @@ const SAVED = ['bitrate', 'patience', 'fps', 'size', 'chroma', 'cursor', 'sound'
 // What the host sends, as native/src/ws.rs and stream/flv.rs say: a binary message's first byte tells its kind,
 // and video goes in FLV, a header that begins with "F" and then tags of [type, size:3, time:3+1, stream:3,
 // data, size again:4]. Video's tag type is its kind.
-const PADDING = 0, POINTER = 7, SOUND = 8, VIDEO = 9, CLIPBOARD = 10;
+const PADDING = 0, POINTER = 7, SOUND = 8, VIDEO = 9, CLIPBOARD = 10, FILE = 11;
 const FLV_SIGNATURE = 0x46, FLV_HEADER = 13, TAG_HEAD = 11, TAG_TAIL = 4;
 // A video tag's codec, in its first byte's low four bits: H.264, or HEVC (stream/flv.rs).
 const AVC = 7, HEVC = 12;
@@ -775,7 +804,9 @@ function showStatistics(frames, parts, received, allowed, heldBack, way) {
   // A phone's pill is short enough to leave the trackpad's buttons beside it free.
   const numbers = [`${frames} fps`, `${delay} ms`, ...(TOUCH ? [] : [`${megabits(received)} Mbit/s`]), way];
   const shown = problems.length ? ['View only', ...(TOUCH ? numbers.slice(0, 1) : numbers)] : numbers;
-  $('pill-text').textContent = slow ? `Slow link / ${megabits(allowed)} Mbit/s` : shown.join(' / ');
+  const transferring = transferWords();
+  $('pill-text').textContent = slow ? `Slow link / ${megabits(allowed)} Mbit/s` : [...shown, ...(transferring ? [transferring] : [])].join(' / ');
+  showTransfer();
   for (const [name, value] of Object.entries(parts)) {
     settings.querySelector(`.bar .${name}`).style.setProperty('--weight', Math.max(value, 0.5));
     settings.querySelector(`output.${name}`).textContent = value.toFixed(value < 10 ? 1 : 0);
@@ -829,6 +860,183 @@ async function writeImage(image) {
 }
 addEventListener('focus', () => connected() && (unwritten ? writeImage(unwritten) : offerClipboard()));
 
+// ---- Files ----
+
+// Files go up when dropped on the page or picked with Upload: each a header, then pieces the host takes one
+// message at a time, sent only while little is waiting so that keys and clicks never queue behind much of a file.
+// The host saves them in its Downloads folder and puts them on its clipboard. Files copied on the host are
+// offered above the pill and come down only when asked for, into a folder picked once where the browser allows
+// that, else each as a download of its own.
+// An upload goes at a rate that follows the connection's round trip, which keys and clicks wait behind: each
+// ping that comes back within UPLOAD_DELAY ms of the quietest seen in this session raises it by a quarter, and the
+// second late one in a row cuts it to UPLOAD_CUT (a single late one is as often the Wi-Fi's own stall), never
+// below UPLOAD_LEAST bytes a second. Waiting for the round trip alone lets the system's own send buffer fill with
+// seconds of file before a ping says so.
+const UPLOAD_DELAY = 25, UPLOAD_CUT = 0.6, UPLOAD_LEAST = 256e3, UPLOAD_BACKLOG = 64 << 10;
+const pacing = { quietest: Infinity, rate: 1e6, late: false };
+let transfer = null;   // what goes up or down: its way, its files, how far it is, and when it began
+let offer = [];        // the files the host offers: names and sizes
+let failed = '';       // why the last transfer stopped, said as a warning until the next begins
+let finished = null;   // what the pill says for a moment once a transfer is done
+const sizeText = bytes => bytes < 1e6 ? `${Math.max(1, Math.round(bytes / 1e3))} kB` : bytes < 1e9 ? `${(bytes / 1e6).toFixed(1)} MB` : `${(bytes / 1e9).toFixed(2)} GB`;
+const plural = (count, one) => `${count} ${one}${count === 1 ? '' : 's'}`;
+const pause = ms => new Promise(done => setTimeout(done, ms));
+
+function showTransfer() {
+  document.body.classList.toggle('transferring', Boolean(transfer || finished));
+  $('transfer').hidden = !transfer;
+  $('offer').hidden = !offer.length || Boolean(transfer?.down);
+  if (offer.length) {
+    $('offer-text').textContent = `${plural(offer.length, 'file')} on ${location.hostname.split('.')[0]}`;
+    $('offer-size').textContent = sizeText(offer.reduce((sum, file) => sum + file.size, 0));
+  }
+  if (!transfer) return;
+  const { down, files, index, done, total, started } = transfer;
+  const seconds = (performance.now() - started) / 1000, rate = done / Math.max(seconds, 0.001);
+  const left = rate > 0 ? Math.ceil((total - done) / rate) : 0;
+  $('transfer-name').textContent = `${down ? 'Downloading' : 'Uploading'} ${files[Math.min(index, files.length - 1)]?.name ?? ''}`;
+  $('transfer-count').textContent = files.length > 1 ? `${Math.min(index + 1, files.length)} of ${files.length}` : '';
+  $('transfer-bar').style.setProperty('--done', `${total ? 100 * done / total : 100}%`);
+  $('transfer-detail').textContent = `${sizeText(done)} of ${sizeText(total)} · ${sizeText(rate)}/s` +
+    (seconds > 2 && left > 0 ? ` · ${left < 60 ? `${left} s` : `${Math.floor(left / 60)} min ${left % 60} s`} left` : '');
+}
+// What the pill adds while files go up or down, or for a moment after.
+function transferWords() {
+  if (failed) return failed.split(':')[0];
+  if (finished) return finished;
+  if (!transfer) return '';
+  return `${transfer.down ? 'Downloading' : 'Uploading'} ${Math.floor(100 * transfer.done / Math.max(transfer.total, 1))}%`;
+}
+function stopTransfer(why = '', words = '') {
+  transfer = null;
+  failed = why;
+  finished = words;
+  if (words) setTimeout(() => { if (finished === words) { finished = null; showTransfer(); } }, 4000);
+  showProblems();
+  showTransfer();
+}
+
+async function upload(files) {
+  if (!files.length || transfer || !connected()) return;
+  transfer = { down: false, files, index: 0, done: 0, total: files.reduce((sum, file) => sum + file.size, 0), started: performance.now() };
+  failed = '';
+  showProblems();
+  showTransfer();
+  // The upload belongs to this connection: a new one, after a reconnect, does not take up its pieces.
+  const [mine, way] = [transfer, socket];
+  pacing.rate = 1e6;  // each upload starts gently, as the rate rose without limit while nothing went up
+  const going = () => transfer === mine && socket === way && way.readyState === WebSocket.OPEN;
+  for (const [index, file] of files.entries()) {
+    mine.index = index;
+    send('file', { name: file.name, size: file.size, index, count: files.length });
+    for (let at = 0; at < file.size; at += LONGEST_MESSAGE) {
+      while (going() && (way.bufferedAmount > UPLOAD_BACKLOG || performance.now() < mine.next)) await pause(5);
+      const bytes = going() && new Uint8Array(await file.slice(at, at + LONGEST_MESSAGE).arrayBuffer());
+      if (!going()) return;
+      const piece = new Uint8Array(1 + bytes.length);
+      piece[0] = FILE;
+      piece.set(bytes, 1);
+      way.send(piece);
+      mine.done += bytes.length;
+      mine.next = Math.max(mine.next ?? 0, performance.now()) + 1000 * bytes.length / pacing.rate;
+    }
+  }
+}
+
+// A download: the folder picked for it, the file being written and how to finish it, and a chain that keeps
+// headers and pieces in order while writing waits on the browser.
+let landing = null;
+async function download() {
+  if (transfer || !offer.length) return;
+  let folder = null;
+  try { folder = await showDirectoryPicker({ id: 'remote-desktop', mode: 'readwrite', startIn: 'downloads' }); }
+  catch (error) { if (error.name === 'AbortError') return; }  // no picker in this browser: each file downloads
+  transfer = { down: true, files: offer, index: 0, done: 0, total: offer.reduce((sum, file) => sum + file.size, 0), started: performance.now() };
+  landing = { folder, chain: Promise.resolve(), file: null };
+  failed = '';
+  showProblems();
+  showTransfer();
+  send('fetch');
+}
+function fileComing(header) {
+  const mine = landing;
+  if (!mine || !transfer?.down) return;
+  mine.chain = mine.chain.then(async () => {
+    transfer.index = header.index;
+    if (mine.folder) {
+      const handle = await mine.folder.getFileHandle(header.name, { create: true });
+      const writer = await handle.createWritable();
+      mine.file = { header, got: 0, write: bytes => writer.write(bytes), close: () => writer.close(), abort: () => writer.abort() };
+    } else {
+      const parts = [];
+      mine.file = {
+        header, got: 0, write: bytes => parts.push(bytes), abort: () => {},
+        close: () => {
+          const link = Object.assign(document.createElement('a'), { download: header.name, href: URL.createObjectURL(new Blob(parts)) });
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+        },
+      };
+    }
+    if (header.size === 0) await landed(mine);
+  });
+}
+async function landed(mine) {
+  await mine.file.close();
+  const { index, count } = mine.file.header;
+  mine.file = null;
+  if (index + 1 === count) {
+    landing = null;
+    stopTransfer('', mine.folder ? `Downloaded to ${mine.folder.name}` : 'Downloaded');
+  }
+}
+function pieceArrived(data) {
+  const mine = landing, bytes = new Uint8Array(data, 1);
+  if (!mine || !transfer?.down) return;
+  transfer.done += bytes.length;
+  mine.chain = mine.chain.then(async () => {
+    if (!mine.file) return;
+    await mine.file.write(bytes);
+    mine.file.got += bytes.length;
+    if (mine.file.got >= mine.file.header.size) await landed(mine);
+  }).catch(error => cancelTransfer(`Download stopped: ${error.message}`));
+}
+function cancelTransfer(why = '') {
+  if (!transfer) return;
+  if (transfer.down) {
+    send('fetch', null);
+    landing?.file?.abort();
+    landing = null;
+  } else {
+    send('file', null);
+  }
+  stopTransfer(why);
+}
+
+// Dropping files on the page uploads them; folders are left out.
+let dragging = 0;
+addEventListener('dragenter', event => {
+  if (!connected() || !event.dataTransfer.types.includes('Files')) return;
+  event.preventDefault();
+  dragging++;
+  const count = event.dataTransfer.items.length;
+  $('drop-text').textContent = `Upload ${count ? plural(count, 'file') : 'files'} to ${location.hostname.split('.')[0]}`;
+  $('drop').hidden = false;
+});
+addEventListener('dragover', event => { if (!$('drop').hidden) event.preventDefault(); });
+addEventListener('dragleave', () => { if (--dragging <= 0) [dragging, $('drop').hidden] = [0, true]; });
+addEventListener('drop', event => {
+  if ($('drop').hidden) return;
+  event.preventDefault();
+  [dragging, $('drop').hidden] = [0, true];
+  const files = [...event.dataTransfer.items].filter(item => item.kind === 'file' && !item.webkitGetAsEntry()?.isDirectory).map(item => item.getAsFile());
+  upload(files.filter(Boolean));
+});
+$('upload').onclick = () => $('upload-files').click();
+$('upload-files').onchange = event => { upload([...event.target.files]); event.target.value = ''; };
+$('download').onclick = download;
+$('transfer-cancel').onclick = () => cancelTransfer();
+
 // ---- Session ----
 
 // A session that ends without being asked to is taken up again, a try a second for RETRY ms: the host may
@@ -839,7 +1047,7 @@ let retryUntil = 0, leaving = false;
 // so), and why it does not show its screen (`ended`, until it shows it again). Both stand at the menu's top.
 let problems = [], ended = '';
 function showProblems() {
-  const said = [...problems, ended].filter(Boolean);
+  const said = [...problems, ended, failed].filter(Boolean);
   $('amiss').textContent = said.join('\n');
   $('amiss').hidden = !said.length;
   document.body.classList.toggle('warned', said.length > 0);
@@ -1010,8 +1218,25 @@ function connect() {
     update: showNewer,
     problems(list) { problems = list; showProblems(); },
     ended(reason) { ended = `The host does not show its screen: ${reason}`; showProblems(); },
-    ping(sent) { roundTrip = performance.now() - sent; },
+    ping(sent) {
+      roundTrip = performance.now() - sent;
+      pacing.quietest = Math.min(pacing.quietest, roundTrip);
+      const late = roundTrip > pacing.quietest + UPLOAD_DELAY;
+      if (!late) pacing.rate *= 1.25;
+      else if (pacing.late) pacing.rate = Math.max(UPLOAD_LEAST, pacing.rate * UPLOAD_CUT);
+      pacing.late = late;
+    },
     stats(encode, send, kbps, heldBack) { host = { encode, send, kbps, heldBack }; },
+    // Files copied on the host, which may be downloaded; the header of one coming down; one saved on the host
+    // from an upload; and why an upload or download stopped.
+    files(list) { offer = list; showTransfer(); },
+    file(header) { header ? fileComing(header) : cancelTransfer(); },
+    saved({ folder, index, count }) {
+      if (!transfer || transfer.down) return;
+      transfer.index = index + 1;
+      if (index + 1 === count) stopTransfer('', `Uploaded to ${folder}`);
+    },
+    'file-failed'(reason) { stopTransfer(`${transfer?.down ? 'Download' : 'Upload'} stopped: ${reason}`); },
     clipboard(clip) {
       if (typeof clip === 'string') navigator.clipboard.writeText(clipboard = clip).catch(() => {});
       else if (clip.type === PNG) incoming = { size: clip.size, pieces: [], got: 0 };
@@ -1038,6 +1263,7 @@ function connect() {
   const carried = {
     [SOUND](data) { sound?.play(new Uint8Array(data, 1)); },
     [PADDING]() {},  // only there to show the host what the link carries
+    [FILE]: pieceArrived,
     [CLIPBOARD](data) {
       if (!incoming) return;
       incoming.pieces.push(new Uint8Array(data, 1));
@@ -1095,6 +1321,11 @@ function connect() {
     path = null;
     joiner.close();
     showPointer(shape = null);
+    // A transfer stops with the session; on the host the half-written file is removed.
+    landing?.file?.abort();
+    landing = null;
+    offer = [];
+    if (transfer) stopTransfer(`${transfer.down ? 'Download' : 'Upload'} stopped: the connection ended`);
     ws.onmessage = null;
     ws.close();
     video.close();

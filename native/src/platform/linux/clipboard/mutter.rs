@@ -14,7 +14,7 @@ use rustbus::params::Container;
 use rustbus::wire::UnixFd;
 use rustbus::wire::unmarshal::traits::Variant;
 
-use super::{Clip, Copied, Inbox, bytes, choose, kinds, read_clip};
+use super::{Clip, Copied, Inbox, candidates, content, kinds, read_clip};
 use crate::capture::Shared;
 use crate::platform::linux::gnome::{self, Service, unreadable};
 
@@ -41,14 +41,13 @@ pub fn run(inbox: &Inbox, shared: &Shared, mut copied: Copied) -> Result<(), Str
                     let ours = change.get("session-is-owner").and_then(|ours| ours.get::<bool>().ok()).unwrap_or(false);
                     let offered =
                         change.get("mime-types").and_then(|kinds| kinds.get::<Vec<String>>().ok()).unwrap_or_default();
-                    let kind = choose(&offered).filter(|_| !ours);
-                    // By the time it is asked for, the content may have been replaced; then Mutter refuses.
-                    let content =
-                        kind.and_then(|kind| mutter.call(&session, SESSION, "SelectionRead", &[kind.into()]).ok());
-                    let clip = content
-                        .and_then(|reply| file(&reply).ok())
-                        .zip(kind)
-                        .and_then(|(file, kind)| read_clip(file, kind));
+                    // Each type in turn, until one gives a clip. By the time it is asked for, the content may have
+                    // been replaced; then Mutter refuses.
+                    let kinds = if ours { Vec::new() } else { candidates(&offered) };
+                    let clip = kinds.into_iter().find_map(|kind| {
+                        let reply = mutter.call(&session, SESSION, "SelectionRead", &[kind.into()]).ok()?;
+                        read_clip(file(&reply).ok()?, kind)
+                    });
                     if let Some(clip) = clip.filter(|clip| last.as_ref() != Some(clip)) {
                         last = Some(clip.clone());
                         copied(clip);
@@ -57,13 +56,13 @@ pub fn run(inbox: &Inbox, shared: &Shared, mut copied: Copied) -> Result<(), Str
                 // An application on the desktop is pasting: write the clip where Mutter says.
                 Some("SelectionTransfer") => {
                     let mut request = signal.body.parser();
-                    let (_kind, serial) =
+                    let (kind, serial) =
                         (request.get::<&str>().map_err(unreadable)?, request.get::<u32>().map_err(unreadable)?);
                     // Mutter refuses if the application has stopped waiting meanwhile, which is no harm.
                     if let Ok(reply) = mutter.call(&session, SESSION, "SelectionWrite", &[serial.into()]) {
-                        let written = own
-                            .as_ref()
-                            .is_some_and(|own| file(&reply).is_ok_and(|mut file| file.write_all(bytes(own)).is_ok()));
+                        let written = own.as_ref().is_some_and(|own| {
+                            file(&reply).is_ok_and(|mut file| file.write_all(&content(own, kind)).is_ok())
+                        });
                         let _ = mutter.call(&session, SESSION, "SelectionWriteDone", &[serial.into(), written.into()]);
                     }
                 }

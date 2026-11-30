@@ -26,5 +26,13 @@ exec dbus-run-session -- sh -c '
    wl-copy --type image/png </tmp/on-desktop.png) &
   IMAGE=/tmp/to-host.png python3 wsclient.py "{\"password\":\"\"}" 6 /tmp/out.flv | grep "clipboard image"; wait $!
   echo "images expected: to the host $(sha256sum </tmp/to-host.png | cut -c1-12), from it $(sha256sum </tmp/on-desktop.png | cut -c1-12)"
+  # Files each way: the client uploads two, which land in Downloads and on the clipboard; then files copied on
+  # the desktop are offered, and the client downloads them.
+  mkdir -p /tmp/up /tmp/offer; printf "a small note" >/tmp/up/note.txt; head -c 1000000 /dev/urandom >/tmp/up/data.bin
+  head -c 300000 /dev/urandom >/tmp/offer/offered.bin
+  (sleep 4; echo "pasted files on the desktop after the upload: $(wl-paste --type text/uri-list | tr "\r\n" "  ")"; echo "saved: $(cd ~/Downloads && sha256sum * | cut -c1-12,65- | tr "\n" " ")"
+   printf "file:///tmp/offer/offered.bin\r\n" | wl-copy --type text/uri-list) &
+  UPLOAD=/tmp/up/note.txt:/tmp/up/data.bin python3 wsclient.py "{\"password\":\"\"}" 8 /tmp/f.flv | grep "uploaded\|saved\|offered\|downloaded\|file-failed"; wait $!
+  echo "files expected: $(sha256sum /tmp/up/* /tmp/offer/* | cut -c1-12,65- | tr "\n" " ")"
   cat /tmp/host.log | cut -c1-160
 '

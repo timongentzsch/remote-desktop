@@ -3,6 +3,7 @@
 use std::fs;
 use std::io::{self, ErrorKind, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -85,6 +86,8 @@ pub struct Host {
     pub viewers: Arc<()>,
     /// A newer version than this one, once the host knows of it, and whether it installs itself (see update.rs).
     pub newer: Mutex<Option<(String, bool)>>,
+    /// Whether files go up and down; not at the login screen, whose user is the display manager's.
+    pub files: AtomicBool,
     started: Instant,
 }
 
@@ -107,6 +110,7 @@ impl Host {
             udp: OnceLock::new(),
             viewers: Arc::default(),
             newer: Mutex::default(),
+            files: AtomicBool::new(true),
             started: Instant::now(),
         })
     }

@@ -73,6 +73,7 @@ pub fn run(address: &str) -> ! {
     drop(watch);
     // What only root may: the owner's password and certificate, the input devices. Then root is given up.
     let host = server::Host::open();
+    host.files.store(false, std::sync::atomic::Ordering::Relaxed);
     let listener = server::listen(address);
     if let Err(error) = greeter.become_its_user() {
         fail(&format!("cannot become the login screen's user: {error}"));

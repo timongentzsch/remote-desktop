@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 
 use super::{Device, Manager, Offer, Source, device, offer, source};
 use crate::capture::Shared;
-use crate::platform::linux::clipboard::{Clip, Copied, Inbox, bytes, choose, kinds, read_clip};
+use crate::platform::linux::clipboard::{Clip, Copied, Inbox, candidates, content, kinds, read_clip};
 use crate::platform::linux::compositor::{self, bind};
 use wayland_client::backend::ObjectId;
 use wayland_client::protocol::wl_seat::WlSeat;
@@ -101,7 +101,7 @@ impl Dispatch<Device, ()> for Clipboard {
                 let offered = state.offers.remove(&offer.id()).unwrap_or_default();
                 if offered.iter().any(|offered| offered == OWN) {
                     // our own clip coming back
-                } else if let Some(clip) = choose(&offered).and_then(|kind| state.receive(&offer, kind))
+                } else if let Some(clip) = candidates(&offered).into_iter().find_map(|kind| state.receive(&offer, kind))
                     && state.last.as_ref() != Some(&clip)
                 {
                     state.last = Some(clip.clone());
@@ -133,10 +133,10 @@ impl Dispatch<Source, ()> for Clipboard {
         match event {
             // An application on the desktop is pasting: hand it the clip, from a thread of its own so that an
             // application slow to read a large image does not hold up the clipboard.
-            source::Event::Send { fd, .. } => {
+            source::Event::Send { fd, mime_type } => {
                 if let Some((_, clip)) = current {
                     let clip = clip.clone();
-                    std::thread::spawn(move || drop(File::from(fd).write_all(bytes(&clip))));
+                    std::thread::spawn(move || drop(File::from(fd).write_all(&content(&clip, &mime_type))));
                 }
             }
             // Something else was copied on the desktop, so our text is no longer the clipboard's.

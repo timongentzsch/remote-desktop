@@ -108,9 +108,10 @@ pub fn run_main(serve: impl FnOnce() + Send + 'static) -> ! {
     unreachable!("serving goes on for good")
 }
 
-// Where the password and certificate are kept, the machine's name, typing the password unseen, and a host that
-// runs without a terminal saying what it says somewhere it is kept (`serve_quietly()`).
-pub use os::{data_directory, hostname, serve_quietly, without_echo, write_private};
+// Where the password and certificate are kept, where uploaded files go (`downloads()`), the machine's name,
+// typing the password unseen, and a host that runs without a terminal saying what it says somewhere it is kept
+// (`serve_quietly()`).
+pub use os::{data_directory, downloads, hostname, serve_quietly, without_echo, write_private};
 
 /// Whether the host may record the screen, which only macOS asks its user for.
 pub fn may_record() -> bool {

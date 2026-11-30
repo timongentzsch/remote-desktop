@@ -22,10 +22,12 @@ use crate::tls::Connection;
 use crate::{screen, ws};
 
 mod datagrams;
+mod files;
 mod incoming;
 mod login;
 
 use datagrams::{Datagrams, Need};
+use files::{Sending, Upload, Uploaded};
 use incoming::Incoming;
 use login::Login;
 
@@ -43,6 +45,8 @@ const REPORT: Duration = Duration::from_secs(1);
 const LONGEST_ROUND_TRIP: i64 = 60_000;
 /// A page counts as in sight while its pings said within this long how much arrived (a hidden one says nothing).
 const IN_SIGHT: Duration = Duration::from_secs(1);
+/// How far above the quietest round trip a download may push it, in milliseconds: what keys and clicks wait behind.
+const DOWNLOAD_DELAY: u32 = 25;
 /// Whatever sound takes of the rate, video is left at least one part in this many.
 const MOSTLY_VIDEO: u32 = 2;
 /// Where padding's noise begins (see `padding`); any number but zero does.
@@ -51,8 +55,10 @@ const NOISE_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 struct FromClient {
     /// The highest bitrate it wants, in kbit/s.
     ceiling: AtomicU32,
-    /// The round trip it last measured, in milliseconds; 0 while it has none to report.
+    /// The round trip it last measured, in milliseconds; 0 while it has none to report. And the quietest it has
+    /// reported, which a download keeps the round trip near (see files.rs).
     round_trip: AtomicU32,
+    quietest: AtomicU32,
     /// How many bytes it said had arrived, and when it said so.
     received: Mutex<Option<rate::Mark>>,
 }
@@ -112,7 +118,12 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>) {
     }
     let shared =
         Arc::new(Shared { patience: login.patience.into(), screens: host.screens.clone(), ..Shared::default() });
-    let told = Arc::new(FromClient { ceiling: login.ceiling.into(), round_trip: 0.into(), received: None.into() });
+    let told = Arc::new(FromClient {
+        ceiling: login.ceiling.into(),
+        round_trip: 0.into(),
+        quietest: u32::MAX.into(),
+        received: None.into(),
+    });
     let inbox = clipboard::Inbox::new().ok();
     // The session lasts as long as its writer and its capture do. The clipboard and the sound may give up
     // without ending it.
@@ -155,16 +166,33 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>) {
         }),
     ];
     // The clipboard goes both ways where the desktop allows it; the session works without. An image goes as a
-    // header, then in pieces that take turns with the picture.
+    // header, then in pieces that take turns with the picture. Files copied on the desktop are offered, to be
+    // downloaded only when the client asks, and the offer lasts until something else is copied.
+    let files = host.files.load(Ordering::Relaxed);
+    let offered = Arc::new(Mutex::new(Vec::new()));
     if let Some(inbox) = inbox.clone() {
-        let (outbox, shared) = (outbox.clone(), shared.clone());
+        let (outbox, shared, offered) = (outbox.clone(), shared.clone(), offered.clone());
         threads.push(thread::spawn(move || {
-            let copied = Box::new(move |copied: Clip| match copied {
-                Clip::Text(copied) => outbox.push_control(text(&json!(["clipboard", copied]))),
-                Clip::Image(png) => outbox.push_transfer(
-                    text(&json!(["clipboard", {"type": clip::PNG, "size": png.len()}])),
-                    incoming::pieces(ws::CLIPBOARD, &png).map(|piece| ws::frame(ws::BINARY, &piece)),
-                ),
+            let copied = Box::new(move |copied: Clip| {
+                let mut offered = offered.lock().unwrap();
+                if !matches!(copied, Clip::Files(_)) && !offered.is_empty() {
+                    offered.clear();
+                    outbox.push_control(text(&json!(["files", []])));
+                }
+                match copied {
+                    Clip::Text(copied) => outbox.push_control(text(&json!(["clipboard", copied]))),
+                    Clip::Image(png) => outbox.push_transfer(
+                        ws::CLIPBOARD,
+                        text(&json!(["clipboard", {"type": clip::PNG, "size": png.len()}])),
+                        incoming::pieces(ws::CLIPBOARD, &png).map(|piece| ws::frame(ws::BINARY, &piece)),
+                    ),
+                    Clip::Files(paths) if files => {
+                        let listed;
+                        (*offered, listed) = files::offer(&paths);
+                        outbox.push_control(text(&json!(["files", listed])));
+                    }
+                    Clip::Files(_) => {}
+                }
             });
             if let Err(reason) = clipboard::run(&inbox, &shared, copied) {
                 warn!("the clipboard is not shared: {reason}");
@@ -200,15 +228,41 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>) {
         link.on_move(Box::new(move |count, x, y| moved(count, x.into(), y.into())));
     }
     let (mut held, mut pasted) = (HashSet::new(), Incoming::default());
+    let (mut upload, mut sending) = (Upload::default(), Sending::default());
+    // Each file saved is told to the client, and a whole batch goes on the desktop's clipboard.
+    let uploaded = |result: Result<Uploaded, String>| match result {
+        Ok(Uploaded::Going) => {}
+        Ok(Uploaded::Saved { path, index, count, batch }) => {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let folder = files::shown(path.parent().unwrap_or(&path));
+            outbox.push_control(text(
+                &json!(["saved", {"name": name, "folder": folder, "index": index, "count": count}]),
+            ));
+            if let (Some(inbox), Some(batch)) = (&inbox, batch) {
+                inbox.put(Clip::Files(batch));
+            }
+        }
+        Err(reason) => {
+            warn!("an upload failed: {reason}");
+            outbox.push_control(text(&json!(["file-failed", reason])));
+        }
+    };
     while let Ok(Some(message)) = ws::read(&mut &**connection) {
         if connection.take_reply_pending() {
             outbox.push_control(Vec::new());
         }
-        if let Some((&ws::CLIPBOARD, piece)) = message.split_first() {
-            if let (Some(inbox), Some(png)) = (&inbox, pasted.add(piece)) {
-                inbox.put(Clip::Image(png));
+        match message.split_first() {
+            Some((&ws::CLIPBOARD, piece)) => {
+                if let (Some(inbox), Some(png)) = (&inbox, pasted.add(piece)) {
+                    inbox.put(Clip::Image(png));
+                }
+                continue;
             }
-            continue;
+            Some((&ws::FILE, piece)) => {
+                uploaded(upload.add(piece));
+                continue;
+            }
+            _ => {}
         }
         let Ok(Value::Array(parts)) = serde_json::from_slice(&message) else { continue };
         let number = |index: usize| parts.get(index).and_then(Value::as_i64).unwrap_or(0);
@@ -256,11 +310,33 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>) {
                 }
                 _ => {}
             },
+            // The header of a file the client uploads, whose pieces follow, or none to cancel the one under way.
+            Some("file") => match parts.get(1) {
+                Some(header @ Value::Object(_)) if files => uploaded(upload.begin(&platform::downloads(), header)),
+                Some(Value::Object(_)) => uploaded(Err("the login screen takes no files".into())),
+                _ => upload.cancel(),
+            },
+            // The client downloads the files offered, or stops doing so.
+            Some("fetch") => match parts.get(1) {
+                Some(Value::Null) => sending.stop(&outbox),
+                _ => {
+                    let told = told.clone();
+                    let room = move || {
+                        let quietest = told.quietest.load(Ordering::Relaxed).saturating_add(DOWNLOAD_DELAY);
+                        told.round_trip.load(Ordering::Relaxed) <= quietest
+                    };
+                    sending.start(offered.lock().unwrap().clone(), outbox.clone(), room)
+                }
+            },
             Some("decode") => shared.decode_micros.store(number(1).clamp(0, u32::MAX.into()) as u32, Ordering::Relaxed),
             // Echoed, with the time the client put into it, so that it can tell the round trip. It also carries
             // the round trip measured last and how many bytes have arrived, which the bitrate is set by.
             Some("ping") => {
-                told.round_trip.store(number(2).clamp(0, LONGEST_ROUND_TRIP) as u32, Ordering::Relaxed);
+                let round_trip = number(2).clamp(0, LONGEST_ROUND_TRIP) as u32;
+                told.round_trip.store(round_trip, Ordering::Relaxed);
+                if round_trip > 0 {
+                    told.quietest.fetch_min(round_trip, Ordering::Relaxed);
+                }
                 if number(3) > 0 {
                     *told.received.lock().unwrap() = Some((Instant::now(), number(3) as u64));
                 }

@@ -36,6 +36,20 @@ pub fn data_directory() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join(crate::NAME)
 }
 
+/// Where files the client uploads are saved: the user's Downloads folder, wherever it was moved.
+pub fn downloads() -> PathBuf {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    match unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) } {
+        Ok(path) => {
+            let folder = PathBuf::from(unsafe { path.to_string() }.unwrap_or_default());
+            unsafe { CoTaskMemFree(Some(path.0.cast())) };
+            folder
+        }
+        Err(_) => std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default().join("Downloads"),
+    }
+}
+
 /// Writes a file in the user's own directory, whose access it inherits, creating the directory.
 pub fn write_private(path: &std::path::Path, contents: &[u8]) -> Result<(), String> {
     std::fs::create_dir_all(path.parent().unwrap())
