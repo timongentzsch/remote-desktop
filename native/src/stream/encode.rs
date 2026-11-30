@@ -128,9 +128,8 @@ impl Codec {
 /// The most parameter sets a codec has, as encoder.h says: HEVC's VPS, SPS and PPS.
 const MOST_PARAMETER_SETS: usize = 3;
 
-/// A buffer on the GPU the screen can be copied into, as `struct gpu_buffer` in encoder.h: a DMA-BUF's file,
-/// which its receiver owns, the DRM format of its pixels, where they begin, the length of a row in bytes, and
-/// the modifier that says how they are laid out.
+/// A buffer on the GPU the screen can be copied into, as `struct gpu_buffer` in encoder.h: a DMA-BUF, whose file
+/// its receiver owns.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GpuBuffer {
@@ -141,7 +140,7 @@ pub struct GpuBuffer {
     pub modifier: u64,
 }
 
-/// One plane of the picture to encode: its bytes and the length of a row in them.
+/// One plane of the picture to encode.
 pub struct Plane<'a> {
     pub bytes: &'a mut [u8],
     pub stride: usize,
@@ -204,7 +203,6 @@ fn gpu_open(setup: &Setup) -> *mut Raw {
 
 pub struct Encoder {
     raw: *mut Raw,
-    /// The C encoder's operations, a static table of its.
     ops: &'static Ops,
     pub width: usize,
     pub height: usize,

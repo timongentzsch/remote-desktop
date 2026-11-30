@@ -186,7 +186,6 @@ static void give_turn(void)
     pthread_mutex_unlock(&turn);
 }
 
-/* Takes an encoder apart, frees it and gives its turn to the next. */
 static void nvenc_close(struct encoder *base)
 {
     struct nvenc *encoder = (struct nvenc *)base;

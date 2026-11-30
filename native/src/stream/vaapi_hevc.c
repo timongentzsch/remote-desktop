@@ -271,7 +271,6 @@ static int add_slice_header(struct vaapi *encoder, int idr, int qp, VABufferID *
     return size < 0 ? -1 : vaapi_add_packed(encoder, VAEncPackedHeaderSlice, nal, size * 8, buffers, count);
 }
 
-/* A picture entry that refers to nothing. */
 static VAPictureHEVC nothing(void)
 {
     return (VAPictureHEVC){ .picture_id = VA_INVALID_SURFACE, .flags = VA_PICTURE_HEVC_INVALID };

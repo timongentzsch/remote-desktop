@@ -236,7 +236,6 @@ pub struct Stream {
     /// full-size colour planes they are packed from (see convert.rs).
     stacked: bool,
     colour: Vec<u8>,
-    /// What the encoder that is open encodes.
     codec: Codec,
     /// The bitrate cap in kbit/s, the frames a second, the quality target and the buffer in milliseconds that
     /// the encoder was last told.

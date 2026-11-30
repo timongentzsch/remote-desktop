@@ -21,9 +21,8 @@ struct encode_request {
     int64_t confirmed;
 };
 
-/* A buffer on the GPU the screen can be copied into, shared between devices as Linux does (a DMA-BUF): its file,
-   which the caller then owns, the DRM format of its pixels, where they begin, the length of a row in bytes, and
-   the modifier that says how they are laid out. */
+/* A buffer on the GPU the screen can be copied into, shared between devices as Linux does (a DMA-BUF), whose file
+   the caller then owns. */
 struct gpu_buffer {
     int fd;
     uint32_t format, offset, pitch;
@@ -32,10 +31,13 @@ struct gpu_buffer {
 
 struct encoder_ops {
     const char *name;
+    /* A plane of the picture to encode, for the caller to fill; it stays valid while the encoder is open. */
     uint8_t *(*plane)(struct encoder *encoder, int index, int *stride);
     /* The parameter sets, raw (without start code or length), in the order the codec's decoder configuration
        lists them: H.264's SPS and PPS, HEVC's VPS, SPS and PPS. Returns how many, or -1. */
     int (*headers)(struct encoder *encoder, uint8_t **sets, int *sizes);
+    /* Returns the size of the access unit at *data (length-prefixed NAL units, valid until the next call), or 0
+       or less if there is none. The caller clears *flags. */
     int (*encode)(struct encoder *encoder, const struct encode_request *request, uint8_t **data, int *keyframe, int *flags);
     /* The bitrate at the frame rate the encoder was opened with, the most one frame may take, and the quality
        target. */
