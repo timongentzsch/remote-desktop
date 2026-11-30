@@ -1,4 +1,5 @@
-//! H.264 and HEVC encoding through the C interface in encoder.c: on the GPU where it has an encoder, with x264 otherwise.
+//! H.264 and HEVC encoding through the C encoders' table of operations in encoder.h: on the GPU where it has an
+//! encoder, with x264 otherwise.
 
 use std::ffi::{CStr, c_char, c_int};
 use std::process::Command;
@@ -8,28 +9,32 @@ use std::sync::OnceLock;
 
 use super::record;
 
+/// `struct encoder` in encoder.h, which each encoder's own struct begins with.
 #[repr(C)]
 struct Raw {
-    _opaque: [u8; 0],
+    ops: *const Ops,
+    fps: c_int,
+    codec: c_int,
+}
+
+/// `struct encoder_ops` in encoder.h.
+#[repr(C)]
+struct Ops {
+    name: *const c_char,
+    plane: unsafe extern "C" fn(*mut Raw, c_int, *mut c_int) -> *mut u8,
+    headers: unsafe extern "C" fn(*mut Raw, *mut *mut u8, *mut c_int) -> c_int,
+    encode: unsafe extern "C" fn(*mut Raw, *const Request, *mut *mut u8, *mut c_int, *mut c_int) -> c_int,
+    set_rate: unsafe extern "C" fn(*mut Raw, c_int, c_int, c_int) -> c_int,
+    close: unsafe extern "C" fn(*mut Raw),
+    gpu_buffer: Option<unsafe extern "C" fn(*mut Raw, c_int, c_int, *mut GpuBuffer) -> c_int>,
+    take_gpu_picture: Option<unsafe extern "C" fn(*mut Raw) -> c_int>,
 }
 
 unsafe extern "C" {
-    fn encoder_open(setup: *const Setup, gpu: c_int) -> *mut Raw;
-    fn encoder_plane(encoder: *mut Raw, index: c_int, stride: *mut c_int) -> *mut u8;
-    fn encoder_headers(encoder: *mut Raw, sets: *mut *mut u8, sizes: *mut c_int) -> c_int;
-    fn encoder_codec(encoder: *mut Raw) -> c_int;
-    fn encoder_encode(
-        encoder: *mut Raw,
-        request: *const Request,
-        data: *mut *mut u8,
-        keyframe: *mut c_int,
-        flags: *mut c_int,
-    ) -> c_int;
-    fn encoder_set_rate(encoder: *mut Raw, kbps: c_int, fps: c_int, quality: c_int, buffer: c_int) -> c_int;
-    fn encoder_name(encoder: *mut Raw) -> *const c_char;
-    fn encoder_gpu_buffer(encoder: *mut Raw, width: c_int, height: c_int, buffer: *mut GpuBuffer) -> c_int;
-    fn encoder_take_gpu_picture(encoder: *mut Raw) -> c_int;
-    fn encoder_close(encoder: *mut Raw);
+    fn software_open(setup: *const Setup) -> *mut Raw;
+    fn nvenc_open(setup: *const Setup) -> *mut Raw;
+    #[cfg(target_os = "linux")]
+    fn vaapi_open(setup: *const Setup, codec: Codec) -> *mut Raw;
 }
 
 /// The quality targets, on H.264's scale of quantisers (lower is better): for a picture that moves, and for one
@@ -80,8 +85,6 @@ const FRAME_COARSE: c_int = 1;
 const FRAME_HELD_BACK: c_int = 2;
 const FRAME_POOR: c_int = 4;
 const FRAME_RECOVERED: c_int = 8;
-/// What `encoder_codec` says of HEVC.
-const CODEC_HEVC: c_int = 1;
 
 /// What the next frame is to be, by the number encoder.h gives it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -107,9 +110,10 @@ struct Request {
 
 /// What the stream is encoded as, as nal.h numbers it.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(i32)]
 pub enum Codec {
-    H264,
-    Hevc,
+    H264 = 0,
+    Hevc = 1,
 }
 
 impl Codec {
@@ -180,8 +184,28 @@ pub fn probe() -> bool {
     Encoder::open_on(true, Setup::new(256, 256, 30, 1000, 0)).is_some()
 }
 
+/// The GPU's encoder: through VA-API for a client that decodes HEVC, then NVIDIA's, which encodes HEVC for such a
+/// client itself, then H.264 through VA-API. Null where none can be used.
+fn gpu_open(setup: &Setup) -> *mut Raw {
+    let mut raw: *mut Raw = ptr::null_mut();
+    #[cfg(target_os = "linux")]
+    if setup.hevc != 0 {
+        raw = unsafe { vaapi_open(setup, Codec::Hevc) };
+    }
+    if raw.is_null() {
+        raw = unsafe { nvenc_open(setup) };
+    }
+    #[cfg(target_os = "linux")]
+    if raw.is_null() {
+        raw = unsafe { vaapi_open(setup, Codec::H264) };
+    }
+    raw
+}
+
 pub struct Encoder {
     raw: *mut Raw,
+    /// The C encoder's operations, a static table of its.
+    ops: &'static Ops,
     pub width: usize,
     pub height: usize,
     /// Whether the GPU does the encoding, and which encoder it is: "x264", "nvenc" or "vaapi".
@@ -197,16 +221,20 @@ impl Encoder {
     }
 
     fn open_on(gpu: bool, setup: Setup) -> Option<Self> {
-        let raw = unsafe { encoder_open(&setup, gpu as c_int) };
+        let raw = if gpu { gpu_open(&setup) } else { unsafe { software_open(&setup) } };
         // Built only on success: dropping an `Encoder` closes the pointer it holds.
-        let (width, height) = (setup.width as usize, setup.height as usize);
         if raw.is_null() {
             return None;
         }
-        // The name is a string constant of the C side's.
-        let name = unsafe { CStr::from_ptr(encoder_name(raw)) }.to_str().unwrap_or("?");
-        let codec = if unsafe { encoder_codec(raw) } == CODEC_HEVC { Codec::Hevc } else { Codec::H264 };
-        Some(Self { raw, width, height, gpu, name, codec })
+        // The encoder is open, and its table and name are static constants of the C side's.
+        let (ops, codec) = unsafe {
+            (*raw).fps = setup.fps;
+            (&*(*raw).ops, (*raw).codec)
+        };
+        let name = unsafe { CStr::from_ptr(ops.name) }.to_str().unwrap_or("?");
+        let codec = if codec == Codec::Hevc as c_int { Codec::Hevc } else { Codec::H264 };
+        let (width, height) = (setup.width as usize, setup.height as usize);
+        Some(Self { raw, ops, width, height, gpu, name, codec })
     }
 
     /// The Y, U and V planes to fill before calling `encode`.
@@ -214,7 +242,7 @@ impl Encoder {
         [(0, self.height), (1, self.height / 2), (2, self.height / 2)].map(|(index, rows)| {
             let mut stride = 0;
             // The wrapper owns the planes for the encoder's lifetime; each is at least stride * rows bytes.
-            let pointer = unsafe { encoder_plane(self.raw, index, &mut stride) };
+            let pointer = unsafe { (self.ops.plane)(self.raw, index, &mut stride) };
             Plane {
                 bytes: unsafe { slice::from_raw_parts_mut(pointer, stride as usize * rows) },
                 stride: stride as usize,
@@ -225,7 +253,7 @@ impl Encoder {
     /// The decoder configuration record describing this stream (see record.rs).
     pub fn configuration(&mut self) -> Vec<u8> {
         let (mut sets, mut sizes) = ([ptr::null_mut(); MOST_PARAMETER_SETS], [0; MOST_PARAMETER_SETS]);
-        let count = unsafe { encoder_headers(self.raw, sets.as_mut_ptr(), sizes.as_mut_ptr()) };
+        let count = unsafe { (self.ops.headers)(self.raw, sets.as_mut_ptr(), sizes.as_mut_ptr()) };
         let expected: usize = if self.codec == Codec::Hevc { 3 } else { 2 };
         assert!(
             count == expected as c_int && sets[..expected].iter().all(|set| !set.is_null()),
@@ -244,21 +272,26 @@ impl Encoder {
     /// milliseconds of the cap one frame may take what it allows. False if the encoder refused and nothing
     /// changed.
     pub fn set_rate(&mut self, kbps: u32, fps: u32, quality: u32, buffer: u32) -> bool {
-        let (kbps, fps, quality, buffer) = (kbps as c_int, fps as c_int, quality as c_int, buffer as c_int);
-        unsafe { encoder_set_rate(self.raw, kbps, fps, quality, buffer) == 0 }
+        // The encoders are told a frame rate only when opened, so fewer frames a second are told as a higher
+        // bitrate at that rate. The most one frame may take is BUFFER_KBITS in encoder.h.
+        let opened_fps = unsafe { (*self.raw).fps } as i64;
+        let scaled_kbps = (kbps as i64 * opened_fps / fps as i64) as c_int;
+        let buffer_kbits = (kbps as i64 * buffer as i64 / 1000) as c_int;
+        unsafe { (self.ops.set_rate)(self.raw, scaled_kbps, buffer_kbits, quality as c_int) == 0 }
     }
 
     /// The buffer on the GPU a screen of `width` x `height` can be copied into, where this encoder takes its
     /// pictures that way (VA-API does).
     pub fn gpu_buffer(&mut self, width: usize, height: usize) -> Option<GpuBuffer> {
         let mut buffer = GpuBuffer::default();
-        let made = unsafe { encoder_gpu_buffer(self.raw, width as c_int, height as c_int, &mut buffer) } == 0;
+        let make = self.ops.gpu_buffer?;
+        let made = unsafe { make(self.raw, width as c_int, height as c_int, &mut buffer) } == 0;
         made.then_some(buffer)
     }
 
     /// Takes the picture in that buffer as the next to encode, instead of the planes.
     pub fn take_gpu_picture(&mut self) -> bool {
-        unsafe { encoder_take_gpu_picture(self.raw) == 0 }
+        self.ops.take_gpu_picture.is_some_and(|take| unsafe { take(self.raw) } == 0)
     }
 
     /// Encodes the picture in `planes` as frame `id`, which counts up from frame to frame, and as `want` says.
@@ -267,7 +300,7 @@ impl Encoder {
         let confirmed = confirmed.map_or(-1, |frame| frame as i64);
         let request = Request { id: id as i64, kind: want as c_int, confirmed };
         let (mut data, mut keyframe, mut flags) = (ptr::null_mut(), 0, 0);
-        let size = unsafe { encoder_encode(self.raw, &request, &mut data, &mut keyframe, &mut flags) };
+        let size = unsafe { (self.ops.encode)(self.raw, &request, &mut data, &mut keyframe, &mut flags) };
         // The access unit stays valid until the next call into the encoder, which needs `&mut self`.
         (size > 0).then(|| Encoded {
             unit: unsafe { slice::from_raw_parts(data, size as usize) },
@@ -282,7 +315,7 @@ impl Encoder {
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        unsafe { encoder_close(self.raw) }
+        unsafe { (self.ops.close)(self.raw) }
     }
 }
 

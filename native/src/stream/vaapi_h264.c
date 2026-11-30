@@ -1,6 +1,4 @@
 /* H.264 through VA-API (see vaapi.c): High profile, 4:2:0, each frame referring to the one before it. */
-#ifdef __linux__
-
 #include "vaapi.h"
 
 /* Level 5.2: pictures of up to 36864 macroblocks, 4096x2304. */
@@ -15,17 +13,6 @@
 /* NAL unit types of slices (table 7-1). */
 #define NAL_SLICE 1
 #define NAL_IDR 5
-
-/* The part of the macroblocks that is not shown, right and below, in pairs of pixels as 4:2:0 counts it. */
-static int crop_right(const struct vaapi *encoder)
-{
-    return (encoder->width_blocks * MACROBLOCK - encoder->width) / 2;
-}
-
-static int crop_bottom(const struct vaapi *encoder)
-{
-    return (encoder->height_blocks * MACROBLOCK - encoder->height) / 2;
-}
 
 /* The sequence parameter set: the picture's size and the part of its macroblocks that is shown, frames
    referring to one before them, and how its colours are meant (as encoder.h says). Its VUI says that frames
@@ -50,14 +37,7 @@ static void write_sps(struct vaapi *encoder)
     bits_put_ue(&sps, encoder->height_blocks - 1);
     bits_put(&sps, 1, 1); /* frame_mbs_only_flag */
     bits_put(&sps, 1, 1); /* direct_8x8_inference_flag */
-    int cropped = crop_right(encoder) || crop_bottom(encoder);
-    bits_put(&sps, cropped, 1);
-    if (cropped) {
-        bits_put_ue(&sps, 0);
-        bits_put_ue(&sps, crop_right(encoder));
-        bits_put_ue(&sps, 0);
-        bits_put_ue(&sps, crop_bottom(encoder));
-    }
+    vaapi_crop(&sps, encoder); /* frame_cropping_flag and offsets */
     vaapi_vui_colours(&sps);
     bits_put(&sps, 1, 1);                       /* timing_info_present_flag */
     bits_put(&sps, 1, 32);                      /* num_units_in_tick */
@@ -114,6 +94,7 @@ static void write_headers(struct vaapi *encoder)
 /* The sequence as the driver is told it: as the SPS says. */
 static int add_sequence(struct vaapi *encoder, VABufferID *buffers, int *count)
 {
+    int right = (encoder->coded_width - encoder->width) / 2, bottom = (encoder->coded_height - encoder->height) / 2;
     VAEncSequenceParameterBufferH264 sequence = {
         .level_idc = LEVEL,
         .intra_period = NO_PERIOD,
@@ -129,9 +110,9 @@ static int add_sequence(struct vaapi *encoder, VABufferID *buffers, int *count)
             .log2_max_frame_num_minus4 = LOG2_MAX_FRAME_NUM - 4,
             .pic_order_cnt_type = 2,
         },
-        .frame_cropping_flag = crop_right(encoder) || crop_bottom(encoder),
-        .frame_crop_right_offset = crop_right(encoder),
-        .frame_crop_bottom_offset = crop_bottom(encoder),
+        .frame_cropping_flag = right || bottom,
+        .frame_crop_right_offset = right,
+        .frame_crop_bottom_offset = bottom,
         .vui_parameters_present_flag = 1,
         .vui_fields.bits = {
             .timing_info_present_flag = 1,
@@ -242,5 +223,3 @@ const struct vaapi_codec vaapi_h264 = {
     .add_sequence = add_sequence,
     .add_frame = add_frame,
 };
-
-#endif

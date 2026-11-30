@@ -18,17 +18,10 @@ fn words(command: &Command) -> OsString {
     joined
 }
 
-/// The C sources: the encoders behind stream/encode.rs, and on Linux PipeWire's stream behind
-/// platform/linux/capture/pipewire.rs.
-const ENCODERS: [&str; 7] = [
-    "src/stream/encoder.c",
-    "src/stream/x264.c",
-    "src/stream/nvenc.c",
-    "src/stream/vaapi.c",
-    "src/stream/vaapi_h264.c",
-    "src/stream/vaapi_hevc.c",
-    "src/stream/nal.c",
-];
+/// The C sources: the encoders behind stream/encode.rs, of which VA-API's are built on Linux only, and on Linux
+/// PipeWire's stream behind platform/linux/capture/pipewire.rs.
+const ENCODERS: [&str; 3] = ["src/stream/x264.c", "src/stream/nvenc.c", "src/stream/nal.c"];
+const VAAPI: [&str; 3] = ["src/stream/vaapi.c", "src/stream/vaapi_h264.c", "src/stream/vaapi_hevc.c"];
 /// libva's headers, of which va/va_version.h is made from its template, with the version libva's build gives it.
 const LIBVA: &str = "libva";
 const PIPEWIRE: &str = "src/platform/linux/capture/pipewire_stream.c";
@@ -65,10 +58,10 @@ fn libva_version() -> PathBuf {
 }
 
 /// The system part of the target as x264's configure script takes it.
-fn x264_system() -> &'static str {
-    match env::var("CARGO_CFG_TARGET_OS").as_deref() {
-        Ok("macos") => "apple-darwin",
-        Ok("windows") => "w64-mingw32",
+fn x264_system(system: &str) -> &'static str {
+    match system {
+        "macos" => "apple-darwin",
+        "windows" => "w64-mingw32",
         _ => "linux",
     }
 }
@@ -80,13 +73,14 @@ fn run(command: &mut Command) {
 
 fn main() {
     let headers = ["src/stream/encoder.h", "src/stream/nal.h", "src/stream/vaapi.h"];
-    for file in ENCODERS.iter().chain(&OBJECTIVE_C).chain(&headers).chain(&[PIPEWIRE]) {
+    for file in ENCODERS.iter().chain(&VAAPI).chain(&OBJECTIVE_C).chain(&headers).chain(&[PIPEWIRE]) {
         println!("cargo:rerun-if-changed={file}");
     }
     println!("cargo:rerun-if-changed=x264/x264.h");
     let source = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("x264");
     let build = PathBuf::from(env::var("OUT_DIR").unwrap()).join("x264");
     let tools = cc::Build::new();
+    let system = env::var("CARGO_CFG_TARGET_OS").unwrap();
 
     if !build.join("libx264.a").exists() {
         std::fs::create_dir_all(&build).unwrap();
@@ -94,7 +88,7 @@ fn main() {
         run(Command::new(source.join("configure"))
             .current_dir(&build)
             .args(["--enable-static", "--enable-pic", "--disable-cli", "--disable-opencl", "--bit-depth=8"])
-            .arg(format!("--host={}-{}", env::var("CARGO_CFG_TARGET_ARCH").unwrap(), x264_system()))
+            .arg(format!("--host={}-{}", env::var("CARGO_CFG_TARGET_ARCH").unwrap(), x264_system(&system)))
             .env("CC", words(&tools.get_compiler().to_command()))
             .env("AR", words(&tools.get_archiver()))
             .env("RANLIB", words(&tools.get_ranlib())));
@@ -105,26 +99,23 @@ fn main() {
     }
 
     let mut encoders = cc::Build::new();
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+    encoders.files(ENCODERS).include(&source).include(&build).include("nv-codec-headers/include");
+    if system == "windows" {
         // NVIDIA's loader casts what GetProcAddress gives to each function's type, as it has to.
         encoders.flag("-Wno-cast-function-type");
     }
-    encoders
-        .files(ENCODERS)
-        .include(&source)
-        .include(&build)
-        .include("nv-codec-headers/include")
-        .include(LIBVA)
-        .include(libva_version())
-        .compile("encoder");
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+    if system == "linux" {
+        encoders.files(VAAPI).include(LIBVA).include(libva_version());
+    }
+    encoders.compile("encoder");
+    if system == "linux" {
         cc::Build::new()
             .file(PIPEWIRE)
             .include("pipewire/src")
             .include("pipewire/spa/include")
             .compile("pipewire_stream");
     }
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+    if system == "macos" {
         cc::Build::new().files(OBJECTIVE_C).flag("-fobjc-arc").compile("macos");
         for framework in FRAMEWORKS {
             println!("cargo:rustc-link-lib=framework={framework}");

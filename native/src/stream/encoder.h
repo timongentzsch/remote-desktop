@@ -1,4 +1,4 @@
-/* What the Rust side sees of an encoder, whichever implementation is behind it. */
+/* What the Rust side (stream/encode.rs, which mirrors these structs) sees of an encoder, whichever one it is. */
 #ifndef ENCODER_H
 #define ENCODER_H
 

@@ -13,18 +13,6 @@
    a quality under a cap fell well short of the quality (Intel's QVBR began at quantiser 48 where 20 was asked
    for), and left an unchanged picture as it was where it was to be refined. Each frame is given the quality
    target's quantiser unless the frames before it have used up what the cap allows; see `choose_qp`. */
-#include <stddef.h>
-#include "encoder.h"
-
-#ifndef __linux__
-struct encoder *vaapi_open(const struct encoder_setup *setup, int codec)
-{
-    (void)setup;
-    (void)codec;
-    return NULL;
-}
-#else
-
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -175,6 +163,19 @@ void vaapi_vui_colours(struct bits *sps)
     bits_put(sps, 1, 1); /* chroma_loc_info_present_flag */
     bits_put_ue(sps, CHROMA_AT_CENTRE);
     bits_put_ue(sps, CHROMA_AT_CENTRE);
+}
+
+void vaapi_crop(struct bits *sps, const struct vaapi *encoder)
+{
+    /* In pairs of pixels, as 4:2:0 counts them. */
+    int right = (encoder->coded_width - encoder->width) / 2, bottom = (encoder->coded_height - encoder->height) / 2;
+    bits_put(sps, right || bottom, 1);
+    if (right || bottom) {
+        bits_put_ue(sps, 0);
+        bits_put_ue(sps, right);
+        bits_put_ue(sps, 0);
+        bits_put_ue(sps, bottom);
+    }
 }
 
 int vaapi_add_packed(struct vaapi *encoder, unsigned kind, const uint8_t *nal, int bits, VABufferID *buffers, int *count)
@@ -567,7 +568,7 @@ struct encoder *vaapi_open(const struct encoder_setup *setup, int codec)
         return NULL;
     encoder->base.ops = &vaapi_ops;
     encoder->base.codec = kind->codec;
-    encoder->base.fps = setup->fps; /* set again by encoder_open; the parameter sets need it before */
+    encoder->base.fps = setup->fps; /* set again by stream/encode.rs; the parameter sets need it before */
     encoder->codec = kind;
     encoder->config = encoder->context = encoder->coded = VA_INVALID_ID;
     encoder->processor_config = encoder->processor = VA_INVALID_ID;
@@ -579,6 +580,8 @@ struct encoder *vaapi_open(const struct encoder_setup *setup, int codec)
     encoder->block = kind->block;
     encoder->width_blocks = (setup->width + kind->block - 1) / kind->block;
     encoder->height_blocks = (setup->height + kind->block - 1) / kind->block;
+    encoder->coded_width = encoder->width_blocks * kind->block;
+    encoder->coded_height = encoder->height_blocks * kind->block;
     encoder->align_width = encoder->align_height = 1;
     encoder->kbps = setup->kbps;
     encoder->buffer_kbits = BUFFER_KBITS(setup->kbps, setup->buffer);
@@ -626,5 +629,3 @@ failed:
 static const struct encoder_ops vaapi_ops = {
     "vaapi", vaapi_plane, vaapi_headers, vaapi_encode, vaapi_set_rate, vaapi_close, vaapi_gpu_buffer, vaapi_take_gpu_picture,
 };
-
-#endif

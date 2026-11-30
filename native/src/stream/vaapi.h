@@ -67,11 +67,13 @@ struct vaapi {
     VABufferID coded;
     /* The picture's size, and in blocks of `block` pixels. */
     int width, height, block, width_blocks, height_blocks;
+    /* The coded picture's size, of which the parameter sets show `width` x `height` (see vaapi_crop). */
+    int coded_width, coded_height;
     /* What the driver asks the surfaces' size be a multiple of, each way; 1 where it says nothing. */
     int align_width, align_height;
-    /* HEVC's coding blocks and tools (vaapi_hevc.c), in log2 of pixels, and its coded picture's size. */
+    /* HEVC's coding blocks and tools (vaapi_hevc.c), in log2 of pixels. */
     struct hevc_blocks {
-        int log2_ctb, log2_min_cb, log2_min_tb, log2_max_tb, depth_inter, depth_intra, amp, width, height;
+        int log2_ctb, log2_min_cb, log2_min_tb, log2_max_tb, depth_inter, depth_intra, amp;
     } hevc;
     int kbps, buffer_kbits, quality;
     /* What the cap allows to be sent now, in bits: it fills by the cap's share of each frame up to the size of
@@ -117,5 +119,8 @@ void vaapi_header(struct vaapi *encoder, int type, const struct bits *rbsp);
 /* Begins a sequence parameter set's VUI, which says the same of the colours in both codecs: the full range,
    BT.709 and where the chroma samples lie. */
 void vaapi_vui_colours(struct bits *sps);
+/* Writes a sequence parameter set's cropping: whether the coded picture is larger than the one shown, and if it
+   is, the part that is not shown, right and below. */
+void vaapi_crop(struct bits *sps, const struct vaapi *encoder);
 
 #endif

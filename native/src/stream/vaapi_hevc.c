@@ -4,8 +4,6 @@
    them; where it says nothing, as Intel's does for its Coffee Lake GPUs, those Intel's GPUs encode with: 32x32
    coding tree blocks, coding blocks from 8x8, asymmetric motion partitions. SAO and temporal motion vector
    prediction are off. */
-#ifdef __linux__
-
 #include "vaapi.h"
 
 /* Main profile at level 5.0, the main tier: pictures of up to 8912896 luma samples, 4096x2176. */
@@ -49,7 +47,7 @@ static int largest(int a, int b, int c)
 static void configure(struct vaapi *encoder)
 {
     struct hevc_blocks *hevc = &encoder->hevc;
-    *hevc = (struct hevc_blocks){ LOG2_CTB, LOG2_MIN_CB, LOG2_MIN_TB, LOG2_MAX_TB, TRANSFORM_DEPTH, TRANSFORM_DEPTH, 1, 0, 0 };
+    *hevc = (struct hevc_blocks){ LOG2_CTB, LOG2_MIN_CB, LOG2_MIN_TB, LOG2_MAX_TB, TRANSFORM_DEPTH, TRANSFORM_DEPTH, 1 };
     VAConfigAttribValEncHEVCBlockSizes sizes = { .value = vaapi_attribute(encoder, VAConfigAttribEncHEVCBlockSizes) };
     if (sizes.value != VA_ATTRIB_NOT_SUPPORTED) {
         hevc->log2_ctb = sizes.bits.log2_max_coding_tree_block_size_minus3 + 3;
@@ -62,22 +60,11 @@ static void configure(struct vaapi *encoder)
     VAConfigAttribValEncHEVCFeatures features = { .value = vaapi_attribute(encoder, VAConfigAttribEncHEVCFeatures) };
     if (features.value != VA_ATTRIB_NOT_SUPPORTED)
         hevc->amp = features.bits.amp != VA_FEATURE_NOT_SUPPORTED;
-    hevc->width = round_up(encoder->width, largest(LEAST_ALIGNMENT, 1 << hevc->log2_min_cb, encoder->align_width));
-    hevc->height = round_up(encoder->height, largest(LEAST_ALIGNMENT, 1 << hevc->log2_min_cb, encoder->align_height));
+    encoder->coded_width = round_up(encoder->width, largest(LEAST_ALIGNMENT, 1 << hevc->log2_min_cb, encoder->align_width));
+    encoder->coded_height = round_up(encoder->height, largest(LEAST_ALIGNMENT, 1 << hevc->log2_min_cb, encoder->align_height));
     encoder->block = 1 << hevc->log2_ctb;
-    encoder->width_blocks = round_up(hevc->width, encoder->block) / encoder->block;
-    encoder->height_blocks = round_up(hevc->height, encoder->block) / encoder->block;
-}
-
-/* The part of the coded picture that is not shown, right and below, in pairs of pixels as 4:2:0 counts it. */
-static int crop_right(const struct vaapi *encoder)
-{
-    return (encoder->hevc.width - encoder->width) / 2;
-}
-
-static int crop_bottom(const struct vaapi *encoder)
-{
-    return (encoder->hevc.height - encoder->height) / 2;
+    encoder->width_blocks = round_up(encoder->coded_width, encoder->block) / encoder->block;
+    encoder->height_blocks = round_up(encoder->coded_height, encoder->block) / encoder->block;
 }
 
 /* profile_tier_level, as the VPS and SPS both carry it: progressive frames only. */
@@ -138,16 +125,9 @@ static void write_sps(struct vaapi *encoder)
     write_profile(&sps);
     bits_put_ue(&sps, 0); /* sps_seq_parameter_set_id */
     bits_put_ue(&sps, 1); /* chroma_format_idc: 4:2:0 */
-    bits_put_ue(&sps, encoder->hevc.width);
-    bits_put_ue(&sps, encoder->hevc.height);
-    int cropped = crop_right(encoder) || crop_bottom(encoder);
-    bits_put(&sps, cropped, 1); /* conformance_window_flag */
-    if (cropped) {
-        bits_put_ue(&sps, 0);
-        bits_put_ue(&sps, crop_right(encoder));
-        bits_put_ue(&sps, 0);
-        bits_put_ue(&sps, crop_bottom(encoder));
-    }
+    bits_put_ue(&sps, encoder->coded_width);
+    bits_put_ue(&sps, encoder->coded_height);
+    vaapi_crop(&sps, encoder); /* conformance_window_flag and offsets */
     bits_put_ue(&sps, 0); /* bit_depth_luma_minus8 */
     bits_put_ue(&sps, 0); /* bit_depth_chroma_minus8 */
     bits_put_ue(&sps, LOG2_MAX_POC_LSB - 4);
@@ -242,8 +222,8 @@ static int add_sequence(struct vaapi *encoder, VABufferID *buffers, int *count)
         .intra_period = NO_PERIOD,
         .intra_idr_period = NO_PERIOD,
         .ip_period = 1,
-        .pic_width_in_luma_samples = encoder->hevc.width,
-        .pic_height_in_luma_samples = encoder->hevc.height,
+        .pic_width_in_luma_samples = encoder->coded_width,
+        .pic_height_in_luma_samples = encoder->coded_height,
         .seq_fields.bits = {
             .chroma_format_idc = 1,
             .amp_enabled_flag = encoder->hevc.amp,
@@ -350,5 +330,3 @@ const struct vaapi_codec vaapi_hevc = {
     .add_sequence = add_sequence,
     .add_frame = add_frame,
 };
-
-#endif
