@@ -56,13 +56,5 @@ delegate_noop!(Cast: ignore WlOutput);
 
 /// Applies `settings` to the screens at once, as kscreen-doctor asks of them.
 pub fn kscreen(settings: &[String]) -> Result<(), String> {
-    let output = Command::new("kscreen-doctor")
-        .args(settings)
-        .output()
-        .map_err(|error| format!("cannot run kscreen-doctor: {error}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(format!("kscreen-doctor {}: {}", settings.join(" "), String::from_utf8_lossy(&output.stderr).trim()))
-    }
+    super::tool(Command::new("kscreen-doctor").args(settings), |output| output.status.success().then_some(()))
 }

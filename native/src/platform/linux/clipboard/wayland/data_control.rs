@@ -5,13 +5,13 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::{Device, Manager, Offer, Source, device, offer, source};
 use crate::capture::Shared;
-use crate::platform::linux::clipboard::{Clip, Copied, Inbox, candidates, content, kinds, read_clip};
+use crate::platform::linux::clipboard::{Clip, Copied, Inbox, candidates, content, fresh, kinds, read_clip};
 use crate::platform::linux::compositor::{self, bind};
 use wayland_client::backend::ObjectId;
 use wayland_client::protocol::wl_seat::WlSeat;
@@ -64,7 +64,7 @@ struct Clipboard {
 impl Clipboard {
     /// Puts what the client copied on the desktop's clipboard.
     fn set(&mut self, clip: Clip, queue: &QueueHandle<Self>) {
-        if self.last.as_ref() == Some(&clip) {
+        if !fresh(&mut self.last, &clip) {
             return;
         }
         let source = self.manager.create_data_source(queue, ());
@@ -72,7 +72,6 @@ impl Clipboard {
             source.offer(kind.to_string());
         }
         self.device.set_selection(Some(&source));
-        self.last = Some(clip.clone());
         if let Some((replaced, _)) = self.own.replace((source, Arc::new(clip))) {
             replaced.destroy();
         }
@@ -80,11 +79,7 @@ impl Clipboard {
 
     /// Reads an offer as `kind`. The owning application writes it into a pipe; one that stalls is given up on.
     fn receive(&self, offer: &Offer, kind: &str) -> Option<Clip> {
-        let mut ends = [0; 2];
-        if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            return None;
-        }
-        let (reading, writing) = unsafe { (File::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+        let (reading, writing) = std::io::pipe().ok()?;
         offer.receive(kind.to_string(), writing.as_fd());
         self.connection.flush().ok()?;
         drop(writing);
@@ -103,9 +98,8 @@ impl Dispatch<Device, ()> for Clipboard {
                 if offered.iter().any(|offered| offered == OWN) {
                     // our own clip coming back
                 } else if let Some(clip) = candidates(&offered).into_iter().find_map(|kind| state.receive(&offer, kind))
-                    && state.last.as_ref() != Some(&clip)
+                    && fresh(&mut state.last, &clip)
                 {
-                    state.last = Some(clip.clone());
                     (state.copied)(clip);
                 }
                 offer.destroy();

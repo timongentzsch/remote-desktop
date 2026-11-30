@@ -24,6 +24,7 @@ pub use super::unix::{fd, hostname, serve_quietly, without_echo, write_private};
 pub use install::{data_directory, downloads};
 
 use std::path::PathBuf;
+use std::process::{Command, Output};
 
 use super::wait_for;
 use crate::screen::Screen;
@@ -65,6 +66,18 @@ impl Note {
     fn path(&self) -> PathBuf {
         runtime_directory().join(self.0)
     }
+}
+
+/// Runs a desktop's tool, whose output `read` makes sense of: None where the tool did not do what it was told,
+/// and the error then says how it was run and what it said.
+fn tool<T>(command: &mut Command, read: impl FnOnce(&Output) -> Option<T>) -> Result<T, String> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let output = command.output().map_err(|error| format!("cannot run {program}: {error}"))?;
+    read(&output).ok_or_else(|| {
+        let said = if output.stderr.trim_ascii().is_empty() { &output.stdout } else { &output.stderr };
+        let arguments: Vec<_> = command.get_args().map(|argument| argument.to_string_lossy()).collect();
+        format!("{program} {}: {}", arguments.join(" "), String::from_utf8_lossy(said).trim())
+    })
 }
 
 /// The desktop's screens, as its compositor or X server tells them.

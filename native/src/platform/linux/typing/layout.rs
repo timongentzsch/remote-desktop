@@ -10,7 +10,7 @@ use wayland_client::protocol::wl_keyboard::{self, KeymapFormat, WlKeyboard};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 
-use super::FIRST_CODE;
+use super::{FIRST_CODE, xkb};
 use crate::platform::linux::compositor;
 use crate::typing::Layout;
 
@@ -68,20 +68,13 @@ pub fn of_desktop() -> Option<Layout> {
 /// the one with Shift, with AltGr, and with both. A character goes to the lowest level that makes it.
 fn turned_around(text: &CStr) -> Option<Layout> {
     type Made = unsafe extern "C" fn(*mut c_void, u32, u32, u32, *mut *const u32) -> c_int;
-    let library = unsafe { libc::dlopen(c"libxkbcommon.so.0".as_ptr(), libc::RTLD_NOW) };
-    let find = |name: &CStr| {
-        (!library.is_null()).then(|| unsafe { libc::dlsym(library, name.as_ptr()) }).filter(|found| !found.is_null())
-    };
-    // As xkbcommon.h declares them.
-    let context: unsafe extern "C" fn(c_int) -> *mut c_void = unsafe { std::mem::transmute(find(c"xkb_context_new")?) };
+    let context: unsafe extern "C" fn(c_int) -> *mut c_void = unsafe { xkb(c"xkb_context_new") }?;
     let compile: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, c_int) -> *mut c_void =
-        unsafe { std::mem::transmute(find(c"xkb_keymap_new_from_string")?) };
-    let bound: unsafe extern "C" fn(*mut c_void) -> u32 =
-        unsafe { std::mem::transmute(find(c"xkb_keymap_max_keycode")?) };
-    let levels: unsafe extern "C" fn(*mut c_void, u32, u32) -> u32 =
-        unsafe { std::mem::transmute(find(c"xkb_keymap_num_levels_for_key")?) };
-    let made: Made = unsafe { std::mem::transmute(find(c"xkb_keymap_key_get_syms_by_level")?) };
-    let character: unsafe extern "C" fn(u32) -> u32 = unsafe { std::mem::transmute(find(c"xkb_keysym_to_utf32")?) };
+        unsafe { xkb(c"xkb_keymap_new_from_string") }?;
+    let bound: unsafe extern "C" fn(*mut c_void) -> u32 = unsafe { xkb(c"xkb_keymap_max_keycode") }?;
+    let levels: unsafe extern "C" fn(*mut c_void, u32, u32) -> u32 = unsafe { xkb(c"xkb_keymap_num_levels_for_key") }?;
+    let made: Made = unsafe { xkb(c"xkb_keymap_key_get_syms_by_level") }?;
+    let character: unsafe extern "C" fn(u32) -> u32 = unsafe { xkb(c"xkb_keysym_to_utf32") }?;
     const XKB_TEXT_V1: c_int = 1;
     let keymap = unsafe { compile(context(0), text.as_ptr(), XKB_TEXT_V1, 0) };
     if keymap.is_null() {
@@ -115,16 +108,12 @@ mod tests {
         #[repr(C)]
         struct Names([*const c_char; 5]);
         type Named = unsafe extern "C" fn(*mut c_void, *const Names, c_int) -> *mut c_void;
-        let library = unsafe { libc::dlopen(c"libxkbcommon.so.0".as_ptr(), libc::RTLD_NOW) };
-        if library.is_null() {
+        let Some(context) = (unsafe { xkb::<unsafe extern "C" fn(c_int) -> *mut c_void>(c"xkb_context_new") }) else {
             return;
-        }
-        let find = |name: &CStr| unsafe { libc::dlsym(library, name.as_ptr()) };
-        let context: unsafe extern "C" fn(c_int) -> *mut c_void =
-            unsafe { std::mem::transmute(find(c"xkb_context_new")) };
-        let named: Named = unsafe { std::mem::transmute(find(c"xkb_keymap_new_from_names")) };
+        };
+        let named: Named = unsafe { xkb(c"xkb_keymap_new_from_names") }.unwrap();
         let written: unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_char =
-            unsafe { std::mem::transmute(find(c"xkb_keymap_get_as_string")) };
+            unsafe { xkb(c"xkb_keymap_get_as_string") }.unwrap();
         let null = std::ptr::null();
         let german = Names([null, c"pc105".as_ptr(), c"de".as_ptr(), null, null]);
         let keymap = unsafe { named(context(0), &german, 0) };

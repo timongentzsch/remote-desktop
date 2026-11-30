@@ -15,6 +15,7 @@ mod keyboard;
 mod layout;
 mod spare_key;
 
+use std::ffi::{CStr, c_void};
 use std::time::Duration;
 
 use keyboard::Keyboard;
@@ -74,6 +75,18 @@ impl Typist {
         }
         Ok(true)
     }
+}
+
+/// A function of libxkbcommon, which every Wayland desktop has; None where it is not there.
+///
+/// # Safety
+///
+/// `F` is the type of a function pointer as xkbcommon.h declares `name`.
+unsafe fn xkb<F: Copy>(name: &CStr) -> Option<F> {
+    assert_eq!(size_of::<F>(), size_of::<*mut c_void>());
+    let library = unsafe { libc::dlopen(c"libxkbcommon.so.0".as_ptr(), libc::RTLD_NOW) };
+    let found = (!library.is_null()).then(|| unsafe { libc::dlsym(library, name.as_ptr()) });
+    found.filter(|found| !found.is_null()).map(|found| unsafe { std::mem::transmute_copy(&found) })
 }
 
 /// Adds the characters of `piece`, which are no more than there are keys for, to those `known`, forgetting the

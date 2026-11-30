@@ -15,7 +15,7 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use super::{Clip, Copied, FILE_TYPES, Inbox, PNG, candidates, clip_from, content, kinds};
+use super::{Clip, Copied, FILE_TYPES, Inbox, PNG, candidates, clip_from, content, fresh, kinds};
 use crate::capture::Shared;
 use crate::platform::clip::{IMAGE_LIMIT, TEXT_LIMIT};
 use crate::platform::linux::xserver::Events;
@@ -151,13 +151,12 @@ fn share(inbox: &Inbox, shared: &Shared, mut copied: Copied) -> Result<(), Failu
                 },
                 None => None,
             };
-            if let Some(clip) = clip.filter(|clip| last.as_ref() != Some(clip)) {
-                last = Some(clip.clone());
+            if let Some(clip) = clip.filter(|clip| fresh(&mut last, clip)) {
                 copied(clip);
             }
         }
-        if let Some(new) = inbox.take().filter(|new| last.as_ref() != Some(new)) {
-            (own, last) = (Some(new.clone()), Some(new));
+        if let Some(new) = inbox.take().filter(|new| fresh(&mut last, new)) {
+            own = Some(new);
             x.set_selection_owner(window, atoms.clipboard, x11rb::CURRENT_TIME)?;
         }
         events.wait(&x, Some(inbox.waker()), super::LOOK)?;

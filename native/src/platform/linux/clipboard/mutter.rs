@@ -14,7 +14,7 @@ use rustbus::params::Container;
 use rustbus::wire::UnixFd;
 use rustbus::wire::unmarshal::traits::Variant;
 
-use super::{Clip, Copied, Inbox, candidates, content, kinds, read_clip};
+use super::{Clip, Copied, Inbox, candidates, content, fresh, kinds, read_clip};
 use crate::capture::Shared;
 use crate::platform::linux::gnome::{self, Service, unreadable};
 
@@ -49,8 +49,7 @@ pub fn run(inbox: &Inbox, shared: &Shared, mut copied: Copied) -> Result<(), Str
                         let reply = mutter.call(&session, SESSION, "SelectionRead", &[kind.into()]).ok()?;
                         read_clip(file(&reply).ok()?, kind)
                     });
-                    if let Some(clip) = clip.filter(|clip| last.as_ref() != Some(clip)) {
-                        last = Some(clip.clone());
+                    if let Some(clip) = clip.filter(|clip| fresh(&mut last, clip)) {
                         copied(clip);
                     }
                 }
@@ -71,9 +70,9 @@ pub fn run(inbox: &Inbox, shared: &Shared, mut copied: Copied) -> Result<(), Str
                 _ => {}
             }
         }
-        if let Some(new) = inbox.take().filter(|new| last.as_ref() != Some(new)) {
+        if let Some(new) = inbox.take().filter(|new| fresh(&mut last, new)) {
             let offered = Container::make_array("s", kinds(&new).iter().copied()).expect("an array of strings");
-            (own, last) = (Some(new.clone()), Some(new));
+            own = Some(new);
             mutter.call(&session, SESSION, "SetSelection", &[gnome::options(vec![("mime-types", offered.into())])])?;
         }
     }

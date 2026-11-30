@@ -4,7 +4,7 @@
 
 use std::io::{BufRead, BufReader};
 use std::os::unix::net::UnixStream;
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::Once;
 use std::thread;
 
@@ -55,22 +55,17 @@ pub fn setting(lua: &str, legacy: [&str; 2]) -> Result<(), String> {
 
 /// Whether the setting `name` is on, as Hyprland says it now: "bool: true", or "int: 1" in older versions.
 pub fn is_on(name: &str) -> Option<bool> {
-    let said = Command::new("hyprctl").args(["getoption", name]).output().ok()?;
-    match String::from_utf8_lossy(&said.stdout).lines().next()?.rsplit(' ').next()? {
+    let said = |output: &Output| match String::from_utf8_lossy(&output.stdout).lines().next()?.rsplit(' ').next()? {
         "true" | "1" => Some(true),
         "false" | "0" => Some(false),
         _ => None,
-    }
+    };
+    super::tool(Command::new("hyprctl").args(["getoption", name]), said).ok()
 }
 
 /// Runs `hyprctl`, which says "ok" when it did what it was told.
 pub fn hyprctl(arguments: &[&str]) -> Result<(), String> {
-    let output =
-        Command::new("hyprctl").args(arguments).output().map_err(|error| format!("cannot run hyprctl: {error}"))?;
-    let reply = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if output.status.success() && reply == "ok" {
-        Ok(())
-    } else {
-        Err(format!("hyprctl {}: {reply}", arguments.join(" ")))
-    }
+    super::tool(Command::new("hyprctl").args(arguments), |output| {
+        (output.status.success() && output.stdout.trim_ascii() == b"ok").then_some(())
+    })
 }

@@ -39,11 +39,19 @@ const X_SOCKETS: &str = "/tmp/.X11-unix";
 /// every session's: the session's name.
 const GREETER: (&str, &str) = ("XDG_SESSION_CLASS", "greeter");
 const SESSION_NAME: &str = "XDG_SESSION_ID";
-/// The variables by which a process finds the desktop session it runs in, a display among them: those that
-/// are the user's whatever the session, and those of one session.
+/// The variables by which a process finds the desktop session it runs in, a display among them: the first two
+/// are the user's whatever the session, the others those of one session.
+const LEADING: [&str; 6] = [
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+    "XAUTHORITY",
+    "HYPRLAND_INSTANCE_SIGNATURE",
+];
+const OF_THE_SESSION: &[&str] = LEADING.split_at(2).1;
+const RUNTIME: &str = LEADING[0];
 const DISPLAYS: [&str; 2] = ["WAYLAND_DISPLAY", "DISPLAY"];
-const OF_THE_USER: [&str; 2] = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
-const OF_THE_SESSION: [&str; 4] = ["WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "HYPRLAND_INSTANCE_SIGNATURE"];
 /// What the host at the login screen takes over of them.
 const DESKTOP: [&str; 5] = ["XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS"];
 /// How often a desktop is looked for while its session is coming up, and how many times after a change.
@@ -151,8 +159,7 @@ pub fn await_desktop() {
     }
     let user = unsafe { libc::getuid() };
     // What this process was told of a desktop when it started, to which it goes back from one that fails.
-    let leading = [&OF_THE_USER[..], &OF_THE_SESSION[..]].concat().into_iter();
-    let before: Desktop = leading.filter_map(|name| Some((name.to_owned(), std::env::var(name).ok()?))).collect();
+    let before = own_desktop();
     let told = || usable(before.clone());
     // Whether the desktop lets this process in: an X server wants the session's key, which is written a
     // moment after the server is up. No other thread runs yet, so the environment can be changed.
@@ -164,7 +171,7 @@ pub fn await_desktop() {
         }
         admitted
     };
-    let runtime = std::env::var_os(OF_THE_USER[0]).map_or_else(|| format!("/run/user/{user}").into(), PathBuf::from);
+    let runtime = std::env::var_os(RUNTIME).map_or_else(|| format!("/run/user/{user}").into(), PathBuf::from);
     let mut watch = Watch::new(&[Path::new(SESSIONS), &runtime, Path::new(X_SOCKETS)]);
     let seated = loop {
         let sessions = sessions();
@@ -191,11 +198,7 @@ pub fn await_desktop() {
     // logind lets the user of the session that a seat shows create input devices, a moment after it shows it.
     let device = CString::new(input::DEVICE).unwrap_or_default();
     super::wait_for(LOOK * LOOKS, || unsafe { libc::access(device.as_ptr(), libc::W_OK) } == 0);
-    let desktop: Desktop = OF_THE_USER
-        .iter()
-        .chain(&OF_THE_SESSION)
-        .filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?)))
-        .collect();
+    let desktop = own_desktop();
     thread::spawn(move || {
         loop {
             thread::sleep(STILL_THERE);
@@ -205,6 +208,11 @@ pub fn await_desktop() {
             }
         }
     });
+}
+
+/// What this process knows of its desktop.
+fn own_desktop() -> Desktop {
+    LEADING.iter().filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?))).collect()
 }
 
 /// Makes `desktop` the one this process is in: what it knew of a session goes, and what leads to this one is
@@ -235,25 +243,31 @@ fn start_over() -> ! {
 fn told_to_systemd() -> Option<Desktop> {
     let told = Command::new("systemctl").args(["--user", "show-environment"]).output().ok()?;
     let told = String::from_utf8_lossy(&told.stdout);
-    let leads = |name: &str| OF_THE_USER.contains(&name) || OF_THE_SESSION.contains(&name);
-    let leading = told.lines().filter_map(|line| line.split_once('=')).filter(|(name, _)| leads(name));
+    let leading = told.lines().filter_map(|line| line.split_once('=')).filter(|(name, _)| LEADING.contains(name));
     usable(leading.map(|(name, value)| (name.to_owned(), value.to_owned())).collect())
 }
 
 /// What a process of one of the `sessions` of `user` knows of its desktop.
 fn known_to(user: u32, sessions: &[&str]) -> Option<Desktop> {
     let of_session = |name: &str, value: &str| name == SESSION_NAME && sessions.contains(&value);
-    fs::read_dir("/proc").ok()?.flatten().find_map(|entry| {
-        let own = entry.metadata().is_ok_and(|owner| owner.uid() == user);
-        let environment = fs::read(entry.path().join("environ")).ok().filter(|_| own)?;
-        usable(desktop_of(&environment, of_session, &[&OF_THE_USER[..], &OF_THE_SESSION[..]].concat())?)
+    processes(|owner| owner == user)
+        .find_map(|(_, _, environment)| usable(desktop_of(&environment, of_session, &LEADING)?))
+}
+
+/// The processes of the users that `count`: each one's number, its owner's metadata, and its environment as the
+/// kernel shows it.
+fn processes(count: impl Fn(u32) -> bool) -> impl Iterator<Item = (u32, fs::Metadata, Vec<u8>)> {
+    fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(move |entry| {
+        let process = entry.file_name().to_str()?.parse().ok()?;
+        let owner = entry.metadata().ok().filter(|owner| count(owner.uid()))?;
+        Some((process, owner, fs::read(entry.path().join("environ")).ok()?))
     })
 }
 
 /// The path of a display's socket: a Wayland compositor's, by its name in the user's runtime directory or by
 /// its whole path, or a local X server's, by its number. None for a display elsewhere.
 fn socket_of(display: &str, value: &str, desktop: &Desktop) -> Option<PathBuf> {
-    let runtime = desktop.iter().find(|(name, _)| name == OF_THE_USER[0]).map(|(_, value)| value.as_str());
+    let runtime = desktop.iter().find(|(name, _)| name == RUNTIME).map(|(_, value)| value.as_str());
     match display {
         "WAYLAND_DISPLAY" => Some(Path::new(runtime.unwrap_or_default()).join(value)),
         _ => {
@@ -327,13 +341,8 @@ impl Drop for Watch {
 fn find() -> Option<Greeter> {
     let users = greeters();
     let of_greeter = |name: &str, value: &str| (name, value) == GREETER;
-    fs::read_dir("/proc")
-        .ok()?
-        .flatten()
-        .filter_map(|entry| {
-            let process = entry.file_name().to_str()?.parse().ok()?;
-            let owner = entry.metadata().ok()?;
-            let environment = fs::read(entry.path().join("environ")).ok().filter(|_| users.contains(&owner.uid()))?;
+    processes(|owner| users.contains(&owner))
+        .filter_map(|(process, owner, environment)| {
             let desktop = desktop_of(&environment, of_greeter, &DESKTOP)?;
             Some(Greeter { process, user: owner.uid(), group: owner.gid(), desktop })
         })
@@ -401,9 +410,8 @@ mod tests {
 
     #[test]
     fn a_user_s_desktop_is_known_to_the_processes_of_the_session() {
-        let kept = [&OF_THE_USER[..], &OF_THE_SESSION[..]].concat();
         let desktop_of =
-            |environment: &[u8]| desktop_of(environment, |name, value| (name, value) == (SESSION_NAME, "3"), &kept);
+            |environment: &[u8]| desktop_of(environment, |name, value| (name, value) == (SESSION_NAME, "3"), &LEADING);
         let terminal =
             b"XDG_SESSION_ID=3\0WAYLAND_DISPLAY=wayland-1\0HYPRLAND_INSTANCE_SIGNATURE=abc\0HOME=/home/a\0TERM=\0";
         let desktop = desktop_of(terminal).expect("a process of the session");

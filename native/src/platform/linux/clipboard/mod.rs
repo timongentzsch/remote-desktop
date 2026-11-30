@@ -3,11 +3,13 @@
 //! done on a kind of desktop is a module here with one function, `run`.
 
 mod mutter;
-mod wayland;
 mod x11;
+mod wayland {
+    pub mod ext;
+    pub mod wlr;
+}
 
 use std::borrow::Cow;
-use std::fs::File;
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -42,11 +44,26 @@ pub fn run(inbox: &Inbox, shared: &Shared, copied: Copied) -> Result<(), String>
         return x11::run(inbox, shared, copied);
     }
     let offered = compositor::protocols()?;
-    if wayland::offered(&offered) {
-        wayland::run(&offered, inbox, shared, copied)
+    let has = |protocol| offered.iter().any(|name| name == protocol);
+    // The standard data-control protocol where there is one, else wlroots' that it was made from; GNOME has
+    // neither.
+    if has(wayland::ext::PROTOCOL) {
+        wayland::ext::run(inbox, shared, copied)
+    } else if has(wayland::wlr::PROTOCOL) {
+        wayland::wlr::run(inbox, shared, copied)
     } else {
         mutter::run(inbox, shared, copied)
     }
+}
+
+/// Whether `clip` is not what was `last` passed in either direction, which it then becomes: a clip is not passed
+/// straight back where it came from.
+fn fresh(last: &mut Option<Clip>, clip: &Clip) -> bool {
+    if last.as_ref() == Some(clip) {
+        return false;
+    }
+    *last = Some(clip.clone());
+    true
 }
 
 /// The types to ask for, in turn, of those an application offers: its files, else its text, else its image. A
@@ -68,7 +85,7 @@ fn kinds(clip: &Clip) -> &'static [&'static str] {
 
 /// Reads what an application writes into a pipe, as `kind`. One that stalls, or writes too much, is given up on,
 /// as is a list of URIs that are not all local files.
-fn read_clip(mut pipe: File, kind: &str) -> Option<Clip> {
+fn read_clip(mut pipe: impl Read + AsRawFd, kind: &str) -> Option<Clip> {
     let limit = if kind == PNG { IMAGE_LIMIT } else { TEXT_LIMIT };
     let mut bytes = Vec::new();
     let mut chunk = [0; CHUNK];

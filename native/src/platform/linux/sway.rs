@@ -3,7 +3,7 @@
 
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output};
 
 use serde_json::Value;
 
@@ -46,13 +46,6 @@ pub fn outputs() -> Result<Vec<(String, bool)>, String> {
 
 fn swaymsg(arguments: &[&str]) -> Result<Value, String> {
     let socket = socket().ok_or("Sway does not run here")?;
-    let output = Command::new("swaymsg")
-        .arg("-r")
-        .arg("-s")
-        .arg(socket)
-        .args(arguments)
-        .output()
-        .map_err(|error| format!("cannot run swaymsg: {error}"))?;
-    serde_json::from_slice(&output.stdout)
-        .map_err(|_| format!("swaymsg {}: {}", arguments.join(" "), String::from_utf8_lossy(&output.stderr).trim()))
+    let read = |output: &Output| serde_json::from_slice(&output.stdout).ok();
+    super::tool(Command::new("swaymsg").arg("-r").arg("-s").arg(socket).args(arguments), read)
 }

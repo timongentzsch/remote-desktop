@@ -124,6 +124,7 @@ impl Keyboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::linux::typing::xkb;
 
     #[test]
     fn a_layout_has_a_key_for_each_character() {
@@ -140,15 +141,11 @@ mod tests {
         use std::ffi::{CString, c_char, c_int, c_void};
         type Compile = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, c_int) -> *mut c_void;
         type Symbols = unsafe extern "C" fn(*mut c_void, u32, u32, u32, *mut *const u32) -> c_int;
-        let library = unsafe { libc::dlopen(c"libxkbcommon.so.0".as_ptr(), libc::RTLD_NOW) };
-        if library.is_null() {
+        let Some(context) = (unsafe { xkb::<unsafe extern "C" fn(c_int) -> *mut c_void>(c"xkb_context_new") }) else {
             return;
-        }
-        let find = |name: &std::ffi::CStr| unsafe { libc::dlsym(library, name.as_ptr()) };
-        let context: unsafe extern "C" fn(c_int) -> *mut c_void =
-            unsafe { std::mem::transmute(find(c"xkb_context_new")) };
-        let compile: Compile = unsafe { std::mem::transmute(find(c"xkb_keymap_new_from_string")) };
-        let symbols: Symbols = unsafe { std::mem::transmute(find(c"xkb_keymap_key_get_syms_by_level")) };
+        };
+        let compile: Compile = unsafe { xkb(c"xkb_keymap_new_from_string") }.unwrap();
+        let symbols: Symbols = unsafe { xkb(c"xkb_keymap_key_get_syms_by_level") }.unwrap();
         let characters = ['a', 'Z', ' ', '?', 'ä', '€', '🙂'];
         let text = CString::new(layout(&characters)).unwrap();
         let keymap = unsafe { compile(context(0), text.as_ptr(), 1, 0) };
