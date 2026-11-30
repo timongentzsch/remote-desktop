@@ -1,17 +1,25 @@
 /* The picture of one display, through ScreenCaptureKit, for capture.rs. Only the newest new frame is kept;
-   frames that say nothing changed are dropped, so a still screen sends nothing. Here too: asking for the
-   permissions that capture and input need, which macOS keeps per program. */
+   frames that say nothing changed are dropped, so a still screen sends nothing. Here too: what sound.m shares of
+   ScreenCaptureKit (recording.h), and asking for the permissions that capture and input need, which macOS keeps
+   per program. */
 #import <ApplicationServices/ApplicationServices.h>
-#import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import "recording.h"
 
 /* How long the stream may take to start or stop. */
 #define WAIT_SECONDS 5
 
-@interface Capture : NSObject <SCStreamOutput, SCStreamDelegate>
-@property(nonatomic, strong) SCStream *stream;
-@property(nonatomic, strong) NSCondition *arrived;
+@implementation Recording
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error
+{
+    [self.arrived lock];
+    self.stopped = YES;
+    [self.arrived signal];
+    [self.arrived unlock];
+}
+@end
+
+@interface Capture : Recording
 @property(nonatomic) CVPixelBufferRef latest;
-@property(nonatomic) BOOL stopped;
 @end
 
 @implementation Capture
@@ -30,18 +38,10 @@
     [self.arrived signal];
     [self.arrived unlock];
 }
-
-- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error
-{
-    [self.arrived lock];
-    self.stopped = YES;
-    [self.arrived signal];
-    [self.arrived unlock];
-}
 @end
 
-/* Waits for a block that takes a completion handler of one NSError, and returns that error. Also for sound.m. */
-NSError *wait_for(void (^call)(void (^)(NSError *)))
+/* Waits for a block that takes a completion handler of one NSError, and returns that error. */
+static NSError *wait_for(void (^call)(void (^)(NSError *)))
 {
     __block NSError *failed = [NSError errorWithDomain:@"remote-desktop" code:0 userInfo:@{ NSLocalizedDescriptionKey : @"no answer" }];
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
@@ -53,14 +53,14 @@ NSError *wait_for(void (^call)(void (^)(NSError *)))
     return failed;
 }
 
-static void say(char *error, int size, NSError *failed)
+/* Says `what` went wrong in `error`, and NO. */
+static BOOL failure(NSString *what, char *error, int error_size)
 {
-    snprintf(error, size, "%s", failed.localizedDescription.UTF8String);
+    snprintf(error, error_size, "%s", what.UTF8String);
+    return NO;
 }
 
-/* Starts capturing `display` at `width` x `height` pixels, at most `fps` frames a second, with the pointer if
-   `cursor`. */
-void *capture_start(uint32_t display, size_t width, size_t height, int fps, int cursor, char *error, int error_size)
+BOOL record(Recording *recording, uint32_t display, SCStreamConfiguration *configuration, BOOL sound, char *error, int error_size)
 {
     __block SCShareableContent *content = nil;
     NSError *failed = wait_for(^(void (^done)(NSError *)) {
@@ -69,39 +69,46 @@ void *capture_start(uint32_t display, size_t width, size_t height, int fps, int 
             done(problem);
         }];
     });
-    if (failed) {
-        say(error, error_size, failed);
-        return NULL;
-    }
-    SCDisplay *shown = nil;
+    if (failed)
+        return failure(failed.localizedDescription, error, error_size);
+    SCDisplay *shown = display ? nil : content.displays.firstObject;
     for (SCDisplay *candidate in content.displays)
         if (candidate.displayID == display)
             shown = candidate;
-    if (!shown) {
-        snprintf(error, error_size, "the display is gone");
-        return NULL;
-    }
+    if (!shown)
+        return failure(display ? @"the display is gone" : @"there is no display", error, error_size);
+    recording.arrived = [[NSCondition alloc] init];
+    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:shown excludingWindows:@[]];
+    recording.stream = [[SCStream alloc] initWithFilter:filter configuration:configuration delegate:recording];
+    dispatch_queue_t queue = dispatch_queue_create(NULL, DISPATCH_QUEUE_SERIAL);
+    if (@available(macOS 13.0, *))
+        if (sound)
+            [recording.stream addStreamOutput:recording type:SCStreamOutputTypeAudio sampleHandlerQueue:queue error:&failed];
+    if (!failed)
+        [recording.stream addStreamOutput:recording type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&failed];
+    if (!failed)
+        failed = wait_for(^(void (^done)(NSError *)) { [recording.stream startCaptureWithCompletionHandler:done]; });
+    return failed ? failure(failed.localizedDescription, error, error_size) : YES;
+}
 
+void stop_recording(Recording *recording)
+{
+    wait_for(^(void (^done)(NSError *)) { [recording.stream stopCaptureWithCompletionHandler:done]; });
+    recording.stream = nil;
+}
+
+/* Starts capturing `display` at `width` x `height` pixels, at most `fps` frames a second, with the pointer if
+   `cursor`. */
+void *capture_start(uint32_t display, size_t width, size_t height, int fps, int cursor, char *error, int error_size)
+{
     SCStreamConfiguration *configuration = [[SCStreamConfiguration alloc] init];
     configuration.width = width;
     configuration.height = height;
     configuration.pixelFormat = kCVPixelFormatType_32BGRA;
     configuration.minimumFrameInterval = CMTimeMake(1, fps);
     configuration.showsCursor = cursor;
-
     Capture *capture = [[Capture alloc] init];
-    capture.arrived = [[NSCondition alloc] init];
-    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:shown excludingWindows:@[]];
-    capture.stream = [[SCStream alloc] initWithFilter:filter configuration:configuration delegate:capture];
-    dispatch_queue_t queue = dispatch_queue_create(NULL, DISPATCH_QUEUE_SERIAL);
-    [capture.stream addStreamOutput:capture type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&failed];
-    if (!failed)
-        failed = wait_for(^(void (^done)(NSError *)) { [capture.stream startCaptureWithCompletionHandler:done]; });
-    if (failed) {
-        say(error, error_size, failed);
-        return NULL;
-    }
-    return (__bridge_retained void *)capture;
+    return record(capture, display, configuration, NO, error, error_size) ? (__bridge_retained void *)capture : NULL;
 }
 
 /* Waits up to `millis` for a new frame. 1 with it locked for reading as BGRA rows, 0 if none came, -1 if the
@@ -137,9 +144,8 @@ void capture_release(void *frame)
 void capture_stop(void *handle)
 {
     Capture *capture = (__bridge_transfer Capture *)handle;
-    wait_for(^(void (^done)(NSError *)) { [capture.stream stopCaptureWithCompletionHandler:done]; });
+    stop_recording(capture);
     CVPixelBufferRelease(capture.latest);
-    capture.stream = nil;
 }
 
 /* The display's size in pixels, or 0 x 0 where it is gone. A display that came after this process started has

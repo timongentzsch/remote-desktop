@@ -72,7 +72,7 @@ fn run(command: &mut Command) {
 }
 
 fn main() {
-    let headers = ["src/stream/encoder.h", "src/stream/nal.h", "src/stream/vaapi.h"];
+    let headers = ["src/stream/encoder.h", "src/stream/nal.h", "src/stream/vaapi.h", "src/platform/macos/recording.h"];
     for file in ENCODERS.iter().chain(&VAAPI).chain(&OBJECTIVE_C).chain(&headers).chain(&[PIPEWIRE]) {
         println!("cargo:rerun-if-changed={file}");
     }

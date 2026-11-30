@@ -2,7 +2,7 @@
 //! CGEvents (input.rs), the clipboard (clipboard.rs), a virtual display for a client's size
 //! (virtual_screen.rs), and a LaunchAgent (install.rs).
 
-use std::ffi::c_void;
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
@@ -62,6 +62,16 @@ pub fn run_main(serve: impl FnOnce() + Send + 'static) -> ! {
     loop {
         std::thread::park();
     }
+}
+
+/// Calls an Objective-C `start` that gives back NULL where it fails, with why in the buffer it is handed.
+fn started(start: impl FnOnce(*mut c_char, c_int) -> *mut c_void) -> Result<*mut c_void, String> {
+    let mut error = [0 as c_char; 256];
+    let started = start(error.as_mut_ptr(), error.len() as c_int);
+    if started.is_null() {
+        return Err(unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy().into_owned());
+    }
+    Ok(started)
 }
 
 /// The displays that show a picture of their own: not those that mirror another.

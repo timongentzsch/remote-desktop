@@ -8,17 +8,16 @@ mod x11;
 
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{self, Read};
-use std::os::fd::{AsRawFd, RawFd};
+use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::capture::Shared;
 use crate::platform::clip::{IMAGE_LIMIT, PNG, TEXT_LIMIT};
 use crate::platform::linux::compositor;
-use crate::platform::unix::fd::{self, Waker};
+use crate::platform::unix::fd;
 
 /// How long an application may leave the pipe without a word before it is given up on, and how much is read
 /// from it at a time.
@@ -35,35 +34,7 @@ const GNOME_FILES: &str = "x-special/gnome-copied-files";
 /// What a list of files is offered as: those two, and the paths as text for programs that take nothing else.
 const FILE_TYPES: [&str; 6] = [GNOME_FILES, URI_LIST, TEXT_TYPES[0], TEXT_TYPES[1], TEXT_TYPES[2], TEXT_TYPES[3]];
 
-pub use crate::platform::clip::{Clip, Copied};
-
-/// Where the session leaves what the client copied, for the clipboard thread to pick up.
-pub struct Inbox {
-    clip: Mutex<Option<Clip>>,
-    waker: Waker,
-}
-
-impl Inbox {
-    pub fn new() -> io::Result<Arc<Self>> {
-        Ok(Arc::new(Self { clip: Mutex::new(None), waker: Waker::new()? }))
-    }
-
-    pub fn put(&self, clip: Clip) {
-        *self.clip.lock().unwrap() = Some(clip);
-        self.waker.wake();
-    }
-
-    /// Becomes readable when `put` was called, for the clipboard thread to wait on.
-    fn waker(&self) -> RawFd {
-        self.waker.fd()
-    }
-
-    /// What was left since the last call, if anything.
-    fn take(&self) -> Option<Clip> {
-        self.waker.settle();
-        self.clip.lock().unwrap().take()
-    }
-}
+pub use crate::platform::clip::{Clip, Copied, Inbox};
 
 /// Shares the clipboard until `shared.stop` is set.
 pub fn run(inbox: &Inbox, shared: &Shared, copied: Copied) -> Result<(), String> {

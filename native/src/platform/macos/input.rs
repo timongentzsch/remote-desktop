@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::screen::POINTER_RANGE;
+use crate::screen::{POINTER_RANGE, bounds};
 use crate::typing;
 
 #[repr(C)]
@@ -176,12 +176,7 @@ impl Input {
     }
 
     pub fn move_to(&self, x: i32, y: i32) {
-        let screens = super::screens().unwrap_or_default();
-        let ends = |start: fn(&crate::screen::Screen) -> i32, length: fn(&crate::screen::Screen) -> i32| {
-            let from = screens.iter().map(start).min().unwrap_or(0);
-            (from, screens.iter().map(|screen| start(screen) + length(screen)).max().unwrap_or(from))
-        };
-        let ((left, right), (top, bottom)) = (ends(|s| s.x, |s| s.width), ends(|s| s.y, |s| s.height));
+        let (left, top, right, bottom) = bounds(&super::screens().unwrap_or_default()).unwrap_or_default();
         let along = |from: i32, to: i32, at: i32| from as f64 + (to - from) as f64 * at as f64 / POINTER_RANGE as f64;
         let mut held = self.held.lock().unwrap();
         held.at = Point { x: along(left, right, x), y: along(top, bottom, y) };

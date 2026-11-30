@@ -5,9 +5,9 @@ use std::ffi::{c_char, c_int, c_long};
 use std::path::PathBuf;
 
 use crate::capture::Shared;
+pub use crate::platform::clip::{Clip, Copied, Inbox};
 use crate::platform::clip::{IMAGE_LIMIT, TEXT_LIMIT};
 use crate::platform::inbox;
-pub use crate::platform::inbox::{Clip, Copied, Inbox};
 
 unsafe extern "C" {
     fn pasteboard_changes() -> c_long;

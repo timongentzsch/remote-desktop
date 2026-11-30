@@ -10,9 +10,9 @@ use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use crate::platform::wait_for;
 use crate::screen::Window;
 
 /// What it is called, as the capture finds it (see `screens`).
@@ -31,7 +31,6 @@ const HIDPI_FROM: f64 = 1.5;
 /// How long the display may take to appear, and to go, as when a session ends and the next one wants it. One
 /// made right after another went took up to 4.5 s to appear.
 const HANDOVER: Duration = Duration::from_secs(5);
-const POLL: Duration = Duration::from_millis(50);
 /// Display changes that last as long as the user's session, not beyond.
 const FOR_SESSION: u32 = 1;
 
@@ -60,17 +59,6 @@ pub struct VirtualScreen {
     helper: Option<(Child, u32)>,
     size: [u32; 3],
     fps: u32,
-}
-
-fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
-    let since = Instant::now();
-    while !done() {
-        if since.elapsed() > limit {
-            return false;
-        }
-        thread::sleep(POLL);
-    }
-    true
 }
 
 /// The display's size for `window`.

@@ -14,11 +14,6 @@ pub fn wait_readable<const N: usize>(fds: [RawFd; N], limit: Option<Duration>) -
     polled.map(|polled| polled.revents != 0)
 }
 
-/// Waits until `socket` can be read, for up to `limit`, and says whether it can.
-pub fn socket_readable(socket: &impl AsRawFd, limit: Duration) -> bool {
-    wait_readable([socket.as_raw_fd()], Some(limit)) == [true]
-}
-
 /// A pipe whose end one thread makes readable to wake another waiting on it (see `wait_readable`).
 pub struct Waker {
     read: OwnedFd,

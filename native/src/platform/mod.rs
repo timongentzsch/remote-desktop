@@ -121,10 +121,22 @@ pub fn may_record() -> bool {
     true
 }
 
+/// Whether `done` came true within `limit`, asking it every 50 ms.
+#[cfg(not(windows))]
+fn wait_for(limit: std::time::Duration, mut done: impl FnMut() -> bool) -> bool {
+    let began = std::time::Instant::now();
+    while !done() {
+        if began.elapsed() > limit {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    true
+}
+
 pub fn password_path() -> std::path::PathBuf {
     data_directory().join("password")
 }
 
-// Waiting on a socket (`socket_readable`), and on a socket or a wake from another thread (`Waker`); the
-// kernel's side of a TCP connection (`tcp`).
-pub use os::fd::{Waker, socket_readable};
+// Waiting on a socket or a wake from another thread (`Waker`).
+pub use os::fd::Waker;

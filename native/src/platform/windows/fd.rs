@@ -21,11 +21,6 @@ fn wait_readable<const N: usize>(sockets: [RawSocket; N], limit: Duration) -> [b
     polled.map(|polled| polled.revents.0 != 0)
 }
 
-/// Waits until `socket` can be read, for up to `limit`, and says whether it can.
-pub fn socket_readable(socket: &impl AsRawSocket, limit: Duration) -> bool {
-    wait_readable([socket.as_raw_socket()], limit) == [true]
-}
-
 /// A socket on the loopback address that one thread sends a byte to itself on, to wake another waiting on it.
 pub struct Waker {
     socket: UdpSocket,

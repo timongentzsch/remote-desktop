@@ -1,13 +1,12 @@
 //! The screen's picture through ScreenCaptureKit, which capture.m drives: it hands over each new frame of the
 //! chosen display, and none while the screen is still. A display that changes size is captured anew.
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void};
 use std::sync::atomic::Ordering;
 
 use super::virtual_screen::{self, DISPLAY};
 use crate::stream::Stream;
 
-const ERROR_SIZE: usize = 256;
 /// Why there is no picture where macOS does not let the host record the screen, as the client's page says it.
 /// macOS tells a running host that it was allowed only once it starts again, which the install sees to.
 const NOT_RECORDING: &str = "macOS does not let it record the screen. At the Mac, run: remote-desktop install";
@@ -67,14 +66,11 @@ pub fn run(stream: &mut Stream) -> Result<(), String> {
         std::thread::sleep(stream.frame_interval());
         return Ok(());
     }
-    let mut error = [0 as c_char; ERROR_SIZE];
     let (fps, cursor) = (stream.settings.fps as c_int, stream.settings.cursor as c_int);
-    let capture =
-        unsafe { capture_start(display, size.0, size.1, fps, cursor, error.as_mut_ptr(), ERROR_SIZE as c_int) };
-    if capture.is_null() {
-        let reason = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
-        return Err(format!("display {display} cannot be captured: {reason}"));
-    }
+    let capture = super::started(|error, error_size| unsafe {
+        capture_start(display, size.0, size.1, fps, cursor, error, error_size)
+    })
+    .map_err(|reason| format!("display {display} cannot be captured: {reason}"))?;
     let mut ended = Ok(());
     let unchanged =
         |stream: &Stream| super::display(stream.settings.screen.as_deref()) == Ok(display) && pixels(display) == size;

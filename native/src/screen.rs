@@ -78,6 +78,15 @@ pub fn choose<'a>(screens: &'a [Screen], wanted: Option<&str>) -> Option<&'a Scr
     screens.iter().find(|screen| Some(screen.name.as_str()) == wanted).or(screens.first())
 }
 
+/// The box around all `screens`: left, top, right and bottom; none where there are none.
+pub fn bounds(screens: &[Screen]) -> Option<(i32, i32, i32, i32)> {
+    let left = screens.iter().map(|screen| screen.x).min()?;
+    let top = screens.iter().map(|screen| screen.y).min()?;
+    let right = screens.iter().map(|screen| screen.x + screen.width).max()?;
+    let bottom = screens.iter().map(|screen| screen.y + screen.height).max()?;
+    Some((left, top, right, bottom))
+}
+
 /// Where the pointer device has to point to be at (x, y) of `screen`, both in the device's range of 0..=65535.
 /// The device's range covers the box around all screens, whichever is being shown.
 pub fn place(screen: &Screen, all: &[Screen], x: i32, y: i32) -> (i32, i32) {
@@ -87,11 +96,7 @@ pub fn place(screen: &Screen, all: &[Screen], x: i32, y: i32) -> (i32, i32) {
         let on_desktop = (start - from) as i64 * RANGE + position as i64 * length as i64;
         (on_desktop / (to - from).max(1) as i64) as i32
     };
-    let ends = |start: fn(&Screen) -> i32, length: fn(&Screen) -> i32| {
-        let from = all.iter().map(start).min().unwrap_or(0);
-        (from, all.iter().map(|screen| start(screen) + length(screen)).max().unwrap_or(1))
-    };
-    let ((left, right), (top, bottom)) = (ends(|screen| screen.x, |screen| screen.width), ends(|s| s.y, |s| s.height));
+    let (left, top, right, bottom) = bounds(all).unwrap_or((0, 0, 1, 1));
     (along(screen.x, screen.width, x, left, right), along(screen.y, screen.height, y, top, bottom))
 }
 

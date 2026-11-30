@@ -44,25 +44,10 @@ const PLAIN: u16 = 88;
 /// The keys whose scan codes come after E0, by evdev code: keypad Enter, right Control, keypad /, Print
 /// Screen, right Alt, Home, Up, Page Up, Left, Right, End, Down, Page Down, Insert, Delete, the Windows keys and
 /// the menu key.
+#[rustfmt::skip]
 const EXTENDED: [(u16, u16); 18] = [
-    (96, 0x1C),
-    (97, 0x1D),
-    (98, 0x35),
-    (99, 0x37),
-    (100, 0x38),
-    (102, 0x47),
-    (103, 0x48),
-    (104, 0x49),
-    (105, 0x4B),
-    (106, 0x4D),
-    (107, 0x4F),
-    (108, 0x50),
-    (109, 0x51),
-    (110, 0x52),
-    (111, 0x53),
-    (125, 0x5B),
-    (126, 0x5C),
-    (127, 0x5D),
+    (96, 0x1C), (97, 0x1D), (98, 0x35), (99, 0x37), (100, 0x38), (102, 0x47), (103, 0x48), (104, 0x49), (105, 0x4B),
+    (106, 0x4D), (107, 0x4F), (108, 0x50), (109, 0x51), (110, 0x52), (111, 0x53), (125, 0x5B), (126, 0x5C), (127, 0x5D),
 ];
 
 pub struct Input {

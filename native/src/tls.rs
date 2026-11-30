@@ -2,13 +2,13 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustls::{ServerConfig, ServerConnection};
 
-use crate::platform::{self, tcp};
+use crate::platform::tcp;
 
 /// How much unsent data the kernel may hold for one client. Without a limit it buffers megabytes, which on a
 /// slow link is seconds of stale video; with it the writer blocks and the capture skips frames instead.
@@ -76,8 +76,6 @@ pub struct Connection {
     socket: TcpStream,
     /// Set when reading produced a TLS-level reply that the writer still has to send.
     reply_pending: AtomicBool,
-    /// How many milliseconds `read` waits for the client to send something before it gives up.
-    patience: AtomicI32,
 }
 
 impl Connection {
@@ -94,11 +92,7 @@ impl Connection {
         while tls.wants_write() {
             tls.write_tls(&mut socket)?;
         }
-        socket.set_read_timeout(None)?; // from here on `read` does the waiting
-        let connection =
-            Self { tls: Mutex::new(tls), socket, reply_pending: AtomicBool::new(false), patience: AtomicI32::new(0) };
-        connection.set_patience(patience);
-        Ok(connection)
+        Ok(Self { tls: Mutex::new(tls), socket, reply_pending: AtomicBool::new(false) })
     }
 
     /// The keeper of this connection's congestion control.
@@ -109,7 +103,7 @@ impl Connection {
 
     /// Changes how long `read` waits for the client to send something.
     pub fn set_patience(&self, patience: Duration) {
-        self.patience.store(patience.as_millis() as i32, Ordering::Relaxed);
+        let _ = self.socket.set_read_timeout(Some(patience));
     }
 
     /// Encrypts and sends `bytes`. Only one thread may write at a time; an empty slice just sends pending replies.
@@ -142,11 +136,9 @@ impl Read for &Connection {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 result => return result,
             }
-            // Nothing decrypted is left: wait for the network without holding the lock the writer needs.
-            let patience = Duration::from_millis(self.patience.load(Ordering::Relaxed) as u64);
-            if !platform::socket_readable(&self.socket, patience) {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
+            // Nothing decrypted is left: wait for the network without holding the lock the writer needs. A wait
+            // longer than the patience fails (WouldBlock on Unix, TimedOut on Windows).
+            self.socket.peek(&mut [0])?;
             let mut tls = self.tls.lock().unwrap();
             if tls.read_tls(&mut &self.socket)? == 0 {
                 return Ok(0);

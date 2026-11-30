@@ -24,13 +24,9 @@ pub use super::unix::{fd, hostname, serve_quietly, without_echo, write_private};
 pub use install::{data_directory, downloads};
 
 use std::path::PathBuf;
-use std::thread;
-use std::time::{Duration, Instant};
 
+use super::wait_for;
 use crate::screen::Screen;
-
-/// How often a `wait_for` looks.
-const POLL: Duration = Duration::from_millis(50);
 
 /// Undoes what a host that ended without undoing it, as one that crashed would, left changed in the desktop.
 pub fn restore_leftovers() {
@@ -69,18 +65,6 @@ impl Note {
     fn path(&self) -> PathBuf {
         runtime_directory().join(self.0)
     }
-}
-
-/// Whether `done` came true within `limit`, asking it every `POLL`.
-pub fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
-    let began = Instant::now();
-    while !done() {
-        if began.elapsed() > limit {
-            return false;
-        }
-        thread::sleep(POLL);
-    }
-    true
 }
 
 /// The desktop's screens, as its compositor or X server tells them.

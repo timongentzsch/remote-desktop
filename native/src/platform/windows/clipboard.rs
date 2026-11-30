@@ -19,9 +19,9 @@ use windows::core::w;
 
 use super::picture;
 use crate::capture::Shared;
+pub use crate::platform::clip::{Clip, Copied, Inbox};
 use crate::platform::clip::{IMAGE_LIMIT, TEXT_LIMIT};
 use crate::platform::inbox;
-pub use crate::platform::inbox::{Clip, Copied, Inbox};
 
 /// CF_UNICODETEXT: text as UTF-16, ending with a zero; CF_DIB: a device-independent bitmap; CF_HDROP: files, as
 /// a DROPFILES header and their paths.

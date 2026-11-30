@@ -1,14 +1,13 @@
 //! The Mac's sound, recorded through ScreenCaptureKit by sound.m. While nothing plays, silence arrives, which
 //! audio.rs does not send.
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::audio::{CHANNELS, FRAME_SAMPLES, Sound};
 use crate::capture::Shared;
 
-const ERROR_SIZE: usize = 256;
 /// How long the sound thread waits for samples before it looks whether the session has ended.
 const LOOK: c_int = 250;
 
@@ -23,12 +22,8 @@ unsafe extern "C" {
 pub fn run(shared: Arc<Shared>, sound: &mut Sound) -> Result<(), String> {
     let mut samples = vec![0i16; FRAME_SAMPLES * CHANNELS * 4];
     while !shared.stop.load(Ordering::Relaxed) {
-        let mut error = [0 as c_char; ERROR_SIZE];
-        let recording = unsafe { sound_start(error.as_mut_ptr(), ERROR_SIZE as c_int) };
-        if recording.is_null() {
-            let reason = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
-            return Err(format!("the sound cannot be recorded: {reason}"));
-        }
+        let recording = super::started(|error, error_size| unsafe { sound_start(error, error_size) })
+            .map_err(|reason| format!("the sound cannot be recorded: {reason}"))?;
         let mut heard = Ok(());
         while heard.is_ok() && !shared.stop.load(Ordering::Relaxed) {
             match unsafe { sound_take(recording, samples.as_mut_ptr(), samples.len() as c_int, LOOK) } {

@@ -1,35 +1,15 @@
-//! Where a session leaves what the client copied, on the systems whose clipboard is looked at a few times a
-//! second, macOS and Windows: the clipboard's thread picks it up at its next look.
+//! The clipboard's thread on the systems whose clipboard is looked at a few times a second, macOS and Windows: it
+//! picks up what the client copied from the inbox at its next look.
 
-use std::io;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use crate::capture::Shared;
-pub use crate::platform::clip::{Clip, Copied};
+use crate::platform::clip::{Clip, Copied, Inbox};
 
 /// How often the clipboard is looked at.
 const LOOK: Duration = Duration::from_millis(100);
-
-pub struct Inbox {
-    clip: Mutex<Option<Clip>>,
-}
-
-impl Inbox {
-    pub fn new() -> io::Result<Arc<Self>> {
-        Ok(Arc::new(Self { clip: Mutex::new(None) }))
-    }
-
-    pub fn put(&self, clip: Clip) {
-        *self.clip.lock().unwrap() = Some(clip);
-    }
-
-    pub fn take(&self) -> Option<Clip> {
-        self.clip.lock().unwrap().take()
-    }
-}
 
 /// Shares the clipboard until `shared.stop` is set. What the client copied is `put` on it; what the desktop copies,
 /// which the system counts as `changes`, is `read` and handed to `copied`, but not what was put there: that is not
@@ -62,6 +42,7 @@ pub fn share(
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicI64;
+    use std::sync::{Arc, Mutex};
 
     use super::*;
 

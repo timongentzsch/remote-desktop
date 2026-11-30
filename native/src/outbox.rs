@@ -4,7 +4,10 @@ use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
+
 use crate::capture::Frame;
+use crate::ws;
 
 /// How many packets of sound may wait, at 20 ms each a fifth of a second; the oldest give way beyond that.
 const AUDIO_BACKLOG: usize = 10;
@@ -83,6 +86,10 @@ impl Outbox {
     pub fn push_control(&self, message: Vec<u8>) {
         self.pending.lock().unwrap().control.push_back(message);
         self.changed.notify_all();
+    }
+
+    pub fn push_json(&self, message: &Value) {
+        self.push_control(ws::json(message));
     }
 
     /// Starts a transfer of `kind` whose pieces are all at hand: `header` goes out as a control message, then
