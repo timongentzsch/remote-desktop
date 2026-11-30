@@ -239,7 +239,6 @@ fn configuration(counters: &Arc<Counters>) -> Result<(Arc<ServerConfig>, [u8; 32
 /// What the endpoint's thread and the sessions share.
 struct Shared {
     fingerprint: Mutex<[u8; 32]>,
-    /// The links of the sessions there are.
     links: Mutex<Vec<Arc<Link>>>,
     /// Woken when a link has something for the thread.
     waker: Waker,
@@ -264,9 +263,7 @@ pub struct Link {
     used: AtomicU32,
     missing: AtomicU32,
     heard: AtomicU64,
-    /// What the session does with the pointer's moves that come this way.
     moved: Mutex<Option<Moved>>,
-    /// Set by the session when it is over.
     over: AtomicBool,
 }
 
@@ -297,7 +294,6 @@ impl Link {
             && self.shared.started.elapsed() < heard + silence
     }
 
-    /// The largest datagram that can be sent, in bytes.
     pub fn room(&self) -> usize {
         self.room.load(Ordering::Relaxed) as usize
     }
@@ -349,7 +345,6 @@ impl Link {
         self.shared.waker.wake();
     }
 
-    /// Says what is to be done with the pointer's moves that the client sends this way.
     pub fn on_move(&self, moved: Moved) {
         *self.moved.lock().unwrap() = Some(moved);
     }
@@ -398,7 +393,6 @@ impl Endpoint {
         Ok(Self { port, shared })
     }
 
-    /// The fingerprint of the certificate a client has to expect.
     pub fn fingerprint(&self) -> [u8; 32] {
         *self.shared.fingerprint.lock().unwrap()
     }

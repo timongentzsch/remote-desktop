@@ -15,7 +15,6 @@ pub fn data_directory() -> PathBuf {
     home.join("Library/Application Support").join(crate::NAME)
 }
 
-/// Where files the client uploads are saved.
 pub fn downloads() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Downloads")
 }

@@ -14,13 +14,12 @@ use crate::platform::tcp;
 /// slow link is seconds of stale video; with it the writer blocks and the capture skips frames instead.
 const UNSENT_LIMIT: i32 = 16 * 1024;
 
-/// Two ways for the kernel to decide how fast to send. Neither suits every
-/// path. BBR keeps its speed when packets get lost, but once it has run for ten seconds it all but stops for a
-/// fifth of a second, again and again, to measure the round trip afresh, which holds up a dozen frames; only a
-/// connection that falls idle between frames, as one with a short round trip does, is spared. Cubic never
-/// pauses, but takes every lost packet for congestion: with 0.5% lost at a round trip of 30 ms it carried
-/// 4 Mbit/s. So a connection is on BBR while its path is near or has lately lost something, and on Cubic
-/// otherwise.
+/// Two ways for the kernel to decide how fast to send. Neither suits every path. BBR keeps its speed when packets
+/// get lost, but once it has run for ten seconds it all but stops for a fifth of a second, again and again, to
+/// measure the round trip afresh, which holds up a dozen frames; only a connection that falls idle between frames,
+/// as one with a short round trip does, is spared. Cubic never pauses, but takes every lost packet for congestion:
+/// with 0.5% lost at a round trip of 30 ms it carried 4 Mbit/s. So a connection is on BBR while its path is near
+/// or has lately lost something, and on Cubic otherwise.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Control {
     Bbr,
@@ -95,7 +94,6 @@ impl Connection {
         Ok(Self { tls: Mutex::new(tls), socket, reply_pending: AtomicBool::new(false) })
     }
 
-    /// The keeper of this connection's congestion control.
     pub fn congestion(&self) -> Congestion<'_> {
         let now = Instant::now();
         Congestion { socket: &self.socket, control: None, reviewed: now, retransmitted: 0, lost: now }

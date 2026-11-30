@@ -63,7 +63,6 @@ impl Carried {
         self.0.iter().rev().find(|&&(piece, _)| piece <= used).map(|&(_, frame)| frame)
     }
 
-    /// The piece that carried `frame`.
     fn piece(&self, frame: u64) -> Option<u32> {
         self.0.iter().find(|&&(_, id)| id == frame).map(|&(piece, _)| piece)
     }
@@ -93,7 +92,6 @@ pub(super) struct Datagrams<'a> {
     /// lost, and if that was one to go on with, the last piece the client had used then.
     fresh_from: u32,
     recovering: Option<u32>,
-    /// Which frames the pieces sent lately carried.
     carried: Carried,
     /// The number of the next packet of sound, and the packet before it, which goes along once more.
     spoken: (u32, Vec<u8>),

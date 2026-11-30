@@ -137,7 +137,6 @@ fn dropped_files(bytes: &[u8]) -> Option<Vec<PathBuf>> {
     (wide && !paths.is_empty()).then_some(paths)
 }
 
-/// Puts `bytes` on the open clipboard as `format`.
 fn set(format: u32, bytes: &[u8]) {
     let Ok(memory) = (unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }) else { return };
     let pointer = unsafe { GlobalLock(memory) }.cast::<u8>();

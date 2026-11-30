@@ -39,7 +39,6 @@ pub const HEIGHTS: [usize; 4] = [1080, 720, 540, 360];
 pub struct Shared {
     /// The host's screens, where every session's pointer finds them: a capture that looks at them anew says so here.
     pub screens: std::sync::Arc<crate::screen::Layout>,
-    /// Set by the session to end the capture.
     pub stop: AtomicBool,
     /// Set by the session when its client needs a frame it can decode without any before it,
     pub fresh: AtomicBool,

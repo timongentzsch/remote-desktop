@@ -48,7 +48,6 @@ impl Inbox {
         self.waker.wake();
     }
 
-    /// What was left since the last call, if anything.
     pub fn take(&self) -> Option<Clip> {
         #[cfg(target_os = "linux")]
         self.waker.settle();

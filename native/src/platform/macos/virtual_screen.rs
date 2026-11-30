@@ -17,7 +17,6 @@ use crate::screen::Window;
 
 /// What it is called, as the capture finds it (see `screens`).
 pub const NAME: &str = crate::NAME;
-/// The helper's command.
 pub const HELPER: &str = "virtual-display";
 /// Its number while it is there, 0 otherwise, and its size: points across and down, and pixels to a point. This
 /// process cannot read the pixels of a display that came after it started (see capture.m), so it keeps them.
@@ -61,7 +60,6 @@ pub struct VirtualScreen {
     fps: u32,
 }
 
-/// The display's size for `window`.
 fn size(window: Window) -> [u32; 3] {
     let (width, height) = window.pixels();
     let scale = if window.scale() >= HIDPI_FROM { 2 } else { 1 };
@@ -130,7 +128,6 @@ impl VirtualScreen {
         None
     }
 
-    /// Makes the display for `window` at `fps` frames a second.
     pub fn create(window: Window, fps: u32, _screen: Option<&str>) -> Result<Self, String> {
         let taken = || IN_USE.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok();
         if !wait_for(HANDOVER, taken) {

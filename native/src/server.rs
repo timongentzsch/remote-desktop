@@ -268,7 +268,6 @@ fn status(host: &Host) -> serde_json::Value {
     })
 }
 
-/// A response with `body`.
 fn ok(content_type: &str, keeping: &str, body: &[u8]) -> Vec<u8> {
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: {keeping}\r\nConnection: close\r\n\r\n",

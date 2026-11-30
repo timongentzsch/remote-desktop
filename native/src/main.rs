@@ -35,7 +35,6 @@ mod ws;
 
 /// The program's name: that of its binary, its services and the directory its settings are kept in.
 const NAME: &str = "remote-desktop";
-/// This build's version.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The host's port, for TCP and for UDP, unless `install --port=` chose another.
 const PORT: u16 = 443;
@@ -51,7 +50,6 @@ remote-desktop password        set the password for the web page (Enter for none
 remote-desktop certificate     make a new certificate (--tailscale: take Tailscale's)
 remote-desktop uninstall       remove what install set up";
 
-/// Ends the program with what went wrong.
 fn fail(message: &str) -> ! {
     warn!("{message}");
     std::process::exit(1)

@@ -53,7 +53,6 @@ pub enum Next {
     Sound(Vec<u8>),
     /// Nothing came up in the time given.
     Nothing,
-    /// The session is over.
     Closed,
 }
 
@@ -123,7 +122,6 @@ impl Outbox {
         !pending.closed
     }
 
-    /// Drops what is left of a transfer of `kind`.
     pub fn drop_transfer(&self, kind: u8) {
         self.pending.lock().unwrap().bulk.retain(|(queued, _)| *queued != kind);
         self.changed.notify_all();
@@ -212,7 +210,6 @@ mod tests {
         while outbox.take_held_up().is_zero() {
             thread::yield_now();
         }
-        // What comes next and whether it is video.
         let next = || match outbox.next(Duration::from_millis(10), true) {
             Next::Send(bytes) => Some((bytes, false)),
             Next::Video(bytes, _, _) => Some((bytes, true)),

@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use crate::tls::Control;
 
-/// Lets the kernel hold no more than `bytes` unsent for the connection.
 #[cfg(unix)]
 pub fn limit_unsent(socket: &TcpStream, bytes: i32) {
     #[cfg(target_os = "linux")]
