@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::install::{curl, served_manifest};
+use crate::install::{ask_host, served_manifest};
 use crate::platform::{self, install::binary, password_path};
 use crate::{PORT, certificate, port, server};
 
@@ -28,9 +28,7 @@ pub struct Running {
 
 /// The running host's answer, if one runs on this machine's port.
 pub fn ask() -> Option<Running> {
-    let url = format!("https://127.0.0.1:{}{}", port(), server::STATUS_PATH);
-    let reply = curl().args(["--noproxy", "*", "--insecure", "--fail", "--max-time", "3"]).arg(url).output().ok()?;
-    let said: Value = serde_json::from_slice(&reply.stdout).ok()?;
+    let said: Value = serde_json::from_slice(&ask_host(port(), server::STATUS_PATH)?).ok()?;
     Some(Running {
         viewers: said["viewers"].as_u64()?,
         records: said["records"].as_bool()?,

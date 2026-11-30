@@ -12,8 +12,8 @@ use crate::{certificate, fail, port, port_path, server, status, update};
 /// How long this machine may take to say whether something listens on a port of its own.
 #[cfg(any(target_os = "macos", windows))]
 const PORT_PATIENCE: std::time::Duration = std::time::Duration::from_millis(500);
-/// Seconds a host on this machine may take to answer with its manifest, as curl is told them.
-const MANIFEST_PATIENCE: &str = "3";
+/// Seconds a host on this machine may take to answer, as curl is told them.
+const HOST_PATIENCE: &str = "3";
 
 /// `remote-desktop install`: asks for a password unless there is one (none, by default), makes the certificate
 /// unless there is one, leaves the host running as a service, on `chosen` where a port is given and else on the
@@ -166,13 +166,19 @@ pub fn curl() -> Command {
     curl
 }
 
-/// The client's manifest as what listens on `port` of this machine serves it, whatever the certificate. None
-/// if nothing answers there or it has no such file.
-pub fn served_manifest(port: u16) -> Option<Vec<u8>> {
-    let url = format!("https://127.0.0.1:{port}{}", server::MANIFEST_PATH);
-    let patience = ["--max-time", MANIFEST_PATIENCE];
+/// `path` as what listens on `port` of this machine serves it, whatever the certificate. None if nothing
+/// answers there or it has no such file.
+pub fn ask_host(port: u16, path: &str) -> Option<Vec<u8>> {
+    let url = format!("https://127.0.0.1:{port}{path}");
+    let patience = ["--max-time", HOST_PATIENCE];
     let reply = curl().args(["--noproxy", "*", "--insecure", "--fail"]).args(patience).arg(url).output().ok()?;
     reply.status.success().then_some(reply.stdout)
+}
+
+/// The client's manifest as what listens on `port` of this machine serves it: what tells this host from another
+/// program there.
+pub fn served_manifest(port: u16) -> Option<Vec<u8>> {
+    ask_host(port, server::MANIFEST_PATH)
 }
 
 /// Runs a command that has to succeed, or else ends with what went wrong.

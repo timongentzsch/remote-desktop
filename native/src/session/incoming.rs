@@ -1,4 +1,4 @@
-//! Something large the client sends, such as an image it copied: a header says its size, then it comes in pieces
+//! An image the client copied, which is too large for one message: a header says its size, then it comes in pieces
 //! of under 64 kB, each a message of its own. A new header drops what is left of the one before.
 
 #[derive(Default)]
@@ -30,14 +30,6 @@ impl Incoming {
     }
 }
 
-/// `bytes` cut into the messages that carry them, each beginning with `tag`.
-pub fn pieces(tag: u8, bytes: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
-    bytes.chunks(PIECE).map(move |chunk| [&[tag], chunk].concat())
-}
-
-/// How much one piece carries, so that it stays under the 64 kB the host takes in one message (ws.rs).
-pub const PIECE: usize = 60_000;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,14 +55,5 @@ mod tests {
         incoming.begin(2, 10);
         assert_eq!(incoming.add(b"abc"), None, "more than announced");
         assert_eq!(incoming.add(b"ab"), None, "and the rest of it too");
-    }
-
-    #[test]
-    fn pieces_carry_their_tag_and_stay_small() {
-        let bytes = vec![7; PIECE * 2 + 1];
-        let cut: Vec<_> = pieces(10, &bytes).collect();
-        assert_eq!(cut.len(), 3);
-        assert!(cut.iter().all(|piece| piece[0] == 10 && piece.len() <= PIECE + 1));
-        assert_eq!(cut.iter().map(|piece| piece.len() - 1).sum::<usize>(), bytes.len());
     }
 }

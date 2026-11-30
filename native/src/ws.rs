@@ -3,6 +3,7 @@
 use std::io::{self, Read};
 
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
+use serde_json::Value;
 
 pub const TEXT: u8 = 1;
 pub const BINARY: u8 = 2;
@@ -18,6 +19,8 @@ pub const VIDEO: u8 = 9;
 pub const CLIPBOARD: u8 = 10;
 /// A piece of a file, in either direction (session/files.rs).
 pub const FILE: u8 = 11;
+/// How much one piece of an image or a file carries, so that it stays under the 64 kB `read` takes.
+pub const PIECE: usize = 60_000;
 
 /// What RFC 6455 has every server append to the client's key before hashing it.
 const ACCEPT_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -63,6 +66,16 @@ pub fn read(stream: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
         *byte ^= mask[i % 4];
     }
     Ok(Some(payload))
+}
+
+/// A text message for the client: a JSON array whose first element names it.
+pub fn json(message: &Value) -> Vec<u8> {
+    frame(TEXT, message.to_string().as_bytes())
+}
+
+/// `bytes` cut into binary messages for the client, each a piece beginning with `tag`.
+pub fn pieces(tag: u8, bytes: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
+    bytes.chunks(PIECE).map(move |chunk| frame(BINARY, &[&[tag], chunk].concat()))
 }
 
 /// One message for the client, as the bytes to send.
@@ -111,5 +124,16 @@ mod tests {
         assert_eq!(frame(300)[..4], [0x82, 126, 1, 44]);
         assert_eq!(frame(70000)[..10], [0x82, 127, 0, 0, 0, 0, 0, 1, 0x11, 0x70]);
         assert_eq!(frame(70000).len(), 70010);
+    }
+
+    #[test]
+    fn pieces_carry_their_tag_and_stay_small() {
+        let bytes = vec![7; PIECE * 2 + 1];
+        let cut: Vec<_> = pieces(10, &bytes).collect();
+        assert_eq!(cut.len(), 3);
+        // Each is a binary frame, its length in one byte or, from 126 on, in two more; then the tag.
+        let tag = |piece: &Vec<u8>| if piece[1] == 126 { 4 } else { 2 };
+        assert!(cut.iter().all(|piece| piece[0] == 0x82 && piece[tag(piece)] == 10 && piece.len() <= PIECE + 5));
+        assert_eq!(cut.iter().map(|piece| piece.len() - tag(piece) - 1).sum::<usize>(), bytes.len());
     }
 }

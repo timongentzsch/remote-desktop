@@ -4,11 +4,13 @@
 //! offered to the client, which may download them: they are read and sent piece by piece, only as fast as the
 //! link takes them. The client names a download by nothing but the offer it saw, never by a path.
 
+use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -16,7 +18,7 @@ use serde_json::{Value, json};
 use crate::outbox::Outbox;
 use crate::ws;
 
-use super::incoming::PIECE;
+use crate::ws::PIECE;
 
 /// A file under way from the client: where it goes, how large it said it is, and how much has come.
 struct Arriving {
@@ -36,18 +38,18 @@ pub struct Upload {
     saved: Vec<PathBuf>,
 }
 
-/// What became of a piece or a header.
+/// A file that is complete; with the whole batch, once it is the last.
 #[derive(Debug, PartialEq)]
-pub enum Uploaded {
-    /// More is to come.
-    Going,
-    /// A file is complete; with the whole batch, once it is the last.
-    Saved { path: PathBuf, index: u64, count: u64, batch: Option<Vec<PathBuf>> },
+pub struct Saved {
+    pub path: PathBuf,
+    pub index: u64,
+    pub count: u64,
+    pub batch: Option<Vec<PathBuf>>,
 }
 
 impl Upload {
     /// Begins the file a header announces, in `folder`. The first of a batch forgets the batch before.
-    pub fn begin(&mut self, folder: &Path, header: &Value) -> Result<Uploaded, String> {
+    pub fn begin(&mut self, folder: &Path, header: &Value) -> Result<Option<Saved>, String> {
         self.cancel();
         let number = |key: &str| header[key].as_u64().unwrap_or(0);
         let (size, index, count) = (number("size"), number("index"), number("count").max(1));
@@ -62,14 +64,14 @@ impl Upload {
 
     /// Writes the next piece of the file under way. Pieces beyond its size are refused; those with none under
     /// way, the rest of one that failed or was cancelled, are let go.
-    pub fn add(&mut self, piece: &[u8]) -> Result<Uploaded, String> {
-        let Some(arriving) = &mut self.arriving else { return Ok(Uploaded::Going) };
+    pub fn add(&mut self, piece: &[u8]) -> Result<Option<Saved>, String> {
+        let Some(arriving) = &mut self.arriving else { return Ok(None) };
         if arriving.written + piece.len() as u64 > arriving.size {
             self.cancel();
             return Err("more than the file's size".into());
         }
         if let Err(error) = arriving.file.write_all(piece) {
-            let name = arriving.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let name = name(&arriving.path).into_owned();
             self.cancel();
             return Err(format!("{name}: {error}"));
         }
@@ -77,15 +79,15 @@ impl Upload {
         self.finish_if_complete()
     }
 
-    fn finish_if_complete(&mut self) -> Result<Uploaded, String> {
+    fn finish_if_complete(&mut self) -> Result<Option<Saved>, String> {
         let Some(arriving) = self.arriving.take_if(|arriving| arriving.written == arriving.size) else {
-            return Ok(Uploaded::Going);
+            return Ok(None);
         };
         let Arriving { file, path, index, count, .. } = arriving;
         file.sync_all().map_err(|error| format!("{}: {error}", path.display()))?;
         self.saved.push(path.clone());
         let batch = (index + 1 == count).then(|| std::mem::take(&mut self.saved));
-        Ok(Uploaded::Saved { path, index, count, batch })
+        Ok(Some(Saved { path, index, count, batch }))
     }
 
     /// Stops the file under way and removes what of it was written.
@@ -108,7 +110,7 @@ impl Drop for Upload {
 pub fn plain_name(name: &str) -> String {
     let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let cleaned: String =
-        name.chars().map(|c| if c.is_control() || "<>:\"|?*".contains(c) { '_' } else { c }).collect();
+        name.chars().map(|c| if c.is_control() || "<>:\"|?*".contains(c) { '_' } else { c }).take(200).collect();
     let cleaned = cleaned.trim_matches([' ', '.']).to_string();
     let stem = cleaned.split('.').next().unwrap_or_default().to_ascii_uppercase();
     let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
@@ -119,7 +121,7 @@ pub fn plain_name(name: &str) -> String {
     match () {
         _ if cleaned.is_empty() => "file".into(),
         _ if reserved => format!("_{cleaned}"),
-        _ => cleaned.chars().take(200).collect(),
+        _ => cleaned,
     }
 }
 
@@ -141,6 +143,11 @@ fn create_new(folder: &Path, name: &str) -> Result<(File, PathBuf), String> {
     unreachable!("the loop returns")
 }
 
+/// The name of the file at `path`, as the client is told it.
+pub fn name(path: &Path) -> Cow<'_, str> {
+    path.file_name().unwrap_or_default().to_string_lossy()
+}
+
 /// `folder` as the client is told it, the user's home as ~.
 pub fn shown(folder: &Path) -> String {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
@@ -156,10 +163,7 @@ pub fn offer(paths: &[PathBuf]) -> (Vec<PathBuf>, Value) {
         .iter()
         .filter_map(|path| Some((path.clone(), fs::metadata(path).ok().filter(|meta| meta.is_file())?.len())))
         .collect();
-    let listed = files
-        .iter()
-        .map(|(path, size)| json!({"name": path.file_name().unwrap_or_default().to_string_lossy(), "size": size}))
-        .collect();
+    let listed = files.iter().map(|(path, size)| json!({"name": name(path), "size": size})).collect();
     (files.into_iter().map(|(path, _)| path).collect(), Value::Array(listed))
 }
 
@@ -179,9 +183,8 @@ pub fn send(paths: &[PathBuf], outbox: &Outbox, stop: &AtomicBool, room: &dyn Fn
             Ok(opened) => opened,
             Err(error) => return failed(outbox, path, &error),
         };
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let header = json!(["file", {"name": name, "size": size, "index": index, "count": count}]);
-        if !outbox.push_piece(ws::FILE, ws::frame(ws::TEXT, header.to_string().as_bytes())) {
+        let header = json!(["file", {"name": name(path), "size": size, "index": index, "count": count}]);
+        if !outbox.push_piece(ws::FILE, ws::json(&header)) {
             return;
         }
         let mut piece = vec![0; PIECE + 1];
@@ -208,21 +211,24 @@ pub fn send(paths: &[PathBuf], outbox: &Outbox, stop: &AtomicBool, room: &dyn Fn
 }
 
 fn failed(outbox: &Outbox, path: &Path, error: &std::io::Error) {
-    let reason = format!("{}: {error}", path.file_name().unwrap_or_default().to_string_lossy());
-    outbox.push_piece(ws::FILE, ws::frame(ws::TEXT, json!(["file-failed", reason]).to_string().as_bytes()));
+    let reason = format!("{}: {error}", name(path));
+    outbox.push_piece(ws::FILE, ws::json(&json!(["file-failed", reason])));
 }
 
 /// A download under way, which a new one or the client's word stops.
 #[derive(Default)]
 pub struct Sending {
-    stop: Option<Arc<AtomicBool>>,
+    under_way: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
 }
 
 impl Sending {
-    /// Stops the download under way and drops what of it is still queued.
+    /// Stops the download under way and drops what of it is still queued. The thread that sends it is waited
+    /// for, a piece being queued or a wait for room, so that nothing of it follows a download started next.
     pub fn stop(&mut self, outbox: &Outbox) {
-        if let Some(stop) = self.stop.take() {
+        if let Some((stop, sender)) = self.under_way.take() {
             stop.store(true, Ordering::Relaxed);
+            outbox.drop_transfer(ws::FILE);
+            let _ = sender.join();
             outbox.drop_transfer(ws::FILE);
         }
     }
@@ -231,8 +237,11 @@ impl Sending {
     pub fn start(&mut self, paths: Vec<PathBuf>, outbox: Arc<Outbox>, room: impl Fn() -> bool + Send + 'static) {
         self.stop(&outbox);
         let stop = Arc::new(AtomicBool::new(false));
-        self.stop = Some(stop.clone());
-        std::thread::spawn(move || send(&paths, &outbox, &stop, &room));
+        let sender = std::thread::spawn({
+            let stop = stop.clone();
+            move || send(&paths, &outbox, &stop, &room)
+        });
+        self.under_way = Some((stop, sender));
     }
 }
 
@@ -268,14 +277,14 @@ mod tests {
         let mut upload = Upload::default();
         let header =
             |name: &str, size: u64, index: u64| json!({"name": name, "size": size, "index": index, "count": 2});
-        assert_eq!(upload.begin(&folder, &header("notes.md", 5, 0)), Ok(Uploaded::Going));
-        assert_eq!(upload.add(b"ab"), Ok(Uploaded::Going));
+        assert_eq!(upload.begin(&folder, &header("notes.md", 5, 0)), Ok(None));
+        assert_eq!(upload.add(b"ab"), Ok(None));
         let first = folder.join("notes (2).md");
-        assert_eq!(upload.add(b"cde"), Ok(Uploaded::Saved { path: first.clone(), index: 0, count: 2, batch: None }));
+        assert_eq!(upload.add(b"cde"), Ok(Some(Saved { path: first.clone(), index: 0, count: 2, batch: None })));
         let empty = folder.join("empty");
         assert_eq!(
             upload.begin(&folder, &header("empty", 0, 1)),
-            Ok(Uploaded::Saved { path: empty.clone(), index: 1, count: 2, batch: Some(vec![first.clone(), empty]) })
+            Ok(Some(Saved { path: empty.clone(), index: 1, count: 2, batch: Some(vec![first.clone(), empty]) }))
         );
         assert_eq!(fs::read(&first).unwrap(), b"abcde");
         assert_eq!(fs::read(folder.join("notes.md")).unwrap(), b"already here");

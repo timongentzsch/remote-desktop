@@ -27,7 +27,7 @@ mod incoming;
 mod login;
 
 use datagrams::{Datagrams, Need};
-use files::{Sending, Upload, Uploaded};
+use files::{Saved, Sending, Upload};
 use incoming::Incoming;
 use login::Login;
 
@@ -102,17 +102,17 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>) {
         && let Some(shown) = screen::choose(&screens, selected.as_deref())
     {
         let names: Vec<&str> = screens.iter().map(|screen| screen.name.as_str()).collect();
-        outbox.push_control(text(&json!(["screens", names, shown.name])));
+        outbox.push_control(ws::json(&json!(["screens", names, shown.name])));
     }
     if let Some((version, automatic)) = &*host.newer.lock().unwrap() {
-        outbox.push_control(text(&json!(["update", version, automatic])));
+        outbox.push_control(ws::json(&json!(["update", version, automatic])));
     }
     // Where the host has a UDP side, the client is told how to open its end of a link.
     let link = host.udp.get().map(|udp| udp.link());
     let way_by_udp = || {
         let (udp, link) = (host.udp.get()?, link.as_ref()?);
         let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-        Some(text(&json!(["udp", udp.port, hex(&udp.fingerprint()), hex(&link.token)])))
+        Some(ws::json(&json!(["udp", udp.port, hex(&udp.fingerprint()), hex(&link.token)])))
     };
     if let Some(message) = way_by_udp() {
         outbox.push_control(message);
@@ -142,7 +142,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>) {
                     move |output: Output| match output {
                         Output::ScreenSize(width, height) => {
                             drop(screens.refresh());
-                            outbox.push_control(text(&json!(["size", width, height])));
+                            outbox.push_control(ws::json(&json!(["size", width, height])));
                             true
                         }
                         Output::Video(piece, frame) => outbox.push_video(piece, frame),
@@ -160,7 +160,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>) {
                 // The client is told why its picture stops, before the session closes.
                 if let Err(reason) = platform::capture(settings, shared, sink) {
                     warn!("capture ended: {reason}");
-                    outbox.push_control(text(&json!(["ended", reason])));
+                    outbox.push_control(ws::json(&json!(["ended", reason])));
                 }
                 outbox.close();
             }
@@ -178,19 +178,19 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>) {
                 let mut offered = offered.lock().unwrap();
                 if !matches!(copied, Clip::Files(_)) && !offered.is_empty() {
                     offered.clear();
-                    outbox.push_control(text(&json!(["files", []])));
+                    outbox.push_control(ws::json(&json!(["files", []])));
                 }
                 match copied {
-                    Clip::Text(copied) => outbox.push_control(text(&json!(["clipboard", copied]))),
+                    Clip::Text(copied) => outbox.push_control(ws::json(&json!(["clipboard", copied]))),
                     Clip::Image(png) => outbox.push_transfer(
                         ws::CLIPBOARD,
-                        text(&json!(["clipboard", {"type": clip::PNG, "size": png.len()}])),
-                        incoming::pieces(ws::CLIPBOARD, &png).map(|piece| ws::frame(ws::BINARY, &piece)),
+                        ws::json(&json!(["clipboard", {"type": clip::PNG, "size": png.len()}])),
+                        ws::pieces(ws::CLIPBOARD, &png),
                     ),
                     Clip::Files(paths) if files => {
                         let listed;
                         (*offered, listed) = files::offer(&paths);
-                        outbox.push_control(text(&json!(["files", listed])));
+                        outbox.push_control(ws::json(&json!(["files", listed])));
                     }
                     Clip::Files(_) => {}
                 }
@@ -231,12 +231,12 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>) {
     let (mut held, mut pasted) = (HashSet::new(), Incoming::default());
     let (mut upload, mut sending) = (Upload::default(), Sending::default());
     // Each file saved is told to the client, and a whole batch goes on the desktop's clipboard.
-    let uploaded = |result: Result<Uploaded, String>| match result {
-        Ok(Uploaded::Going) => {}
-        Ok(Uploaded::Saved { path, index, count, batch }) => {
-            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let uploaded = |result: Result<Option<Saved>, String>| match result {
+        Ok(None) => {}
+        Ok(Some(Saved { path, index, count, batch })) => {
+            let name = files::name(&path);
             let folder = files::shown(path.parent().unwrap_or(&path));
-            outbox.push_control(text(
+            outbox.push_control(ws::json(
                 &json!(["saved", {"name": name, "folder": folder, "index": index, "count": count}]),
             ));
             if let (Some(inbox), Some(batch)) = (&inbox, batch) {
@@ -245,7 +245,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>) {
         }
         Err(reason) => {
             warn!("an upload failed: {reason}");
-            outbox.push_control(text(&json!(["file-failed", reason])));
+            outbox.push_control(ws::json(&json!(["file-failed", reason])));
         }
     };
     while let Ok(Some(message)) = ws::read(&mut &**connection) {
@@ -389,7 +389,7 @@ fn send(
     // that cannot start ends the session.
     let mut problems = input.problems();
     if !problems.is_empty() {
-        outbox.push_control(text(&json!(["problems", problems])));
+        outbox.push_control(ws::json(&json!(["problems", problems])));
     }
     loop {
         // On either way the video begins anew: what the other carried last may never have arrived. A page in
@@ -403,7 +403,7 @@ fn send(
                 datagrams.begin(Instant::now());
                 // The client is told when video is back on the connection, and where over UDP it would go on.
                 let back = json!(["path", datagrams.pieces]);
-                if !by_udp && connection.write(&text(&back)).is_err() {
+                if !by_udp && connection.write(&ws::json(&back)).is_err() {
                     break;
                 }
             }
@@ -419,40 +419,37 @@ fn send(
             patience = patience.min(PROBE_LOOK);
         }
         let mut left = 0; // frames that leave in this round
-        match (outbox.next(patience, room), &mut udp) {
+        // What goes over the connection: all but what the link takes.
+        let message = match (outbox.next(patience, room), &mut udp) {
             (Next::Closed, _) => break,
-            (Next::Nothing, _) => {}
-            (Next::Video(piece, ready, frame), Some(udp)) => {
-                udp.piece(&piece, frame, kbps, surplus);
+            (Next::Nothing, _) => None,
+            (Next::Video(piece, ready, frame), udp) => {
                 (left, sending) = (1, sending + ready.elapsed());
+                if let Some(udp) = udp {
+                    udp.piece(&piece, frame, kbps, surplus);
+                    None
+                } else {
+                    Some(ws::frame(ws::BINARY, &piece))
+                }
             }
             (Next::Sound(packet), Some(udp)) => {
                 let before = udp.written;
                 udp.sound(&packet, kbps);
                 spoken += udp.written - before;
+                None
             }
             (Next::Sound(packet), None) => {
                 let message = ws::frame(ws::BINARY, &packet);
-                if connection.write(&message).is_err() {
-                    break;
-                }
-                written += message.len() as u64;
                 spoken += message.len() as u64;
+                Some(message)
             }
-            (Next::Video(piece, ready, _), None) => {
-                let message = ws::frame(ws::BINARY, &piece);
-                if connection.write(&message).is_err() {
-                    break;
-                }
-                written += message.len() as u64;
-                (left, sending) = (1, sending + ready.elapsed());
+            (Next::Send(message), _) => Some(message),
+        };
+        if let Some(message) = message {
+            if connection.write(&message).is_err() {
+                break;
             }
-            (Next::Send(message), _) => {
-                if connection.write(&message).is_err() {
-                    break;
-                }
-                written += message.len() as u64;
-            }
+            written += message.len() as u64;
         }
         frames += left;
         let now = Instant::now();
@@ -514,12 +511,18 @@ fn send(
                 send = sending.as_secs_f64() * 1000.0 / frames as f64;
             }
             let tenths = |milliseconds: f64| (milliseconds * 10.0).round() / 10.0;
-            outbox.push_control(text(&json!(["stats", tenths(encode), tenths(send), verdict.kbps, verdict.held_back])));
+            outbox.push_control(ws::json(&json!([
+                "stats",
+                tenths(encode),
+                tenths(send),
+                verdict.kbps,
+                verdict.held_back
+            ])));
             // A permission can be given or taken while the session runs: the client is told when it changes.
             let now = input.problems();
             if now != problems {
                 problems = now;
-                outbox.push_control(text(&json!(["problems", problems])));
+                outbox.push_control(ws::json(&json!(["problems", problems])));
             }
             (reported, frames, sending) = (Instant::now(), 0, Duration::ZERO);
         }
@@ -554,13 +557,8 @@ fn send(
 /// Tells the client which scale the desktop gave the screen made for it, where the desktop says.
 fn tell_scale(outbox: &Outbox, screen: &VirtualScreen) {
     if let Some(percent) = screen.scale_percent() {
-        outbox.push_control(text(&json!(["scale", percent])));
+        outbox.push_control(ws::json(&json!(["scale", percent])));
     }
-}
-
-/// A text message to the client: a JSON array whose first element names it.
-fn text(message: &Value) -> Vec<u8> {
-    ws::frame(ws::TEXT, message.to_string().as_bytes())
 }
 
 /// A padding message of about `length` bytes. They are noise: a tunnel that compresses cannot shrink them and
