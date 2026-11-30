@@ -1,0 +1,35 @@
+#!/bin/sh
+# Wayland: a client that asks for a screen of its window's size gets a screen of its own at that size while the
+# machine's own are switched off, resized when its window is, and the machine's screens back once it has gone,
+# also from a host that was killed meanwhile. Argument: sway.
+case $1 in
+sway)
+  printf 'output HEADLESS-1 resolution 1920x1080 position 0 0\nexec foot -F sh -c "ls -la /usr/bin; sleep 1000"\n' > /tmp/sway.conf
+  WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 sway -c /tmp/sway.conf >/tmp/sway.log 2>&1 &
+  sleep 3
+  export WAYLAND_DISPLAY=wayland-1 SWAYSOCK=$(ls $XDG_RUNTIME_DIR/sway-ipc.*.sock)
+  state() {
+    swaymsg -r -t get_outputs | python3 -c "import json, sys
+print(', '.join(f\"{o['name']} {o['rect']['width']}x{o['rect']['height']}\" for o in json.load(sys.stdin) if o['active']))"
+  } ;;
+esac
+host() { ./remote-desktop serve 127.0.0.1:8765 >>/tmp/host.log 2>&1 & echo $! > /tmp/host.pid; sleep 2; }
+./remote-desktop password --none >/dev/null
+echo "before: $(state)"
+host
+login='{"password":"","size":"client","window":[1200,800,2],"bitrate":8000}'
+(sleep 3; echo "during, window 1200x800 at two pixels each: $(state)") &
+python3 wsclient.py "$login" 5 /tmp/c.flv >/dev/null; wait $!
+sleep 1
+echo "after: $(state)"
+(sleep 4; echo "during, the window made 1000x700 a second in: $(state)") &
+python3 wsclient.py "$login" 6 /tmp/r.flv '["window",[1000,700,2]]' >/dev/null; wait $!
+sleep 1
+echo "after: $(state)"
+echo "picture sizes: $(ffprobe -v error -select_streams v -show_entries frame=width,height -of csv=p=0 /tmp/r.flv | uniq | tr '\n' ' ')"
+(sleep 2; echo "during, then the host is killed: $(state)"; kill -9 $(cat /tmp/host.pid)) &
+python3 wsclient.py "$login" 4 /tmp/d.flv >/dev/null 2>&1; wait $!
+echo "with the killed host's screen left: $(state)"
+host
+echo "after the host started again: $(state)"
+grep -v "^$" /tmp/host.log | sort | uniq -c | cut -c1-170

@@ -1,0 +1,55 @@
+//! Sway, through `swaymsg`. Its socket is in `SWAYSOCK` where the host was started from the desktop, and else
+//! in the login session's runtime directory, as a host started by systemd finds it.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+use serde_json::Value;
+
+/// Sway's socket for its commands, if Sway runs in this login session.
+fn socket() -> Option<PathBuf> {
+    if let Some(socket) = std::env::var_os("SWAYSOCK") {
+        return Some(PathBuf::from(socket));
+    }
+    let directory = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let newest = std::fs::read_dir(directory)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("sway-ipc."))
+        .max_by_key(|entry| entry.metadata().and_then(|meta| meta.modified()).ok())?;
+    Some(newest.path())
+}
+
+pub fn running() -> bool {
+    socket().is_some()
+}
+
+/// Runs a command, which Sway answers with a list of results that each say whether it succeeded.
+pub fn command(command: &str) -> Result<(), String> {
+    let reply = swaymsg(&["--", command])?;
+    let succeeded = reply.as_array().is_some_and(|results| results.iter().all(|result| result["success"] == true));
+    if succeeded { Ok(()) } else { Err(format!("swaymsg {command}: {reply}")) }
+}
+
+/// The outputs Sway has, by name, and whether each is on.
+pub fn outputs() -> Result<Vec<(String, bool)>, String> {
+    let reply = swaymsg(&["-t", "get_outputs"])?;
+    let listed = reply.as_array().ok_or_else(|| format!("swaymsg -t get_outputs: {reply}"))?;
+    Ok(listed
+        .iter()
+        .filter_map(|output| Some((output["name"].as_str()?.to_string(), output["active"] == true)))
+        .collect())
+}
+
+fn swaymsg(arguments: &[&str]) -> Result<Value, String> {
+    let socket = socket().ok_or("Sway does not run here")?;
+    let output = Command::new("swaymsg")
+        .arg("-r")
+        .arg("-s")
+        .arg(socket)
+        .args(arguments)
+        .output()
+        .map_err(|error| format!("cannot run swaymsg: {error}"))?;
+    serde_json::from_slice(&output.stdout)
+        .map_err(|_| format!("swaymsg {}: {}", arguments.join(" "), String::from_utf8_lossy(&output.stderr).trim()))
+}

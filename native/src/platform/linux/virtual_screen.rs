@@ -1,16 +1,17 @@
-//! A screen of the size of the client's window, for a client that asked to match its device. Hyprland makes a
-//! headless output for it and switches the machine's own screens off meanwhile (headless.rs); an X server
-//! gives its screen a mode of that size (mode.rs). The machine's screens are as they were when the client
-//! goes. Elsewhere the session shows one of the machine's screens as usual.
+//! A screen of the size of the client's window, for a client that asked to match its device. Hyprland and Sway
+//! make a headless output for it and switch the machine's own screens off meanwhile (headless.rs, sway.rs); an
+//! X server gives its screen a mode of that size (mode.rs). The machine's screens are as they were when the
+//! client goes. Elsewhere the session shows one of the machine's screens as usual.
 
 mod headless;
 mod mode;
+mod sway;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{compositor, hyprland};
+use super::{compositor, hyprland, sway as sway_ipc};
 use crate::screen::Window;
 
 /// How long a session that ends may take to give the screen back to the next, as when the client reconnects
@@ -29,6 +30,7 @@ pub struct VirtualScreen {
 
 enum Made {
     Headless(headless::Output),
+    Sway(sway::Output),
     Mode(Box<mode::Fitted>),
 }
 
@@ -52,6 +54,7 @@ impl VirtualScreen {
     pub fn name(&self) -> &str {
         match &self.made {
             Made::Headless(_) => headless::NAME,
+            Made::Sway(output) => output.name(),
             Made::Mode(fitted) => fitted.name(),
         }
     }
@@ -63,13 +66,15 @@ impl VirtualScreen {
 
     /// Makes the screen for `window` at `fps` frames a second.
     pub fn create(window: Window, fps: u32, _screen: Option<&str>) -> Result<Self, String> {
-        let headless = hyprland::running();
-        if !headless && compositor::available() {
+        let (hyprland, sway) = (hyprland::running(), sway_ipc::running());
+        if !hyprland && !sway && compositor::available() {
             return Err("this desktop cannot make a screen of the client's size".into());
         }
         let turn = Turn::take()?;
-        let made = if headless {
+        let made = if hyprland {
             Made::Headless(headless::Output::create(window, fps)?)
+        } else if sway {
+            Made::Sway(sway::Output::create(window, fps)?)
         } else {
             Made::Mode(Box::new(mode::Fitted::create(window, fps)?))
         };
@@ -80,6 +85,7 @@ impl VirtualScreen {
     pub fn resize(&mut self, window: Window) -> Result<(), String> {
         match &mut self.made {
             Made::Headless(output) => output.resize(window),
+            Made::Sway(output) => output.resize(window),
             Made::Mode(fitted) => fitted.resize(window),
         }
     }
@@ -93,6 +99,7 @@ pub fn set_again() {
 /// Gives the machine its screens back if a host ended while a client had one made, as one that crashed would.
 pub fn restore_leftover() {
     headless::restore_leftover();
+    sway::restore_leftover();
     if !compositor::available() {
         mode::restore_leftover();
     }

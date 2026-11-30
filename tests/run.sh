@@ -25,6 +25,7 @@ echo "== sway: sound";                  run rd-test-sway ./sound-test.sh | grep 
 echo "== sway: clipboard";              run rd-test-sway ./clipboard-test.sh sway | grep "$keep"
 echo "== sway: still picture";          run rd-test-sway ./quality-test.sh 3000 10 "" | grep "PSNR\|frames,"
 echo "== sway: two screens";            run rd-test-sway ./screens-test.sh sway | grep "$screens"
+echo "== sway: client size";            run rd-test-sway ./client-size-test.sh sway | grep "before\|during\|after\|left\|picture"
 echo "== sway: sessions in a row";      run rd-test-sway ./sessions-test.sh 20 "" 0.6 | grep "host exited\|encoding" | sort | uniq -c
 echo "== sway: two viewers";            run rd-test-sway ./two-viewers.sh | grep "$keep"
 echo "== sway: picture stops";          run rd-test-sway ./problems-test.sh

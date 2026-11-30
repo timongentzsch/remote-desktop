@@ -13,6 +13,7 @@ mod hyprland;
 pub mod input;
 pub mod install;
 pub mod pointer;
+mod sway;
 mod typing;
 pub mod virtual_screen;
 mod xserver;
