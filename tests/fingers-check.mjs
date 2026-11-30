@@ -3,18 +3,21 @@
 // and looked at, so any host will do, and a password-less one is logged in to as it is.
 //     node fingers-check.mjs https://HOST/
 import { sleep, withPage } from './browser.mjs';
-await withPage(process.argv[2], async ({ command, evaluate }) => {
+await withPage(process.argv[2], async ({ command, connect, evaluate }) => {
   await command('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
   await command('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
   await command('Page.reload');
   await sleep(1500);
-  await evaluate(`login.fullscreen.checked=false; login.requestSubmit(); true`);
+  await connect();
   await sleep(4000);
   await evaluate(`window.sent = []; socket.send = data => { typeof data === 'string' && !/^\\["(ping|decode)"/.test(data) && sent.push(data); }; true`);
   const pad = JSON.parse(await evaluate(`JSON.stringify((r => [r.left, r.top, r.width, r.height])($('pad').getBoundingClientRect()))`));
   const padY = pad[1] + pad[3] / 2, pictureY = 200;
   // The fingers that are down, as [x, y] or [x, y, which finger]; for touchEnd, those that lift, or none for all.
   const touch = (type, points) => command('Input.dispatchTouchEvent', { type, touchPoints: points.map(([x, y, id], index) => ({ x, y, id: id ?? index })) });
+  // A finger put down on a point and lifted, then a wait in ms; the middle of an element, given as JavaScript.
+  const tap = async (point, wait) => { await touch('touchStart', [point]); await touch('touchEnd', []); await sleep(wait); };
+  const middle = element => evaluate(`JSON.stringify((r => [r.left + r.width / 2, r.top + r.height / 2])(${element}.getBoundingClientRect()))`).then(JSON.parse);
   const gesture = async (frames) => {
     await evaluate(`sent.length = 0; true`);
     await touch('touchStart', frames[0]);
@@ -70,40 +73,26 @@ await withPage(process.argv[2], async ({ command, evaluate }) => {
   await sleep(120);
   r = await keys(); say('Left button, finger up: the button is let go', r.slice(-1), r.at(-1) === '272:0' && r.filter(k => k === '272:0').length === 1);
   await evaluate(`sent.length = 0; true`);
-  await touch('touchStart', [[...right, 0]]);
-  await touch('touchEnd', []);
-  await sleep(120);
+  await tap(right, 120);
   r = await keys(); say('Right button, pressed and let go: a right click', r, r.join() === '273:1,273:0');
   await sleep(600);
   // The page's own controls still take a tap: the pill opens the panel.
-  const pill = JSON.parse(await evaluate(`JSON.stringify((r => [r.left + r.width / 2, r.top + r.height / 2])($('pill').getBoundingClientRect()))`));
-  await touch('touchStart', [pill]);
-  await touch('touchEnd', []);
-  await sleep(300);
+  await tap(await middle(`$('pill')`), 300);
   r = await evaluate(`document.body.classList.contains('panel-open')`);
   say('a tap on the pill opens the panel', r, r === true);
-  await touch('touchStart', [[150, padY]]);
-  await touch('touchEnd', []);
-  await sleep(300);
+  await tap([150, padY], 300);
   // Fit, shown while the picture is zoomed, brings it back, and the keyboard's button still takes its tap.
-  const middle = element => evaluate(`JSON.stringify((r => [r.left + r.width / 2, r.top + r.height / 2])(${element}.getBoundingClientRect()))`).then(JSON.parse);
-  await touch('touchStart', [await middle(`$('fit')`)]);
-  await touch('touchEnd', []);
-  await sleep(200);
+  await tap(await middle(`$('fit')`), 200);
   r = await evaluate(`zoom`);
   say('a tap on Fit shows the whole picture again', r, r === 1);
-  await touch('touchStart', [await middle(`$('keys')`)]);
-  await touch('touchEnd', []);
-  await sleep(300);
+  await tap(await middle(`$('keys')`), 300);
   r = await evaluate(`$('keys').getAttribute('aria-pressed')`);
   say('a tap on the keyboard button switches it on', r, r === 'true');
   // The key bar, which the keyboard's button brings up with the phone's keyboard: its keys take a tap, Ctrl stays
   // down until a key was typed with it, the field typed into keeps the focus, and every key is in sight.
   const tapKey = async code => {
     await evaluate(`sent.length = 0; true`);
-    await touch('touchStart', [await middle(`keybar.querySelector('[value="${code}"]')`)]);
-    await touch('touchEnd', []);
-    await sleep(200);
+    await tap(await middle(`keybar.querySelector('[value="${code}"]')`), 200);
     return keys();
   };
   r = await tapKey(1); say('key bar, Esc tapped: pressed and let go', r, r.join() === '1:1,1:0');
@@ -111,9 +100,7 @@ await withPage(process.argv[2], async ({ command, evaluate }) => {
   r = await tapKey(103); say('key bar, Up tapped with Ctrl held: pressed, then both let go', r, r.join() === '103:1,103:0,29:0');
   r = JSON.parse(await evaluate(`JSON.stringify([document.activeElement.id, keybar.scrollWidth <= keybar.clientWidth])`));
   say('the field typed into kept the focus, and the key bar is as wide as the window', r, r.join() === 'typing,true');
-  await touch('touchStart', [await middle(`$('keys')`)]);
-  await touch('touchEnd', []);
-  await sleep(300);
+  await tap(await middle(`$('keys')`), 300);
   await evaluate(`zoom = ${3.33}; place(); true`);
   // A finger whose end never came must not spoil the next gesture.
   await sleep(300);

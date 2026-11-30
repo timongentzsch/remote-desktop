@@ -6,8 +6,8 @@
 import { sleep, withPage } from './browser.mjs';
 
 const [address, cursor = 'no', size = 'host', rounds = '1'] = process.argv.slice(2);
-await withPage(address, async ({ evaluate }) => {
-  await evaluate(`settings.cursor.value = '${cursor}'; settings.size.value = '${size}'; login.fullscreen.checked = false; login.requestSubmit(); true`);
+await withPage(address, async ({ connect, evaluate }) => {
+  await connect(`settings.cursor.value = '${cursor}'; settings.size.value = '${size}'`);
   await sleep(6000);  // the picture is there
   for (let round = 0; round < +rounds; round++) {
     console.log(new Date().toISOString().slice(11, 19), await evaluate(`(async () => {

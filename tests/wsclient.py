@@ -1,16 +1,18 @@
 """Test client: log in, optionally send input messages, record the video stream for a few seconds. With IMAGE set
 to a PNG file, it copies that image to the host after a second, as the page does; an image the host copies is
 saved as /tmp/from-host.png. With UPLOAD set to files (separated by ":"), it uploads them after a second; files
-the host offers are downloaded into /tmp/fetched/."""
+the host offers are downloaded into /tmp/fetched/. With RATE set, it plays a browser's part for the bitrate
+controller and prints second by second what the host allowed and what arrived."""
 import hashlib, json, os, ssl, struct, sys, time
 
-from websocket_client import WebSocket, video_frame
+from websocket_client import WebSocket, test_tls, video_frame
 
 password, seconds, out = sys.argv[1], float(sys.argv[2]), sys.argv[3]
 messages = [json.loads(m) for m in sys.argv[4:]]
 
 host = os.environ.get("HOST", "127.0.0.1")
-tls = ssl.create_default_context(cafile=os.path.expanduser("~/.config/remote-desktop/certificate.pem"))
+certificate = os.path.expanduser("~/.config/remote-desktop/certificate.pem")
+tls = ssl.create_default_context(cafile=certificate) if os.path.exists(certificate) else test_tls()
 ws = WebSocket(host, int(os.environ.get("PORT", "8765")), tls, os.environ.get("NAME", os.environ.get("HOST", "localhost")))
 print(ws.status)
 start = time.time()
@@ -26,7 +28,13 @@ received, rtt, last_ping = 0, 0.0, 0.0
 image, image_sent, incoming = os.environ.get("IMAGE"), False, None
 uploads, uploaded, fetching = [path for path in os.environ.get("UPLOAD", "").split(":") if path], False, None
 digest = lambda data: hashlib.sha256(data).hexdigest()[:12]
+rate, second, allowed, held, video, padding, frames, gap, last_frame = os.environ.get("RATE"), 1, 0, False, 0, 0, 0, 0.0, start
+if rate:
+    print("   s  allowed  video  padding  fps  gap ms  rtt ms  (kbit/s; * = the host says the link holds the rate back)")
 while time.time() - start < seconds:
+    if rate and time.time() - start >= second:
+        print("%4d %8d %6d %8d %4d %7.0f %7.0f %s" % (second, allowed, video * 8 // 1000, padding * 8 // 1000, frames, gap * 1000, rtt * 1000, "*" if held else ""), flush=True)
+        video, padding, frames, gap, second = 0, 0, 0, 0.0, second + 1
     if time.time() - last_ping >= 0.1:  # as a browser does: the host sets the bitrate by what these report
         last_ping = time.time()
         ws.send(json.dumps(["ping", last_ping, round(rtt * 1000), received]))
@@ -55,6 +63,7 @@ while time.time() - start < seconds:
     received += len(data)
     if opcode == 2 and data:
         if data[0] == 0:  # padding used to measure the link
+            padding += len(data)
             continue
         if data[0] == 10 and incoming is not None:  # a piece of an image on the host's clipboard
             incoming[1].extend(data[1:])
@@ -82,8 +91,11 @@ while time.time() - start < seconds:
             sound.write(struct.pack(">H", len(data) - 1) + data[1:])
             packets += 1
         else:
-            if first is None and video_frame(data):
-                first = time.time() - start
+            if video_frame(data):
+                first = first or time.time() - start
+                frames, arrived = frames + 1, time.time()
+                gap, last_frame = max(gap, arrived - last_frame), arrived
+            video += len(data)
             flv.write(data)
     elif opcode == 1:
         kind, *values = json.loads(data)
@@ -91,6 +103,7 @@ while time.time() - start < seconds:
             rtt = time.time() - values[0]
         elif kind == "stats":
             stats.append(values[0])
+            allowed, held = values[2], values[3]
         elif kind == "screens":
             names, shown = values
             print("screens: %s, showing %s" % (json.dumps(names), shown))

@@ -7,9 +7,9 @@ import { writeFileSync } from 'node:fs';
 
 const [address, seconds, ...actions] = process.argv.slice(2);
 
-await withPage(address, async ({ command, evaluate }) => {
+await withPage(address, async ({ command, connect, evaluate }) => {
   console.log('page:', await evaluate('document.title + " | " + location.href'));
-  console.log('connect:', await evaluate('login.fullscreen.checked = false; login.requestSubmit(); "submitted"'));
+  console.log('connect:', await connect());
   for (let second = 1; second <= +seconds; second++) {
     await sleep(1000);
     for (const action of actions) {

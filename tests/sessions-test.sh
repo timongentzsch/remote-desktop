@@ -1,12 +1,8 @@
 #!/bin/sh
 # Runs several sessions in a row against a headless sway and prints the host's memory after each.
-printf 'output * resolution 1920x1080\n' > /tmp/sway.conf
-WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 sway -c /tmp/sway.conf >/tmp/sway.log 2>&1 &
-sleep 3
-export WAYLAND_DISPLAY=wayland-1
-./remote-desktop password --none >/dev/null
-(./remote-desktop serve 127.0.0.1:8765 >/tmp/host.log 2>&1; echo "host exited with status $?" >>/tmp/host.log) &
-sleep 2
+. ./desktop.sh
+sway_up 'output * resolution 1920x1080'
+host_up
 rss() { awk '/VmRSS/ { print $2 " kB" }' /proc/$(pidof remote-desktop)/status; }
 echo "at start: $(rss)"
 for i in $(seq 1 $1); do

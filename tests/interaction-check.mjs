@@ -8,11 +8,11 @@ const duration = Number(seconds), idle = Number(process.env.IDLE_SECONDS ?? 0);
 if (!address || !Number.isFinite(duration) || duration <= 0 || !Number.isFinite(idle) || idle < 0)
   throw Error('Expected an HTTPS address and a positive gesture duration');
 const password = process.env.PASSWORD_FILE ? readFileSync(process.env.PASSWORD_FILE, 'utf8').trimEnd() : '';
-const result = await withPage(address, async ({ evaluate }) => {
-  await evaluate(`window.WebTransport = undefined; settings.bitrate.value = ${JSON.stringify(process.env.KBPS ?? '2000')};
+const result = await withPage(address, async ({ connect, evaluate }) => {
+  await connect(`window.WebTransport = undefined; settings.bitrate.value = ${JSON.stringify(process.env.KBPS ?? '2000')};
     if (!settings.bitrate.value) throw Error('Choose a fixed bitrate supported by the settings menu');
     settings.size.value = 'auto'; settings.cursor.value = 'no'; settings.fps.value = '60'; settings.sound.value = 'off';
-    login.password.value = ${JSON.stringify(password)}; login.fullscreen.checked = false; login.requestSubmit(); true`);
+    login.password.value = ${JSON.stringify(password)}`);
   for (let tries = 0; tries < 100 && !await evaluate('connected() && canvas.width > 360'); tries++) await sleep(100);
   if (!await evaluate('connected()')) throw Error('Desktop connection failed');
   await sleep(1500);

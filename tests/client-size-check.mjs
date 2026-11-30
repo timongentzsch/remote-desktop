@@ -13,18 +13,15 @@ const steps = args.map(arg => {
 const checkDpi = steps.some(step => Number.isFinite(step.expected[2]));
 if (checkDpi && steps.some(step => !Number.isFinite(step.expected[2]))) throw Error('Specify Windows DPI for each step');
 const password = process.env.PASSWORD_FILE ? readFileSync(process.env.PASSWORD_FILE, 'utf8').trimEnd() : '';
-async function login(evaluate, size) {
-  await evaluate(`settings.size.value=${JSON.stringify(size)}; login.password.value=${JSON.stringify(password)};
-    login.fullscreen.checked=false; login.requestSubmit(); true`);
-}
+const login = (connect, size) => connect(`settings.size.value=${JSON.stringify(size)}; login.password.value=${JSON.stringify(password)}`);
 
-const original = await withPage(address, async ({evaluate}) => {
-  await login(evaluate, 'host');
+const original = await withPage(address, async ({connect, evaluate}) => {
+  await login(connect, 'host');
   return waitForSize(evaluate);
 });
 console.log('Initial desktop', original);
 try {
-  await withPage(address, async ({command, evaluate}) => {
+  await withPage(address, async ({command, connect, evaluate}) => {
     // Observe what went over the socket even when the driver clamps two requests to the same mode.
     await evaluate(`const sendMessage = WebSocket.prototype.send;
       WebSocket.prototype.send = function(message) {
@@ -40,7 +37,7 @@ try {
       }; true`);
     for (const [index, {arg, metrics, expected}] of steps.entries()) {
       await command('Emulation.setDeviceMetricsOverride', metrics);
-      if (index === 0) await login(evaluate, 'client');
+      if (index === 0) await login(connect, 'client');
       const wanted = JSON.stringify([metrics.width, metrics.height, metrics.deviceScaleFactor]);
       const deadline = Date.now() + 5000;
       while (await evaluate('JSON.stringify(window.lastResize)') !== wanted) {
@@ -52,8 +49,8 @@ try {
   });
 } finally {
   // The Client browser has exited, including on assertion failure. Host mode only observes the result.
-  await withPage(address, async ({evaluate}) => {
-    await login(evaluate, 'host');
+  await withPage(address, async ({connect, evaluate}) => {
+    await login(connect, 'host');
     console.log('Restored after disconnect', await waitForSize(evaluate, original));
   });
 }

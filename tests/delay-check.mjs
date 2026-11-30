@@ -3,12 +3,13 @@
 // the desktop drawing it, capture, encoding, the way down and decoding; not the two displays themselves.
 // The host has to paint the pointer into the picture for this, so the session is opened that way.
 // Arguments: the page's address, how many moves to time (default 40).
-import { sleep, withPage } from './browser.mjs';
+import { percentile, sleep, withPage } from './browser.mjs';
 
 const [address, moves = '40'] = process.argv.slice(2);
 
-const measured = await withPage(address, async ({ evaluate }) => {
-  console.log(await evaluate(`settings.cursor.value = 'yes'; login.fullscreen.checked = false; login.requestSubmit(); 'connecting, the host paints the pointer'`));
+const measured = await withPage(address, async ({ connect, evaluate }) => {
+  await connect(`settings.cursor.value = 'yes'`);
+  console.log('connecting, the host paints the pointer');
   await sleep(5000);  // the picture is there and the bitrate has found its level
 
   // In the page: every picture that is drawn is looked at where the pointer is expected.
@@ -41,5 +42,5 @@ const measured = await withPage(address, async ({ evaluate }) => {
 const seen = measured.delays.filter(delay => delay !== null).sort((a, b) => a - b);
 console.log(`picture ${measured.picture}, bitrate ${measured.bitrate}, ${measured.fps}; the page's own figures: ${measured.parts.join(', ')}`);
 if (!seen.length) throw new Error(`none of ${measured.delays.length} moves showed in the picture`);
-const at = share => seen[Math.min(seen.length - 1, Math.floor(share * seen.length))].toFixed(0);
+const at = share => percentile(seen, share).toFixed(0);
 console.log(`pointer moved to picture shown, ${seen.length} of ${measured.delays.length} moves seen: fastest ${at(0)} ms, median ${at(0.5)} ms, nine in ten within ${at(0.9)} ms, slowest ${at(1)} ms`);

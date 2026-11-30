@@ -4,7 +4,10 @@ the server's machine can open connections between the two. Nothing of the server
   on the client's machine:  bridge.py listen MEET_PORT CLIENT_PORT   (clients connect to 127.0.0.1:CLIENT_PORT)
   on the server's machine:  bridge.py dial MEET_HOST MEET_PORT SERVER_PORT
 
-The dialling side keeps one connection open over which it is told to open another for each client."""
+The dialling side keeps one connection open over which it is told to open another for each client.
+
+With `bridge.py relay HOST` it is a relay of port 8765 to HOST's instead, as a proxy or tunnel is one: it takes
+whatever the host sends at once and passes it on as fast as its own way out allows (rate-test.sh)."""
 import asyncio, sys
 
 
@@ -53,7 +56,17 @@ async def dial(meet_host, meet_port, server_port):
         task.add_done_callback(tasks.discard)
 
 
+async def relay(host):
+    async def client(reader, writer):
+        await join((reader, writer), await asyncio.open_connection(host, 8765))
+
+    await asyncio.start_server(client, "0.0.0.0", 8765, limit=1 << 20)
+    await asyncio.Event().wait()
+
+
 if sys.argv[1] == "listen":
     asyncio.run(listen(int(sys.argv[2]), int(sys.argv[3])))
+elif sys.argv[1] == "relay":
+    asyncio.run(relay(sys.argv[2]))
 else:
     asyncio.run(dial(sys.argv[2], int(sys.argv[3]), int(sys.argv[4])))

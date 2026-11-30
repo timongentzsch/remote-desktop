@@ -6,10 +6,10 @@ import { sleep, withPage } from './browser.mjs';
 
 const [address, seconds] = process.argv.slice(2);
 
-await withPage(address, async ({ command, evaluate }) => {
+await withPage(address, async ({ command, connect, evaluate }) => {
   await command('Browser.grantPermissions', { permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] });
   await command('Emulation.setFocusEmulationEnabled', { enabled: true });
-  console.log('connect:', await evaluate('login.fullscreen.checked = false; login.requestSubmit(); "submitted"'));
+  console.log('connect:', await connect());
   const seen = `(async () => {
     try {
       const [item] = await navigator.clipboard.read();

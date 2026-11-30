@@ -32,7 +32,7 @@ const browsers = [
   ['fails on everything', '', standIn('() => true'), [false, '', 1, 'This browser cannot decode the video.']],
 ];
 for (const [browser, beforeLoading, prepared, expected] of browsers) {
-  await withPage(process.argv[2], async ({ command, evaluate }) => {
+  await withPage(process.argv[2], async ({ command, connect, evaluate }) => {
     if (beforeLoading) {
       await command('Page.addScriptToEvaluateOnNewDocument', { source: beforeLoading });
       await command('Page.reload', {});
@@ -40,7 +40,7 @@ for (const [browser, beforeLoading, prepared, expected] of browsers) {
       while (!await evaluate("document.readyState === 'complete'")) await sleep(100);
     }
     await evaluate(prepared);
-    await evaluate(`login.fullscreen.checked = false; login.requestSubmit(); true`);
+    await connect();
     await sleep(7000);
     const seen = JSON.parse(await evaluate(`JSON.stringify([
       document.body.classList.contains('connected') && canvas.width > 300,
