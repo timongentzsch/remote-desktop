@@ -23,7 +23,7 @@ struct nvenc {
     NV_ENC_CONFIG config;
     NV_ENC_INPUT_PTR input;
     NV_ENC_OUTPUT_PTR output;
-    int width, height, full_chroma;
+    int width, height;
     /* The id of the last keyframe, before which nothing is kept, and of the last frame, -1 before the first;
        and how many of the last frames are kept. */
     int64_t keyframe, last;
@@ -109,13 +109,13 @@ static void describe_colours(NV_ENC_CONFIG_H264_VUI_PARAMETERS *vui)
 /* One key frame at the start, then every frame refers to the one before it, in one slice, with the parameter
    sets in the stream's configuration record instead of the stream. The last frames are kept for a client that
    lost those after one of them; only the last is searched. */
-static void configure_h264(NV_ENC_CONFIG *config, int width, int height, int full_chroma)
+static void configure_h264(NV_ENC_CONFIG *config, int width, int height)
 {
-    config->profileGUID = full_chroma ? NV_ENC_H264_PROFILE_HIGH_444_GUID : NV_ENC_H264_PROFILE_HIGH_GUID;
+    config->profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
     NV_ENC_CONFIG_H264 *h264 = &config->encodeCodecConfig.h264Config;
     h264->idrPeriod = NVENC_INFINITE_GOPLENGTH;
     h264->disableSPSPPS = 1;
-    h264->chromaFormatIDC = full_chroma ? 3 : 1;
+    h264->chromaFormatIDC = 1;
     h264->sliceMode = 3; /* a fixed number of slices per frame: one */
     h264->sliceModeData = 1;
     h264->maxNumRefFrames = h264_kept_frames(width, height);
@@ -141,12 +141,12 @@ static void configure_hevc(NV_ENC_CONFIG *config, int width, int height)
 
 static int width_of(const struct nvenc *encoder, int plane)
 {
-    return plane == 0 || encoder->full_chroma ? encoder->width : encoder->width / 2;
+    return plane == 0 ? encoder->width : encoder->width / 2;
 }
 
 static int rows_of(const struct nvenc *encoder, int plane)
 {
-    return plane == 0 || encoder->full_chroma ? encoder->height : encoder->height / 2;
+    return plane == 0 ? encoder->height : encoder->height / 2;
 }
 
 /* The driver (seen with version 580) crashes, a moment later and on a thread of its own, when one of several
@@ -215,7 +215,6 @@ static void nvenc_close(struct encoder *base)
 struct encoder *nvenc_open(const struct encoder_setup *setup)
 {
     int width = setup->width, height = setup->height, fps = setup->fps, kbps = setup->kbps;
-    int full_chroma = setup->full_chroma;
     pthread_once(&once, load);
     if (!loaded || !take_turn())
         return NULL;
@@ -228,7 +227,6 @@ struct encoder *nvenc_open(const struct encoder_setup *setup)
     encoder->base.ops = &nvenc_ops;
     encoder->width = width;
     encoder->height = height;
-    encoder->full_chroma = full_chroma;
     for (int plane = 0; plane < 3; plane++)
         if (!(encoder->planes[plane] = malloc((size_t)width_of(encoder, plane) * rows_of(encoder, plane))))
             goto failed;
@@ -241,9 +239,9 @@ struct encoder *nvenc_open(const struct encoder_setup *setup)
         .device = context,
         .apiVersion = NVENCAPI_VERSION,
     };
-    /* HEVC where the client decodes it, the colours are reduced and the GPU encodes it; H.264 otherwise. */
+    /* HEVC where the client decodes it and the GPU encodes it; H.264 otherwise. */
     int opened = api.nvEncOpenEncodeSessionEx(&session, &encoder->session) == NV_ENC_SUCCESS;
-    int hevc = opened && setup->hevc && !full_chroma
+    int hevc = opened && setup->hevc
         && api.nvEncGetEncodePresetConfigEx(encoder->session, NV_ENC_CODEC_HEVC_GUID, PRESET, TUNING, &preset) == NV_ENC_SUCCESS;
     opened = opened
         && (hevc || api.nvEncGetEncodePresetConfigEx(encoder->session, NV_ENC_CODEC_H264_GUID, PRESET, TUNING, &preset) == NV_ENC_SUCCESS);
@@ -258,7 +256,7 @@ struct encoder *nvenc_open(const struct encoder_setup *setup)
         if (hevc)
             configure_hevc(config, width, height);
         else
-            configure_h264(config, width, height, full_chroma);
+            configure_h264(config, width, height);
         encoder->base.codec = hevc ? CODEC_HEVC : CODEC_H264;
         encoder->kept = hevc ? hevc_kept_frames(width, height) : h264_kept_frames(width, height);
 
@@ -280,7 +278,7 @@ struct encoder *nvenc_open(const struct encoder_setup *setup)
             .version = NV_ENC_CREATE_INPUT_BUFFER_VER,
             .width = width,
             .height = height,
-            .bufferFmt = full_chroma ? NV_ENC_BUFFER_FORMAT_YUV444 : NV_ENC_BUFFER_FORMAT_IYUV,
+            .bufferFmt = NV_ENC_BUFFER_FORMAT_IYUV,
         };
         NV_ENC_CREATE_BITSTREAM_BUFFER output = { .version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER };
         opened = api.nvEncInitializeEncoder(encoder->session, &encoder->setup) == NV_ENC_SUCCESS
@@ -351,12 +349,12 @@ static int nvenc_encode(struct encoder *base, const struct encode_request *reque
     NV_ENC_LOCK_INPUT_BUFFER input = { .version = NV_ENC_LOCK_INPUT_BUFFER_VER, .inputBuffer = encoder->input };
     if (api.nvEncLockInputBuffer(encoder->session, &input) != NV_ENC_SUCCESS)
         goto done;
-    /* The driver's buffer holds the planes one after another; its rows are `pitch` apart for the first plane
-       and for full-size colour planes, and half that for half-size ones. */
+    /* The driver's buffer holds the planes one after another; its rows are `pitch` apart for the first plane and
+       half that for the colour planes. */
     uint8_t *to = input.bufferDataPtr;
     for (int plane = 0; plane < 3; plane++) {
         int width = width_of(encoder, plane);
-        int pitch = plane == 0 || encoder->full_chroma ? input.pitch : input.pitch / 2;
+        int pitch = plane == 0 ? input.pitch : input.pitch / 2;
         for (int row = 0; row < rows_of(encoder, plane); row++, to += pitch)
             memcpy(to, encoder->planes[plane] + (size_t)row * width, width);
     }
@@ -369,7 +367,7 @@ static int nvenc_encode(struct encoder *base, const struct encode_request *reque
         .inputPitch = input.pitch,
         .inputBuffer = encoder->input,
         .outputBitstream = encoder->output,
-        .bufferFmt = encoder->full_chroma ? NV_ENC_BUFFER_FORMAT_YUV444 : NV_ENC_BUFFER_FORMAT_IYUV,
+        .bufferFmt = NV_ENC_BUFFER_FORMAT_IYUV,
         .pictureStruct = NV_ENC_PIC_STRUCT_FRAME,
         .inputTimeStamp = (uint64_t)request->id,
         .encodePicFlags = request->kind != ENCODE_NEXT && !recover ? NV_ENC_PIC_FLAG_FORCEIDR : 0,

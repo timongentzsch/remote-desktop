@@ -11,7 +11,7 @@ const LENGTH_SIZE_MINUS_ONE: u8 = 3;
 
 /// The avcC record of a stream with these parameter sets (raw, without start code or length). Its SPS says that
 /// frames may be left out (see `allowing_gaps`).
-pub fn avc(sps: &[u8], pps: &[u8], full_chroma: bool) -> Vec<u8> {
+pub fn avc(sps: &[u8], pps: &[u8]) -> Vec<u8> {
     let sps = &allowing_gaps(sps);
     let mut record = vec![1, sps[1], sps[2], sps[3], 0xFC | LENGTH_SIZE_MINUS_ONE, 0xE1];
     record.extend((sps.len() as u16).to_be_bytes());
@@ -20,8 +20,8 @@ pub fn avc(sps: &[u8], pps: &[u8], full_chroma: bool) -> Vec<u8> {
     record.extend((pps.len() as u16).to_be_bytes());
     record.extend(pps);
     if matches!(sps[1], 100 | 110 | 122 | 244) {
-        // High profiles also state the chroma format (1 = 4:2:0, 3 = 4:4:4) and 8-bit depth.
-        record.extend([0xFC | if full_chroma { 3 } else { 1 }, 0xF8, 0xF8, 0]);
+        // High profiles also state the chroma format, 4:2:0, and 8-bit depth.
+        record.extend([0xFC | 1, 0xF8, 0xF8, 0]);
     }
     record
 }
@@ -187,7 +187,7 @@ mod tests {
         assert_eq!(allowed.len(), nvenc.len());
         assert_eq!(allowed.iter().zip(&nvenc).filter(|(a, b)| a != b).count(), 1, "one bit set");
         assert_eq!(allowing_gaps(&allowed), allowed, "and set once");
-        let record = avc(&x264, &[0x68, 0xEE], false);
+        let record = avc(&x264, &[0x68, 0xEE]);
         assert_eq!(record[8..8 + x264.len()], hex("67640032ac4c2302802dd37010101a50000003001000000788f1832118"));
     }
 }

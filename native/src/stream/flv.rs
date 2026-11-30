@@ -24,8 +24,10 @@ const VIDEO_HEAD: u32 = 5;
 /// What a video tag carries.
 #[derive(Clone, Copy)]
 pub enum Packet {
-    /// How to decode what follows (an avcC or hvcC record); counts as a keyframe.
-    Configuration,
+    /// How to decode what follows (an avcC or hvcC record); counts as a keyframe. Whether its pictures carry
+    /// full colour detail stacked in twice the height (stream/convert.rs) is said where a frame's tag has its
+    /// composition offset, which a configuration has no use for.
+    Configuration { stacked: bool },
     /// One frame, and whether it is a keyframe.
     Frame { keyframe: bool },
 }
@@ -44,9 +46,9 @@ pub fn resume(after: u32) -> Vec<u8> {
 
 /// One video tag of a stream in `codec`, at `time` milliseconds into the stream.
 pub fn tag(packet: Packet, codec: Codec, time: u32, payload: &[u8]) -> Vec<u8> {
-    let (kind, packet_type) = match packet {
-        Packet::Configuration => (KEYFRAME, 0),
-        Packet::Frame { keyframe } => (if keyframe { KEYFRAME } else { INTERFRAME }, 1),
+    let (kind, packet_type, stacked) = match packet {
+        Packet::Configuration { stacked } => (KEYFRAME, 0, stacked),
+        Packet::Frame { keyframe } => (if keyframe { KEYFRAME } else { INTERFRAME }, 1, false),
     };
     let kind = kind | if codec == Codec::Hevc { HEVC } else { AVC };
     let size = payload.len() as u32 + VIDEO_HEAD;
@@ -55,7 +57,7 @@ pub fn tag(packet: Packet, codec: Codec, time: u32, payload: &[u8]) -> Vec<u8> {
     tag.push(VIDEO);
     tag.extend(&size.to_be_bytes()[1..]);
     tag.extend([time[1], time[2], time[3], time[0], 0, 0, 0]); // the time's lower 24 bits, its top 8, the stream
-    tag.extend([kind, packet_type, 0, 0, 0]); // no composition offset: frames are shown as they come
+    tag.extend([kind, packet_type, stacked as u8, 0, 0]); // frames are shown as they come, with no composition offset
     tag.extend(payload);
     tag.extend((size + TAG_HEAD).to_be_bytes());
     tag
@@ -71,7 +73,8 @@ mod tests {
         assert_eq!(tag[..11], [9, 0, 0, 8, 2, 3, 4, 1, 0, 0, 0]);
         assert_eq!(tag[11..19], [0x27, 1, 0, 0, 0, b'a', b'b', b'c']);
         assert_eq!(tag[19..], 19u32.to_be_bytes());
-        assert_eq!(super::tag(Packet::Configuration, Codec::H264, 0, b"")[11..13], [0x17, 0]);
+        assert_eq!(super::tag(Packet::Configuration { stacked: false }, Codec::H264, 0, b"")[11..14], [0x17, 0, 0]);
+        assert_eq!(super::tag(Packet::Configuration { stacked: true }, Codec::H264, 0, b"")[11..14], [0x17, 0, 1]);
         assert_eq!(super::tag(Packet::Frame { keyframe: true }, Codec::Hevc, 0, b"")[11..13], [0x1C, 1], "HEVC is 12");
     }
 

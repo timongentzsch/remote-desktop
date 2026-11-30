@@ -92,12 +92,16 @@ const STEADY_FPS: u32 = 60;
 const FIRST_EFFORT: u32 = 1;
 
 /// Full colour detail (4:4:4) keeps coloured text and thin lines crisp, for twice the samples of 4:2:0 to
-/// convert, encode, send and decode; browsers decode it in software only, so the client's time counts as well.
+/// convert, encode, send and decode, stacked in a picture of twice the height (see convert.rs), which the page
+/// unpacks after decoding it, so the client's time counts as well.
 /// Where the client leaves the choice to the host, the stream begins with it and weighs it with the effort: it
 /// gives full colour up first, when new frames take longer than the budget or the bitrate cap decided most of
 /// them, since a coarse picture loses more than colour detail does. It tries again when frames are done in a
 /// `FULL_CHROMA_COST`th of the budget and fine as they are, after a `Rest`.
 const FULL_CHROMA_COST: u32 = 2;
+/// The largest picture, in pixels, that full colour detail is sent for: stacked at twice the height it must fit a
+/// decoder at H.264's level 5.1 (36864 blocks of 16x16), which every decoder the page uses takes.
+const STACKED_MOST: usize = 36864 * 256;
 
 /// Where the client leaves the picture's size to the host, a settled bitrate cap at which most new
 /// frames come out poor (see encoder.h) makes the picture a step smaller (see `capture::HEIGHTS`): fewer pixels,
@@ -226,8 +230,10 @@ pub struct Stream {
     /// next time it has to be given up.
     chroma_rest: Rest,
     size_rest: Rest,
-    /// Set once the GPU's encoder, which takes no 4:4:4, was chosen over full colour detail.
-    full_chroma_unavailable: bool,
+    /// Whether the open encoder's pictures carry full colour detail stacked in twice the height, and the
+    /// full-size colour planes they are packed from (see convert.rs).
+    stacked: bool,
+    colour: Vec<u8>,
     /// What the encoder that is open encodes.
     codec: Codec,
     /// The bitrate cap in kbit/s, the frames a second, the quality target and the buffer in milliseconds that
@@ -271,7 +277,8 @@ impl Stream {
             last_picture: None,
             chroma_rest: Rest::new(now),
             size_rest: Rest::new(now),
-            full_chroma_unavailable: false,
+            stacked: false,
+            colour: Vec::new(),
             codec: Codec::H264,
             rate: (0, 0, 0, 0),
             refinements_left: 0,
@@ -323,20 +330,24 @@ impl Stream {
             shrinker.shrink(source, stride, &mut self.scaled);
             (source, stride) = (&self.scaled, encoder.width * convert::BYTES_PER_PIXEL);
         }
-        let full_chroma = encoder.full_chroma;
-        let size = (encoder.width, encoder.height);
-        convert::bgrx_to_yuv(source, stride, size, encoder.planes(), full_chroma, self.red_first);
+        let size = (encoder.width, if self.stacked { encoder.height / 2 } else { encoder.height });
+        let stacked = self.stacked.then_some(&mut self.colour);
+        convert::bgrx_to_yuv(source, stride, size, encoder.planes(), stacked, self.red_first);
         self.encode_picture(started);
     }
 
     /// A buffer on the GPU for a screen of `width` x `height` to be copied into, where the encoder takes its
-    /// pictures that way, and which encoder it belongs to (see `gpu_picture`). None where it does not: the
-    /// capture then hands over pictures in memory (`picture`).
+    /// pictures that way, and which encoder it belongs to (see `gpu_picture`). None where it does not, or where
+    /// the pictures carry full colour detail, which is packed in memory: the capture then hands over pictures in
+    /// memory (`picture`).
     pub fn gpu_buffer(&mut self, width: usize, height: usize) -> Option<(GpuBuffer, u64)> {
         if (self.encoder.is_none() || self.screen != (width, height) || self.reopen)
             && let Err(reason) = self.open(width, height)
         {
             self.ended = Some(Err(reason));
+            return None;
+        }
+        if self.stacked {
             return None;
         }
         let buffer = self.encoder.as_mut()?.gpu_buffer(width, height)?;
@@ -387,7 +398,7 @@ impl Stream {
             self.settings.fps = STEADY_FPS;
             return;
         }
-        if self.settings.auto_chroma && !self.full_chroma_unavailable {
+        if self.settings.auto_chroma {
             // A frame is late if either end is slow with it, and full colour detail costs the decoder as well.
             let decode = Duration::from_micros(self.shared.decode_micros.load(Ordering::Relaxed).into());
             let full = self.settings.full_chroma;
@@ -487,33 +498,32 @@ impl Stream {
         // 4:2:0 needs even dimensions; an odd last row or column is dropped.
         let (width, height) = (width & !1, height & !1);
         self.shrinker = if shrinking { Some(Shrinker::new(self.screen, (width, height))?) } else { None };
-        let (fps, kbps, full_chroma) = (self.settings.fps, self.settings.kbps, self.settings.full_chroma);
+        let (fps, kbps) = (self.settings.fps, self.settings.kbps);
+        // Full colour detail doubles the encoded picture's height, which decoders take up to a size.
+        self.stacked = self.settings.full_chroma && 2 * width * height <= STACKED_MOST;
         let buffer = moving_buffer(self.shared.patience.load(Ordering::Relaxed), fps);
+        let encoded_height = if self.stacked { 2 * height } else { height };
         let setup = Setup {
             hevc: self.settings.hevc as c_int,
             buffer: buffer as c_int,
-            ..Setup::new(width, height, fps, kbps, full_chroma, self.effort)
+            ..Setup::new(width, encoded_height, fps, kbps, self.effort)
         };
-        let mut encoder = Encoder::open(setup, self.settings.auto_chroma).ok_or("could not open the encoder")?;
+        let mut encoder = Encoder::open(setup).ok_or("could not open the encoder")?;
         self.opened += 1;
         self.codec = encoder.codec;
-        if full_chroma && !encoder.full_chroma {
-            // The GPU's encoder took the picture at 4:2:0: full colour detail is not tried again with it.
-            (self.settings.full_chroma, self.full_chroma_unavailable) = (false, true);
-        }
         self.rate = (kbps, fps, MOVING_QUALITY, buffer);
         let how = match (encoder.gpu, self.effort) {
             (true, _) => format!("as {} on the GPU with {}", encoder.codec.name(), encoder.name),
             (false, effort) => format!("with x264, effort {effort} of {}", EFFORTS - 1),
         };
-        let colour = if encoder.full_chroma { "4:4:4" } else { "4:2:0" };
+        let colour = if self.stacked { "4:4:4, stacked in 4:2:0," } else { "4:2:0" };
         warn!("encoding {width}x{height} {colour} {how}");
         if !self.wrote_header {
             self.put_out(Output::Video(flv::HEADER.to_vec(), None));
             self.wrote_header = true;
         }
         let configuration = encoder.configuration();
-        self.send_tag(Packet::Configuration, &configuration, None);
+        self.send_tag(Packet::Configuration { stacked: self.stacked }, &configuration, None);
         self.encoder = Some(encoder);
         Ok(())
     }
@@ -554,7 +564,7 @@ impl Stream {
         // unless the frame goes on from one it has.
         if want != Want::Next && !recovered {
             let configuration = encoder.configuration();
-            self.send_tag(Packet::Configuration, &configuration, None);
+            self.send_tag(Packet::Configuration { stacked: self.stacked }, &configuration, None);
         }
         let took = started.elapsed();
         self.shared.encode_micros.store(took.as_micros() as u32, Ordering::Relaxed);

@@ -29,6 +29,7 @@ Beside the regression there are tools for looking at one thing closely. They sta
     decoder-check.mjs the page in a browser that does not decode what the host sends: it asks for less, once
     clipboard-check.mjs images through the page's clipboard, both ways, against any host (noise-png.py makes
                       images that do not compress, for the clipboard tests)
+    unstack.py        rebuilds a full-colour picture from a stacked frame, for quality-test.sh
     files-check.mjs   uploads files through the page and downloads what the host offers, against any host
     upload-test.sh    an upload over a slow link with a deep queue: whether keys would wait behind it
     serve-screens.sh, serve-x11.sh            desktops to point page-check.mjs at

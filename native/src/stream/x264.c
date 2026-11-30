@@ -33,7 +33,7 @@ struct encoder *software_open(const struct encoder_setup *setup)
     x264_param_t param;
     if (x264_param_default_preset(&param, PRESETS[setup->effort], "zerolatency") < 0)
         return NULL;
-    param.i_csp = setup->full_chroma ? X264_CSP_I444 : X264_CSP_I420;
+    param.i_csp = X264_CSP_I420;
     param.i_width = setup->width;
     param.i_height = setup->height;
     /* Frames arrive only when the screen changes, but x264 is told a constant rate: its variable-rate mode

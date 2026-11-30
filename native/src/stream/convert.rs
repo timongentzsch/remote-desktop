@@ -2,6 +2,13 @@
 //!
 //! H.264 that browsers decode in hardware is YUV, and the screen comes as RGB, so every changed frame goes
 //! through here. The matrix and range (BT.709, full) are the ones the encoders announce in the stream.
+//!
+//! Every encoder takes 4:2:0, which keeps one colour sample of four. Full colour detail is packed into a 4:2:0
+//! picture of twice the height, and the page unpacks it (index.html): the top half is the ordinary picture, its
+//! colour taken at even positions; the bottom half's brightness plane holds the colour at the other positions
+//! of a row pair's first row and of its second row's even ones, in four tiles (U then V from top to bottom,
+//! odd columns of even rows left, even columns of odd rows right), and its colour planes hold the colour at
+//! odd columns of odd rows. Nothing is averaged, so the page gets every sample back as encoded.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -11,35 +18,81 @@ use yuv::{BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvSta
 
 use super::encode::Plane;
 
-/// Fills the encoder's planes from `pixels` (rows of `stride` bytes, four bytes per pixel in B, G, R, x order, or
-/// in R, G, B, x where `red_first`).
+/// Fills the encoder's planes from `pixels` of `width` x `height` (rows of `stride` bytes, four bytes per pixel in
+/// B, G, R, x order, or in R, G, B, x where `red_first`). With `stacked`, a buffer to work in, the encoder's
+/// planes are of twice the height and get the picture with full colour detail packed in (see above).
 pub fn bgrx_to_yuv(
     pixels: &[u8],
     stride: usize,
     (width, height): (usize, usize),
     planes: [Plane; 3],
-    full_chroma: bool,
+    stacked: Option<&mut Vec<u8>>,
     red_first: bool,
 ) {
     let [y, u, v] = planes;
-    let mut image = YuvPlanarImageMut {
-        y_plane: BufferStoreMut::Borrowed(y.bytes),
-        y_stride: y.stride as u32,
-        u_plane: BufferStoreMut::Borrowed(u.bytes),
-        u_stride: u.stride as u32,
-        v_plane: BufferStoreMut::Borrowed(v.bytes),
-        v_stride: v.stride as u32,
-        width: width as u32,
-        height: height as u32,
+    let Some(colour) = stacked else {
+        let convert = if red_first { yuv::rgba_to_yuv420 } else { yuv::bgra_to_yuv420 };
+        let mut image = planar((y.bytes, y.stride), (u.bytes, u.stride), (v.bytes, v.stride), (width, height));
+        convert(
+            &mut image,
+            pixels,
+            stride as u32,
+            YuvRange::Full,
+            YuvStandardMatrix::Bt709,
+            YuvConversionMode::Balanced,
+        )
+        .expect("the planes were allocated for this picture size");
+        return;
     };
-    let convert = match (full_chroma, red_first) {
-        (true, false) => yuv::bgra_to_yuv444,
-        (false, false) => yuv::bgra_to_yuv420,
-        (true, true) => yuv::rgba_to_yuv444,
-        (false, true) => yuv::rgba_to_yuv420,
-    };
+    // The brightness goes straight to the top half; the colour, at full size, first to `colour`.
+    colour.resize(2 * width * height, 0);
+    let (full_u, full_v) = colour.split_at_mut(width * height);
+    let convert = if red_first { yuv::rgba_to_yuv444 } else { yuv::bgra_to_yuv444 };
+    let mut image = planar((&mut y.bytes[..], y.stride), (full_u, width), (full_v, width), (width, height));
     convert(&mut image, pixels, stride as u32, YuvRange::Full, YuvStandardMatrix::Bt709, YuvConversionMode::Balanced)
         .expect("the planes were allocated for this picture size");
+    stack(colour, (width, height), [y, u, v]);
+}
+
+fn planar<'a>(
+    (y, y_stride): (&'a mut [u8], usize),
+    (u, u_stride): (&'a mut [u8], usize),
+    (v, v_stride): (&'a mut [u8], usize),
+    (width, height): (usize, usize),
+) -> YuvPlanarImageMut<'a, u8> {
+    YuvPlanarImageMut {
+        y_plane: BufferStoreMut::Borrowed(y),
+        y_stride: y_stride as u32,
+        u_plane: BufferStoreMut::Borrowed(u),
+        u_stride: u_stride as u32,
+        v_plane: BufferStoreMut::Borrowed(v),
+        v_stride: v_stride as u32,
+        width: width as u32,
+        height: height as u32,
+    }
+}
+
+/// Packs full-size colour planes (`colour` holds U, then V, `width` x `height` each) into a 4:2:0 picture of
+/// twice the height whose top half's brightness is in place already.
+fn stack(colour: &[u8], (width, height): (usize, usize), [y, u, v]: [Plane; 3]) {
+    let (full_u, full_v) = colour.split_at(width * height);
+    let (half_width, half_height) = (width / 2, height / 2);
+    for row in 0..half_height {
+        let (even, odd) = (2 * row * width, (2 * row + 1) * width);
+        let (top, bottom) = (row * u.stride, (half_height + row) * u.stride);
+        let tile = |quarter: usize| (height + quarter * half_height + row) * y.stride;
+        for column in 0..half_width {
+            let (left, right) = (2 * column, 2 * column + 1);
+            u.bytes[top + column] = full_u[even + left];
+            v.bytes[top + column] = full_v[even + left];
+            u.bytes[bottom + column] = full_u[odd + right];
+            v.bytes[bottom + column] = full_v[odd + right];
+            y.bytes[tile(0) + column] = full_u[even + right];
+            y.bytes[tile(0) + half_width + column] = full_u[odd + left];
+            y.bytes[tile(1) + column] = full_v[even + right];
+            y.bytes[tile(1) + half_width + column] = full_v[odd + left];
+        }
+    }
 }
 
 /// A BGRx pixel's size: blue, green, red and a byte that is ignored.
@@ -98,21 +151,66 @@ mod tests {
         let colours = [[255, 255, 255, 0], [0, 0, 0, 0], [0, 0, 255, 0], [255, 0, 0, 0]];
         let expected = [(255, 128, 128), (0, 128, 128), (54, 99, 255), (18, 255, 116)];
         for (colour, expected) in colours.into_iter().zip(expected) {
-            for (full_chroma, red_first) in [(false, false), (true, false), (false, true), (true, true)] {
+            for (stacked, red_first) in [(false, false), (true, false), (false, true), (true, true)] {
                 let [blue, green, red, unused] = colour;
                 let pixels = if red_first { [red, green, blue, unused] } else { colour }.repeat(4);
-                let chroma_size = if full_chroma { 4 } else { 1 };
-                let (mut y, mut u, mut v) = (vec![0; 4], vec![0; chroma_size], vec![0; chroma_size]);
-                let chroma_stride = if full_chroma { 2 } else { 1 };
+                // A 2x2 picture: 2x4 brightness when stacked, one colour sample a plane in each half.
+                let rows = if stacked { 4 } else { 2 };
+                let (mut y, mut u, mut v) = (vec![0; 2 * rows], vec![0; rows / 2], vec![0; rows / 2]);
                 let planes = [
                     Plane { bytes: &mut y, stride: 2 },
-                    Plane { bytes: &mut u, stride: chroma_stride },
-                    Plane { bytes: &mut v, stride: chroma_stride },
+                    Plane { bytes: &mut u, stride: 1 },
+                    Plane { bytes: &mut v, stride: 1 },
                 ];
-                bgrx_to_yuv(&pixels, 8, (2, 2), planes, full_chroma, red_first);
-                assert_eq!((y[0], u[0], v[0]), expected, "{colour:?} full_chroma={full_chroma} red_first={red_first}");
+                let mut colour_buffer = Vec::new();
+                bgrx_to_yuv(&pixels, 8, (2, 2), planes, stacked.then_some(&mut colour_buffer), red_first);
+                assert_eq!((y[0], u[0], v[0]), expected, "{colour:?} stacked={stacked} red_first={red_first}");
             }
         }
+    }
+
+    /// The page's unpacking (index.html), done here: each of the four positions of a 2x2 block gets its own
+    /// colour back from the stacked picture.
+    fn unstack(y: &[u8], u: &[u8], v: &[u8], (width, height): (usize, usize)) -> (Vec<u8>, Vec<u8>) {
+        let (half_width, half_height) = (width / 2, height / 2);
+        let (mut full_u, mut full_v) = (vec![0; width * height], vec![0; width * height]);
+        for row in 0..height {
+            for column in 0..width {
+                let (x, at) = (column / 2, row / 2);
+                let (from_u, from_v) = match (column % 2, row % 2) {
+                    (0, 0) => (u[at * half_width + x], v[at * half_width + x]),
+                    (1, 1) => (u[(half_height + at) * half_width + x], v[(half_height + at) * half_width + x]),
+                    (1, 0) => (y[(height + at) * width + x], y[(height + half_height + at) * width + x]),
+                    _ => (
+                        y[(height + at) * width + half_width + x],
+                        y[(height + half_height + at) * width + half_width + x],
+                    ),
+                };
+                (full_u[row * width + column], full_v[row * width + column]) = (from_u, from_v);
+            }
+        }
+        (full_u, full_v)
+    }
+
+    #[test]
+    fn full_colour_detail_comes_back_exactly_from_the_stacked_picture() {
+        let (width, height) = (6, 4);
+        // Every pixel a colour of its own.
+        let pixels: Vec<u8> =
+            (0..width * height).flat_map(|i| [(i * 37) as u8, (i * 11) as u8, (i * 89) as u8, 0]).collect();
+        let (mut y, mut u, mut v) =
+            (vec![0; width * 2 * height], vec![0; width / 2 * height], vec![0; width / 2 * height]);
+        let mut colour = Vec::new();
+        let planes = [
+            Plane { bytes: &mut y, stride: width },
+            Plane { bytes: &mut u, stride: width / 2 },
+            Plane { bytes: &mut v, stride: width / 2 },
+        ];
+        bgrx_to_yuv(&pixels, width * BYTES_PER_PIXEL, (width, height), planes, Some(&mut colour), false);
+        let (expected_u, expected_v) = colour.split_at(width * height);
+        let (full_u, full_v) = unstack(&y, &u, &v, (width, height));
+        assert_eq!((&full_u[..], &full_v[..]), (expected_u, expected_v));
+        assert!(expected_u.windows(2).any(|pair| pair[0] != pair[1]), "the colours differ from pixel to pixel");
     }
 
     #[test]

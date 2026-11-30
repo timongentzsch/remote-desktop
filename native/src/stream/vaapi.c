@@ -555,7 +555,7 @@ struct encoder *vaapi_open(const struct encoder_setup *setup, int codec)
 {
     pthread_once(&once, load);
     const struct vaapi_codec *kind = codec == CODEC_HEVC ? &vaapi_hevc : &vaapi_h264;
-    if (!loaded || setup->full_chroma || setup->width * setup->height > kind->most_samples)
+    if (!loaded || setup->width * setup->height > kind->most_samples)
         return NULL;
     pthread_mutex_lock(&calls);
     int able = encodes(display, kind);

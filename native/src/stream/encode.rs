@@ -52,7 +52,6 @@ pub struct Setup {
     pub fps: c_int,
     pub kbps: c_int,
     pub quality: c_int,
-    pub full_chroma: c_int,
     /// For x264: 0 is the least work for a frame, `EFFORTS - 1` the most.
     pub effort: c_int,
     /// The client decodes HEVC, which the GPU's encoder then uses where it has it.
@@ -62,14 +61,13 @@ pub struct Setup {
 }
 
 impl Setup {
-    pub fn new(width: usize, height: usize, fps: u32, kbps: u32, full_chroma: bool, effort: u32) -> Self {
+    pub fn new(width: usize, height: usize, fps: u32, kbps: u32, effort: u32) -> Self {
         Self {
             width: width as c_int,
             height: height as c_int,
             fps: fps as c_int,
             kbps: kbps as c_int,
             quality: MOVING_QUALITY as c_int,
-            full_chroma: full_chroma as c_int,
             effort: effort as c_int,
             hevc: 0,
             buffer: LONGEST_BUFFER as c_int,
@@ -180,14 +178,13 @@ const PROBE_PICTURE: (usize, usize, u32, u32) = (256, 256, 30, 1000);
 /// What the `PROBE` command answers: whether a small ordinary picture can be encoded on the GPU.
 pub fn probe() -> bool {
     let (width, height, fps, kbps) = PROBE_PICTURE;
-    Encoder::open_on(true, Setup::new(width, height, fps, kbps, false, 0)).is_some()
+    Encoder::open_on(true, Setup::new(width, height, fps, kbps, 0)).is_some()
 }
 
 pub struct Encoder {
     raw: *mut Raw,
     pub width: usize,
     pub height: usize,
-    pub full_chroma: bool,
     /// Whether the GPU does the encoding, and which encoder it is: "x264", "nvenc" or "vaapi".
     pub gpu: bool,
     pub name: &'static str,
@@ -195,36 +192,27 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    /// Opens the GPU's encoder where there is one that takes this picture, and x264 otherwise. Where the colour
-    /// detail `colour_may_give_way`, the GPU's encoder at 4:2:0 is preferred to x264 at 4:4:4: it saves more time than
-    /// full colour detail costs.
-    pub fn open(setup: Setup, colour_may_give_way: bool) -> Option<Self> {
-        let reduced = Setup { full_chroma: 0, ..setup };
-        let on_gpu = gpu_can_encode()
-            .then(|| {
-                Self::open_on(true, setup).or_else(|| colour_may_give_way.then(|| Self::open_on(true, reduced))?)
-            })
-            .flatten();
-        on_gpu.or_else(|| Self::open_on(false, setup))
+    /// Opens the GPU's encoder where there is one that takes this picture, and x264 otherwise.
+    pub fn open(setup: Setup) -> Option<Self> {
+        gpu_can_encode().then(|| Self::open_on(true, setup)).flatten().or_else(|| Self::open_on(false, setup))
     }
 
     fn open_on(gpu: bool, setup: Setup) -> Option<Self> {
         let raw = unsafe { encoder_open(&setup, gpu as c_int) };
         // Built only on success: dropping an `Encoder` closes the pointer it holds.
-        let (width, height, full_chroma) = (setup.width as usize, setup.height as usize, setup.full_chroma != 0);
+        let (width, height) = (setup.width as usize, setup.height as usize);
         if raw.is_null() {
             return None;
         }
         // The name is a string constant of the C side's.
         let name = unsafe { CStr::from_ptr(encoder_name(raw)) }.to_str().unwrap_or("?");
         let codec = if unsafe { encoder_codec(raw) } == 1 { Codec::Hevc } else { Codec::H264 };
-        Some(Self { raw, width, height, full_chroma, gpu, name, codec })
+        Some(Self { raw, width, height, gpu, name, codec })
     }
 
     /// The Y, U and V planes to fill before calling `encode`.
     pub fn planes(&mut self) -> [Plane<'_>; 3] {
-        let chroma_rows = if self.full_chroma { self.height } else { self.height / 2 };
-        [(0, self.height), (1, chroma_rows), (2, chroma_rows)].map(|(index, rows)| {
+        [(0, self.height), (1, self.height / 2), (2, self.height / 2)].map(|(index, rows)| {
             let mut stride = 0;
             // The wrapper owns the planes for the encoder's lifetime; each is at least stride * rows bytes.
             let pointer = unsafe { encoder_plane(self.raw, index, &mut stride) };
@@ -247,7 +235,7 @@ impl Encoder {
         // The encoder keeps them while it is open.
         let set = |at: usize| unsafe { slice::from_raw_parts(sets[at], sizes[at] as usize) };
         match self.codec {
-            Codec::H264 => record::avc(set(0), set(1), self.full_chroma),
+            Codec::H264 => record::avc(set(0), set(1)),
             Codec::Hevc => record::hevc(set(0), set(1), set(2)),
         }
     }
@@ -315,13 +303,12 @@ mod tests {
     static GPU: Mutex<()> = Mutex::new(());
 
     /// The encoders to test: x264 at each effort, and the GPU's if this machine has one.
-    fn encoders(width: usize, height: usize, kbps: u32, full_chroma: bool) -> Vec<Encoder> {
-        let software = (0..EFFORTS).map(|effort| {
-            Encoder::open_on(false, Setup::new(width, height, 60, kbps, full_chroma, effort)).expect("x264 opens")
-        });
-        let hardware = Encoder::open_on(true, Setup::new(width, height, 60, kbps, full_chroma, 0));
+    fn encoders(width: usize, height: usize, kbps: u32) -> Vec<Encoder> {
+        let software = (0..EFFORTS)
+            .map(|effort| Encoder::open_on(false, Setup::new(width, height, 60, kbps, effort)).expect("x264 opens"));
+        let hardware = Encoder::open_on(true, Setup::new(width, height, 60, kbps, 0));
         println!(
-            "full_chroma={full_chroma}: {}",
+            "{}",
             if hardware.is_some() { "testing x264 and the GPU" } else { "testing x264 only (no GPU encoder here)" }
         );
         software.chain(hardware).collect()
@@ -342,33 +329,27 @@ mod tests {
     #[test]
     fn each_frame_is_encoded_immediately() {
         let _alone = GPU.lock();
-        for full_chroma in [false, true] {
-            // The GPU's encoder has a minimum picture size well above x264's.
-            for mut encoder in encoders(256, 256, 1000, full_chroma) {
-                let configuration = encoder.configuration();
-                assert_eq!(configuration[0], 1, "an avcC record");
-                // x264 uses the baseline profile at its least effort and the high one above.
-                let profiles: &[u8] = match (full_chroma, encoder.gpu) {
-                    (true, _) => &[244],
-                    (false, true) => &[100],
-                    (false, false) => &[66, 100],
-                };
-                assert!(profiles.contains(&configuration[1]), "the stream's profile");
-                for (frame, expect_keyframe) in [(0, true), (1, false)] {
-                    for plane in encoder.planes() {
-                        plane.bytes.fill(100 + frame * 50);
-                    }
-                    let encoded = encoder.encode(frame as u64, Want::Next, None).expect("a frame in gives a frame out");
-                    let length = u32::from_be_bytes(encoded.unit[..4].try_into().unwrap()) as usize;
-                    assert!(length > 0 && 4 + length <= encoded.unit.len(), "NAL units carry their length in front");
-                    assert_eq!(encoded.keyframe, expect_keyframe);
+        // The GPU's encoder has a minimum picture size well above x264's.
+        for mut encoder in encoders(256, 256, 1000) {
+            let configuration = encoder.configuration();
+            assert_eq!(configuration[0], 1, "an avcC record");
+            // x264 uses the baseline profile at its least effort and the high one above.
+            let profiles: &[u8] = if encoder.gpu { &[100] } else { &[66, 100] };
+            assert!(profiles.contains(&configuration[1]), "the stream's profile");
+            for (frame, expect_keyframe) in [(0, true), (1, false)] {
+                for plane in encoder.planes() {
+                    plane.bytes.fill(100 + frame * 50);
                 }
-                assert!(encoder.set_rate(500, 60, MOVING_QUALITY, 50), "the bitrate cap can change mid-stream");
-                assert!(
-                    encoder.encode(2, Want::Next, None).is_some_and(|encoded| !encoded.keyframe),
-                    "and the stream simply continues"
-                );
+                let encoded = encoder.encode(frame as u64, Want::Next, None).expect("a frame in gives a frame out");
+                let length = u32::from_be_bytes(encoded.unit[..4].try_into().unwrap()) as usize;
+                assert!(length > 0 && 4 + length <= encoded.unit.len(), "NAL units carry their length in front");
+                assert_eq!(encoded.keyframe, expect_keyframe);
             }
+            assert!(encoder.set_rate(500, 60, MOVING_QUALITY, 50), "the bitrate cap can change mid-stream");
+            assert!(
+                encoder.encode(2, Want::Next, None).is_some_and(|encoded| !encoded.keyframe),
+                "and the stream simply continues"
+            );
         }
     }
 
@@ -377,9 +358,8 @@ mod tests {
     #[test]
     fn nvenc_encodes_for_one_session_at_a_time() {
         let _alone = GPU.lock();
-        let open = || {
-            Encoder::open_on(true, Setup::new(640, 480, 60, 2000, false, 0)).filter(|encoder| encoder.name == "nvenc")
-        };
+        let open =
+            || Encoder::open_on(true, Setup::new(640, 480, 60, 2000, 0)).filter(|encoder| encoder.name == "nvenc");
         let Some(first) = open() else { return }; // this machine's GPU has no such encoder
         assert!(open().is_none(), "a second encoder while the first is open");
         drop(first);
@@ -387,27 +367,24 @@ mod tests {
     }
 
     /// For a client that decodes HEVC, a GPU that encodes it does: an IDR, then frames that refer to the one before,
-    /// and a record that lists the three parameter sets. Full colour detail stays H.264's.
+    /// and a record that lists the three parameter sets.
     #[test]
     fn the_gpu_encodes_hevc_for_a_client_that_decodes_it() {
         let _alone = GPU.lock();
-        for full_chroma in [false, true] {
-            let setup = Setup { hevc: 1, ..Setup::new(640, 480, 60, 2000, full_chroma, 0) };
-            let Some(mut encoder) = Encoder::open_on(true, setup) else { continue };
-            if full_chroma || encoder.codec != Codec::Hevc {
-                assert!(encoder.codec == Codec::H264 || !encoder.full_chroma, "no HEVC with full colour detail");
-                continue; // or this machine's GPU does not encode HEVC
-            }
-            let record = encoder.configuration();
-            assert_eq!((record[0], record[22]), (1, 3), "an hvcC record with three arrays");
-            draw_detail(&mut encoder);
-            // HEVC's NAL unit type is in the first byte after the length: IDR_W_RADL is 19, IDR_N_LP 20, TRAIL_R 1.
-            for frame in 0..3 {
-                let encoded = encoder.encode(frame, Want::Next, None).expect("a frame in gives a frame out");
-                let kind = (encoded.unit[4] >> 1) & 0x3F;
-                assert!(if frame == 0 { kind == 19 || kind == 20 } else { kind == 1 }, "frame {frame}: {kind}");
-                assert_eq!(encoded.keyframe, frame == 0);
-            }
+        let setup = Setup { hevc: 1, ..Setup::new(640, 480, 60, 2000, 0) };
+        let Some(mut encoder) = Encoder::open_on(true, setup) else { return };
+        if encoder.codec != Codec::Hevc {
+            return; // this machine's GPU does not encode HEVC
+        }
+        let record = encoder.configuration();
+        assert_eq!((record[0], record[22]), (1, 3), "an hvcC record with three arrays");
+        draw_detail(&mut encoder);
+        // HEVC's NAL unit type is in the first byte after the length: IDR_W_RADL is 19, IDR_N_LP 20, TRAIL_R 1.
+        for frame in 0..3 {
+            let encoded = encoder.encode(frame, Want::Next, None).expect("a frame in gives a frame out");
+            let kind = (encoded.unit[4] >> 1) & 0x3F;
+            assert!(if frame == 0 { kind == 19 || kind == 20 } else { kind == 1 }, "frame {frame}: {kind}");
+            assert_eq!(encoded.keyframe, frame == 0);
         }
     }
 
@@ -416,7 +393,7 @@ mod tests {
     #[test]
     fn hevc_recovers_from_a_frame_the_client_has() {
         let _alone = GPU.lock();
-        let setup = Setup { hevc: 1, ..Setup::new(640, 480, 60, 2000, false, 0) };
+        let setup = Setup { hevc: 1, ..Setup::new(640, 480, 60, 2000, 0) };
         let vaapi = |encoder: &Encoder| encoder.codec == Codec::Hevc && encoder.name == "vaapi";
         let Some(mut encoder) = Encoder::open_on(true, setup).filter(vaapi) else {
             return; // this machine's GPU does not encode HEVC through VA-API
@@ -446,7 +423,7 @@ mod tests {
     #[test]
     fn the_last_frames_are_kept_to_recover_from() {
         let _alone = GPU.lock();
-        let setup = Setup::new(640, 480, 60, 2000, false, 0);
+        let setup = Setup::new(640, 480, 60, 2000, 0);
         let x264 = Encoder::open_on(false, setup).expect("x264 opens");
         recovers(x264);
         for hevc in [0, 1] {
@@ -487,8 +464,7 @@ mod tests {
         for effort in 0..EFFORTS {
             // Whether the last of this many encodings of one detailed picture came out coarse, and poor.
             let after = |frames, kbps| {
-                let mut encoder =
-                    Encoder::open_on(false, Setup::new(640, 480, 60, kbps, false, effort)).expect("x264 opens");
+                let mut encoder = Encoder::open_on(false, Setup::new(640, 480, 60, kbps, effort)).expect("x264 opens");
                 draw_detail(&mut encoder);
                 let frame = |id| encoder.encode(id, Want::Next, None).map(|encoded| (encoded.coarse, encoded.poor));
                 (0..frames).map(frame).last().unwrap().expect("a frame in gives a frame out")
@@ -504,9 +480,8 @@ mod tests {
     fn a_still_picture_is_refined_and_then_settles() {
         let _alone = GPU.lock();
         let (width, height, kbps) = (640, 480, 2000);
-        for mut encoder in [false, true].into_iter().flat_map(|full_chroma| encoders(width, height, kbps, full_chroma))
-        {
-            let (full_chroma, gpu) = (encoder.full_chroma, encoder.gpu);
+        for mut encoder in encoders(width, height, kbps) {
+            let gpu = encoder.gpu;
             draw_detail(&mut encoder);
             let first = encoder.encode(0, Want::Next, None).expect("a frame in gives a frame out").unit.len();
             assert!(encoder.set_rate(kbps, REFINE_FPS, STILL_QUALITY, LONGEST_BUFFER));
@@ -519,12 +494,9 @@ mod tests {
                 if still.finished(size, Still::share(kbps), held_back) {
                     break;
                 }
-                assert!(
-                    sizes.len() < 200,
-                    "the picture never settled (full_chroma={full_chroma} gpu={gpu}): {sizes:?}"
-                );
+                assert!(sizes.len() < 200, "the picture never settled (gpu={gpu}): {sizes:?}");
             }
-            println!("full_chroma={full_chroma} gpu={gpu}: first frame {first} bytes, then {sizes:?}");
+            println!("gpu={gpu}: first frame {first} bytes, then {sizes:?}");
             assert!(sizes.iter().sum::<usize>() > first, "refining adds more detail than the first frame could carry");
             // No frame may take more than the fifth of a second of the cap that the encoders' buffer allows.
             let most = kbps as usize * LONGEST_BUFFER as usize / 8;

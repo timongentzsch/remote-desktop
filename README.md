@@ -7,7 +7,9 @@ Your running Linux desktop, Mac or Windows PC in a browser tab. One binary on th
 - **Client:** a page the host serves. Chrome, installable as an app; on a phone a trackpad with a mouse's two
   buttons, pinch zoom and a bar of the keys its keyboard lacks. Its tab and its app carry the machine's name.
 - **Video:** H.264, or HEVC where both ends can, as WebTransport datagrams (QUIC) with spare packets against
-  loss, over the WebSocket where UDP is blocked. NVENC or VA-API where the GPU encodes, x264 elsewhere.
+  loss, over the WebSocket where UDP is blocked. NVENC or VA-API where the GPU encodes, x264 elsewhere. Full
+  colour detail (4:4:4) for crisp coloured text on every encoder, packed into 4:2:0 that the browser decodes in
+  hardware.
 - **Adaptive:** the bitrate follows the measured link. A still screen sends nothing and sharpens to full
   quality; motion that a low bitrate makes coarse is scaled down, and back when still. One control says what
   gives way, response or quality.

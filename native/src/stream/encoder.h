@@ -76,10 +76,10 @@ struct encoder {
 
 /* What an encoder is opened with, as stream/encode.rs makes it (`Setup`): the picture's size, the frame rate it
    is told, the bitrate cap in kbit/s, the constant-quality target on H.264's scale of quantisers (lower is
-   better; a picture is given the bits this quality needs and no more, however high the cap), 4:4:4 or 4:2:0,
-   and for x264 its effort. */
+   better; a picture is given the bits this quality needs and no more, however high the cap), and for x264 its
+   effort. Every encoder takes 4:2:0; full colour detail is packed into that by the stream (stream/convert.rs). */
 struct encoder_setup {
-    int width, height, fps, kbps, quality, full_chroma, effort;
+    int width, height, fps, kbps, quality, effort;
     /* The client decodes HEVC, which an encoder that has it then uses. */
     int hevc;
     /* For how many milliseconds of the cap one frame may take what it allows (see BUFFER_KBITS). */
