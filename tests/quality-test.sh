@@ -1,14 +1,10 @@
 #!/bin/sh
 # Shows a detailed still picture on a headless sway output and measures how close the stream gets to it.
 # Arguments: bitrate in kbit/s, seconds to watch, extra login settings as JSON members (e.g. '"chroma":"444"').
+. ./desktop.sh
 ffmpeg -v error -y -f lavfi -i "testsrc2=size=1920x1080,noise=alls=12:allf=u" -frames:v 1 /tmp/picture.png
-printf 'output * resolution 1920x1080 bg /tmp/picture.png fill\n' > /tmp/sway.conf
-WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 sway -c /tmp/sway.conf >/tmp/sway.log 2>&1 &
-sleep 3
-export WAYLAND_DISPLAY=wayland-1
-./remote-desktop password --none >/dev/null
-./remote-desktop serve 127.0.0.1:8765 >/tmp/host.log 2>&1 &
-sleep 2
+sway_up 'output * resolution 1920x1080 bg /tmp/picture.png fill'
+host_up
 grim /tmp/truth.png
 python3 wsclient.py "{\"password\":\"\",\"bitrate\":$1,$3\"fps\":\"60\"}" $2 /tmp/out.flv
 grep encoding /tmp/host.log

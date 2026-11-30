@@ -1,0 +1,47 @@
+# Sourced by the tests that run in a container: starts a headless desktop and the host on it.
+
+# Headless sway, each argument a line of its config; without arguments, with sway's own config.
+sway_up() {
+  if [ $# -gt 0 ]; then printf '%s\n' "$@" >/tmp/sway.conf; set -- -c /tmp/sway.conf; fi
+  WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 sway "$@" >/tmp/sway.log 2>&1 &
+  sleep 3
+  export WAYLAND_DISPLAY=wayland-1 SWAYSOCK=$(ls $XDG_RUNTIME_DIR/sway-ipc.*.sock)
+}
+
+# GNOME's (mutter) or KDE's (kwin) compositor, headless; then its own options for the screens, by default one
+# of 1920x1080. It needs the session of session_up.
+wayland_up() {
+  compositor=$1; shift
+  if [ $compositor = kwin ]; then
+    kwin_wayland --virtual --width 1920 --height 1080 "$@" --no-lockscreen --socket wayland-0 >/tmp/compositor.log 2>&1 &
+  else
+    [ $# -gt 0 ] || set -- --virtual-monitor 1920x1080
+    mutter --headless --wayland "$@" >/tmp/compositor.log 2>&1 &
+  fi
+  sleep 5
+  export WAYLAND_DISPLAY=wayland-0
+}
+
+# An X server on display :1 with one screen of the given size, by default 1920x1080.
+xvfb_up() {
+  Xvfb :1 -screen 0 ${1:-1920x1080}x24 >/tmp/x.log 2>&1 &
+  sleep 2
+}
+
+# A system bus and a D-Bus session with PipeWire in it: runs the calling script again inside the session, with
+# the arguments given (its own), and returns there.
+session_up() {
+  if [ -z "$IN_SESSION" ]; then
+    dbus-uuidgen --ensure; mkdir -p /run/dbus; dbus-daemon --system --fork 2>/dev/null
+    exec dbus-run-session -- env IN_SESSION=1 sh "$0" "$@"
+  fi
+  pipewire >/tmp/pipewire.log 2>&1 & sleep 1; wireplumber >/tmp/wireplumber.log 2>&1 &
+  sleep 2
+}
+
+# The host without a password on 127.0.0.1:8765, logging to /tmp/host.log, and how it exited.
+host_up() {
+  ./remote-desktop password --none >/dev/null
+  (./remote-desktop serve 127.0.0.1:8765 >>/tmp/host.log 2>&1; echo "host exited with status $?" >>/tmp/host.log) &
+  sleep 2
+}

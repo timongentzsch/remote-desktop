@@ -5,13 +5,13 @@
 // Host and browser must share a clock, as two containers on one machine do. Browser refresh callbacks sample
 // which draws can reach distinct refreshes.
 // Arguments: the page's address, seconds to watch.
-import { sleep, withPage } from './browser.mjs';
+import { percentile, sleep, withPage } from './browser.mjs';
 
 const [address, seconds = '20'] = process.argv.slice(2);
 
-const measured = await withPage(address, async ({ evaluate }) => {
+const measured = await withPage(address, async ({ connect, evaluate }) => {
   // SET holds JavaScript that chooses settings before the session begins, such as settings.bitrate.value = "2000".
-  await evaluate(`${process.env.SET ?? ''}; showChoices(); login.fullscreen.checked = false; login.requestSubmit(); 'connecting'`);
+  await connect(`${process.env.SET ?? ''}; showChoices()`);
   await sleep(6000);  // the picture is there and the bitrate has found its level
 
   const result = await evaluate(`(async () => {
@@ -44,16 +44,16 @@ const { took, drawn } = measured;
 if (took.length < 2) { console.log('no frames were drawn'); process.exit(1); }
 const quickest = Math.min(...took);
 const late = took.map(time => time - quickest).sort((a, b) => a - b);
-const at = share => late[Math.min(late.length - 1, Math.floor(share * late.length))].toFixed(0).padStart(4);
+const at = share => percentile(late, share).toFixed(0).padStart(4);
 const over = limit => (100 * late.filter(time => time > limit).length / late.length).toFixed(1).padStart(5);
 function gaps(times) {
   if (times.length < 2) return 'unavailable';
   const sorted = times.slice(1).map((time, index) => time - times[index]).sort((a, b) => a - b);
-  return [0.5, 0.95, 0.99, 1].map(p => sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))].toFixed(1)).join('/');
+  return [0.5, 0.95, 0.99, 1].map(share => percentile(sorted, share).toFixed(1)).join('/');
 }
 // How far each frame's distance to the one before it, as drawn, is from that distance as the host made them.
 const uneven = took.slice(1).map((time, index) => Math.abs(time - took[index])).sort((a, b) => a - b);
-const pace = share => uneven[Math.min(uneven.length - 1, Math.floor(share * uneven.length))].toFixed(0);
+const pace = share => percentile(uneven, share).toFixed(0);
 console.log(`${(1000 * took.length / measured.elapsed).toFixed(0).padStart(3)} fps at ${measured.bitrate} (${measured.picture.split(', ').slice(1).join(', ')}) | late by: half ${at(0.5)} ms, 9 in 10 within ${at(0.9)}, 99 in 100 within ${at(0.99)}, worst ${at(1)} | over 50 ms ${over(50)}%, over 100 ms ${over(100)}% | pace off by: half ${pace(0.5)} ms, 9 in 10 within ${pace(0.9)} | gaps p50/p95/p99/max (ms): draw ${gaps(drawn)}, refresh with new frame ${gaps(measured.refreshed)}`);
 // With DETAIL set: second by second, how many frames were drawn and how late the latest of them was.
 if (process.env.DETAIL) {

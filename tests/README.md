@@ -12,28 +12,28 @@ GPU's encoder run where Docker has an NVIDIA card to give. KDE's compositor need
 
 Each step is a script that runs inside one of the images, with this directory mounted as `/test`:
 
-    *-test.sh, x11-*.sh, gnome-clipboard.sh,  start a headless desktop and the host, connect a client, report
-    two-viewers.sh
+    *-test.sh, x11-*.sh, two-viewers.sh       start a headless desktop and the host, connect a client, report
+    desktop.sh                                what they share: starting each kind of desktop and the host
     wsclient.py, websocket_client.py          that client: logs in, records the stream, prints what it was told
     opus2ogg.py, pitch.py, mutter-pointer.py  helpers of single tests
     xorg-two.conf                             an X server with room for two monitors
 
 Beside the regression there are tools for looking at one thing closely. They start their own containers:
 
-    rate-test.sh      the bitrate on a link whose speed changes (serve-rate.sh, rateclient.py, relay.py)
-    video-test.sh     a video with sound, watched through the real client in a browser (serve-video.sh)
+    rate-test.sh      the bitrate on a link whose speed changes (wsclient.py with RATE set, bridge.py relay)
+    video-test.sh     a video with sound, watched through the real client in a browser
     loss-test.sh      frame delay and gaps between draws and browser refreshes on a lossy link (late-check.mjs)
     udp-test.sh       the video's way back to TCP when UDP is cut off, and to UDP when it returns
     page-check.mjs    drives the client page in headless Chrome and prints what it shows
     fingers-check.mjs the page as a phone has it: each gesture on the picture and the trackpad, and what is sent
     decoder-check.mjs the page in a browser that does not decode what the host sends, or has no WebGL 2 to
                       unstack full colour detail with: it asks for less, or says it cannot
-    clipboard-check.mjs images through the page's clipboard, both ways, against any host (noise-png.py makes
-                      images that do not compress, for the clipboard tests)
+    clipboard-check.mjs images through the page's clipboard, both ways, against any host
     unstack.py        rebuilds a full-colour picture from a stacked frame, for quality-test.sh
     files-check.mjs   uploads files through the page and downloads what the host offers, against any host
     upload-test.sh    an upload over a slow link with a deep queue: whether keys would wait behind it
-    serve-screens.sh, serve-x11.sh            desktops to point page-check.mjs at
+    serve.sh          the desktops these watch, served from a container (network.sh starts them), and
+                      desktops to point page-check.mjs at
     browser.mjs       the headless Chrome that the .mjs checks drive
     delay-check.mjs   the delay from moving the pointer to seeing it moved, on a real connection
     pointer-check.mjs whether the desktop's own pointer is in the picture, round after round, on a real connection

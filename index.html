@@ -174,7 +174,6 @@
   .buttons { position: absolute; left: 0; right: 0; bottom: 0; display: flex; border-top: 1px solid var(--text); }
   .pad .buttons button { flex: 1 1 0; height: var(--field); border: 0; background: none; }
   .pad .buttons button + button { border-left: 1px solid var(--text); }
-  .pad button[aria-pressed="true"], .pad .buttons button.down { background: var(--text); color: var(--ground); }
   .touch .overlay { bottom: calc(var(--below, 0px) + var(--pad, 0px) - var(--control) - var(--inset)); padding: 0 var(--inset); align-items: flex-end; }
   /* A window wider than tall has the trackpad as a column beside the picture, which takes the whole height.
      The keyboard's button and the pill share the column's top row, as they share the trackpad's top row below
@@ -192,7 +191,7 @@
   .touch.connected.keys .keybar { display: flex; }
   .keybar { position: fixed; left: 0; right: 0; bottom: var(--below, 0px); border-top: 1px solid var(--text); background: var(--ground); }
   .keybar button { flex: 1 1 0; min-width: 0; height: var(--key); padding: 0; border: 0; border-right: 1px solid var(--line); background: var(--ground); }
-  .keybar button[aria-pressed="true"] { background: var(--text); color: var(--ground); font-weight: 500; }
+  :is(.pad, .keybar) button[aria-pressed="true"], .pad .buttons button.down { background: var(--text); color: var(--ground); font-weight: 500; }
   /* The field the phone's keyboard types into: out of sight, and large enough in type that Safari does not zoom to it. */
   .touch .typing { user-select: text; -webkit-user-select: text; display: block; position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; font-size: 16px; }
   .actions { display: flex; border-bottom: 0; }
@@ -513,7 +512,6 @@ const unpacker = (() => {
 function videoPlayer(failed) {
   let frames = 0, decodeTime = 0, codec = AVC, stacked = false;
   const submitted = [];  // when each frame still inside the decoder was handed to it
-  // Draws a picture of `width` x `height`, following its size.
   const draw = (picture, width, height) => {
     if (canvas.width !== width || canvas.height !== height) {
       if (at) {
@@ -757,29 +755,20 @@ function datagramPath(port, fingerprint, token, take, failed) {
     writer = null;
     if (!closed) timer = setTimeout(failed, AGAIN);
   })();
-  // What goes to the host (quic.rs) begins with the token, which says who this is, and a byte for what follows.
-  const datagram = kind => {
+  // What goes to the host (quic.rs) begins with the token, which says who this is, and a byte for what follows;
+  // `fill` writes the rest.
+  const write = (kind, fill) => {
     const message = new Uint8Array(DATAGRAM_LENGTH);
     message.set(bytes(token));
     message[TOKEN_LENGTH] = kind;
-    return [message, new DataView(message.buffer)];
+    fill(new DataView(message.buffer, TOKEN_LENGTH + 1));
+    writer?.write(message).catch(() => {});
   };
   return {
     // How the video fares: the last piece used and the first missing.
-    say(used, missing) {
-      const [message, view] = datagram(STATUS_KIND);
-      view.setUint32(TOKEN_LENGTH + 1, used);
-      view.setUint32(TOKEN_LENGTH + 5, missing);
-      writer?.write(message).catch(() => {});
-    },
+    say: (used, missing) => write(STATUS_KIND, view => { view.setUint32(0, used); view.setUint32(4, missing); }),
     // Where the pointer goes: the count of this move, then x and y.
-    move(count, x, y) {
-      const [message, view] = datagram(MOVE_KIND);
-      view.setUint32(TOKEN_LENGTH + 1, count);
-      view.setUint16(TOKEN_LENGTH + 5, x);
-      view.setUint16(TOKEN_LENGTH + 7, y);
-      writer?.write(message).catch(() => {});
-    },
+    move: (count, x, y) => write(MOVE_KIND, view => { view.setUint32(0, count); view.setUint16(4, x); view.setUint16(6, y); }),
     close() {
       closed = true;
       clearTimeout(timer);
@@ -790,9 +779,9 @@ function datagramPath(port, fingerprint, token, take, failed) {
 
 // ---- Sound ----
 
-// Sound arrives as 20 ms Opus packets, each in a message of its own. It is
-// scheduled CUSHION seconds ahead to ride out uneven arrival; packets that would play more than MAX_AHEAD seconds
-// from now are dropped, so the sound cannot fall behind the picture after a stall.
+// Sound arrives as 20 ms Opus packets, each in a message of its own. It is scheduled CUSHION seconds ahead to
+// ride out uneven arrival; packets that would play more than MAX_AHEAD seconds from now are dropped, so the sound
+// cannot fall behind the picture after a stall.
 const CUSHION = 0.05, MAX_AHEAD = 0.15, PACKET_MICROS = 20000;
 let speaker, playAt = 0;
 
@@ -935,8 +924,9 @@ function showStatistics(frames, parts, received, allowed, heldBack, way) {
 // ---- Clipboard ----
 
 // The clipboard is kept the same on both sides: text, or else an image as PNG. The local one is offered whenever
-// this window gains focus, and on a computer as the session starts (the browser asks for permission once), and what was copied remotely is written to the
-// local clipboard. An image goes as a header, then in pieces the host takes one message at a time (ws.rs).
+// this window gains focus, and on a computer as the session starts (the browser asks for permission once), and
+// what was copied remotely is written to the local clipboard. An image goes as a header, then in pieces the host
+// takes one message at a time (ws.rs).
 const PNG = 'image/png', IMAGE_LIMIT = 16 << 20;
 let clipboard = '';   // the text last passed, or the hash of the image
 let unwritten = null; // an image from the host the browser would not write without focus, written on the next
@@ -1206,8 +1196,8 @@ function showPointer() {
 // trackpad is below the picture, or beside it in a window wider than tall: a column of what the picture leaves of
 // the width at the window's full height, at least SIDE_LEAST px wide. Where the phone's keyboard leaves less than
 // CRAMPED px above the key bar, there is no trackpad. At `zoom` 1 the whole picture fits there, in the middle of
-// what it does not fill. Zoomed in, the picture stays
-// where it is near its edges and the pointer leaves the middle instead, so that nothing beside it is seen.
+// what it does not fill. Zoomed in, the picture stays where it is near its edges and the pointer leaves the
+// middle instead, so that nothing beside it is seen.
 const ARROW = 24;  // a desktop pointer's height in its pixels
 const SIDE_LEAST = 260, CRAMPED = 120;
 let at = null, zoom = 1;
@@ -1809,11 +1799,10 @@ try {
 try { settings.shown.checked = localStorage.shown === 'true'; } catch {}
 // A phone is shown the host's screen as it is, which it zooms into itself, with the pointer drawn here, and
 // its menu stays above the trackpad.
-for (const [name, value] of TOUCH ? [['size', 'host'], ['cursor', 'no'], ['pin', 'bottom']] : []) {
-  settings[name].value = value;
+for (const [name, value] of TOUCH ? [['size', 'host'], ['cursor', 'no'], ['pin', 'bottom'], ['shown']] : []) {
+  if (value) settings[name].value = value;
   settings[name].closest('label').hidden = true;
 }
-if (TOUCH) settings.shown.closest('label').hidden = true;
 if (!document.documentElement.requestFullscreen) login.fullscreen.closest('label').hidden = $('fullscreen').hidden = true;
 showChoices();
 try { login.password.value = localStorage.password ?? ''; } catch {}

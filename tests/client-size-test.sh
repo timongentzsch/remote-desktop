@@ -2,30 +2,17 @@
 # Wayland: a client that asks for a screen of its window's size gets a screen of its own at that size while the
 # machine's own are switched off, resized when its window is, and the machine's screens back once it has gone,
 # also from a host that was killed meanwhile. Argument: sway, kwin or mutter.
+. ./desktop.sh
 case $1 in
 sway)
-  printf 'output HEADLESS-1 resolution 1920x1080 position 0 0\nexec foot -F sh -c "ls -la /usr/bin; sleep 1000"\n' > /tmp/sway.conf
-  WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 sway -c /tmp/sway.conf >/tmp/sway.log 2>&1 &
-  sleep 3
-  export WAYLAND_DISPLAY=wayland-1 SWAYSOCK=$(ls $XDG_RUNTIME_DIR/sway-ipc.*.sock)
+  sway_up 'output HEADLESS-1 resolution 1920x1080 position 0 0' 'exec foot -F sh -c "ls -la /usr/bin; sleep 1000"'
   state() {
     swaymsg -r -t get_outputs | python3 -c "import json, sys
 print(', '.join(f\"{o['name']} {o['rect']['width']}x{o['rect']['height']}\" for o in json.load(sys.stdin) if o['active']))"
   } ;;
 kwin|mutter)
-  if [ -z "$IN_SESSION" ]; then
-    dbus-uuidgen --ensure; mkdir -p /run/dbus; dbus-daemon --system --fork 2>/dev/null
-    exec dbus-run-session -- env IN_SESSION=1 sh "$0" "$@"
-  fi
-  pipewire >/tmp/pipewire.log 2>&1 & sleep 1; wireplumber >/tmp/wireplumber.log 2>&1 &
-  sleep 2
-  if [ $1 = kwin ]; then
-    kwin_wayland --virtual --width 1920 --height 1080 --output-count 1 --no-lockscreen --socket wayland-0 >/tmp/compositor.log 2>&1 &
-  else
-    mutter --headless --wayland --virtual-monitor 1920x1080 >/tmp/compositor.log 2>&1 &
-  fi
-  sleep 5
-  export WAYLAND_DISPLAY=wayland-0
+  session_up "$@"
+  wayland_up $1
   foot -F sh -c "ls -la /usr/bin; sleep 1000" >/tmp/foot.log 2>&1 &
   sleep 2
   if [ $1 = mutter ]; then
@@ -43,10 +30,8 @@ print(', '.join(f\"{o['name']} {o['size']['width']}x{o['size']['height']} at {o[
     }
   fi ;;
 esac
-host() { ./remote-desktop serve 127.0.0.1:8765 >>/tmp/host.log 2>&1 & echo $! > /tmp/host.pid; sleep 2; }
-./remote-desktop password --none >/dev/null
 echo "before: $(state)"
-host
+host_up
 login='{"password":"","size":"client","window":[1200,800,2],"bitrate":8000}'
 (sleep 3; echo "during, window 1200x800 at two pixels each: $(state)") &
 python3 wsclient.py "$login" 5 /tmp/c.flv >/dev/null; wait $!
@@ -57,9 +42,9 @@ python3 wsclient.py "$login" 6 /tmp/r.flv '["window",[1000,700,2]]' >/dev/null; 
 sleep 1
 echo "after: $(state)"
 echo "picture sizes: $(ffprobe -v error -select_streams v -show_entries frame=width,height -of csv=p=0 /tmp/r.flv | uniq | tr '\n' ' ')"
-(sleep 2; echo "during, then the host is killed: $(state)"; kill -9 $(cat /tmp/host.pid)) &
+(sleep 2; echo "during, then the host is killed: $(state)"; kill -9 $(pidof remote-desktop)) &
 python3 wsclient.py "$login" 4 /tmp/d.flv >/dev/null 2>&1; wait $!
 echo "with the killed host's screen left: $(state)"
-host
+host_up
 echo "after the host started again: $(state)"
 grep -v "^$" /tmp/host.log | sort | uniq -c | cut -c1-170

@@ -8,6 +8,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 export { sleep };
 
+// The value at a share (0 to 1) of the way through sorted values.
+export const percentile = (sorted, share) => sorted[Math.min(sorted.length - 1, Math.floor(share * sorted.length))];
+
 export async function withPage(address, check, evaluateOptions = { awaitPromise: true }) {
   const profile = mkdtempSync(join(tmpdir(), 'desktop-check-'));
   const chrome = spawn(process.env.CHROME ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', [
@@ -60,7 +63,9 @@ export async function withPage(address, check, evaluateOptions = { awaitPromise:
       if (Date.now() >= deadline) throw new Error(`Page did not finish loading: ${address}`);
       await sleep(100);
     }
-    return await check({ command, evaluate });
+    // Logs in as the page's Connect button does, without going full screen; `before` chooses settings first.
+    const connect = (before = '') => evaluate(`${before}; login.fullscreen.checked = false; login.requestSubmit(); 'submitted'`);
+    return await check({ command, evaluate, connect });
   } finally {
     socket?.close();
     stop();

@@ -6,9 +6,9 @@ import { sleep, withPage } from './browser.mjs';
 
 const [address, out, ...files] = process.argv.slice(2);
 
-await withPage(address, async ({ command, evaluate }) => {
+await withPage(address, async ({ command, connect, evaluate }) => {
   await command('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: out });
-  console.log('connect:', await evaluate('login.fullscreen.checked = false; login.requestSubmit(); "submitted"'));
+  console.log('connect:', await connect());
   const look = () => evaluate(`[$('pill-text').textContent, 'delay ' + $('now-delay').textContent,
     $('transfer').hidden ? 'no transfer' : $('transfer-name').textContent + ' ' + $('transfer-detail').textContent,
     $('offer').hidden ? 'no offer' : 'offer: ' + $('offer-text').textContent + ' ' + $('offer-size').textContent,
