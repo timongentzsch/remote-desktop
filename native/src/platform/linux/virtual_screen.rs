@@ -1,9 +1,10 @@
 //! A screen of the size of the client's window, for a client that asked to match its device. Hyprland and Sway
-//! make a headless output for it and switch the machine's own screens off meanwhile (headless.rs, sway.rs); an
-//! X server gives its screen a mode of that size (mode.rs). The machine's screens are as they were when the
+//! make a headless output for it and switch the machine's own screens off meanwhile (headless.rs, sway.rs), and
+//! so does KDE with a virtual output (kwin.rs); an X server gives its screen a mode of that size (mode.rs). The machine's screens are as they were when the
 //! client goes. Elsewhere the session shows one of the machine's screens as usual.
 
 mod headless;
+mod kwin;
 mod mode;
 mod sway;
 
@@ -18,6 +19,8 @@ use crate::screen::Window;
 /// with other settings.
 const HANDOVER: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(50);
+/// The protocol by which KDE announces it can cast, and so make, an output (see capture/kwin.rs).
+const KDE: &str = "zkde_screencast_unstable_v1";
 /// One client at a time has the machine's screens changed for it.
 static IN_USE: AtomicBool = AtomicBool::new(false);
 
@@ -31,6 +34,7 @@ pub struct VirtualScreen {
 enum Made {
     Headless(headless::Output),
     Sway(sway::Output),
+    Kwin(kwin::Output),
     Mode(Box<mode::Fitted>),
 }
 
@@ -55,6 +59,7 @@ impl VirtualScreen {
         match &self.made {
             Made::Headless(_) => headless::NAME,
             Made::Sway(output) => output.name(),
+            Made::Kwin(output) => output.name(),
             Made::Mode(fitted) => fitted.name(),
         }
     }
@@ -67,7 +72,9 @@ impl VirtualScreen {
     /// Makes the screen for `window` at `fps` frames a second.
     pub fn create(window: Window, fps: u32, _screen: Option<&str>) -> Result<Self, String> {
         let (hyprland, sway) = (hyprland::running(), sway_ipc::running());
-        if !hyprland && !sway && compositor::available() {
+        let kde =
+            !hyprland && !sway && compositor::protocols().is_ok_and(|offered| offered.iter().any(|name| name == KDE));
+        if !hyprland && !sway && !kde && compositor::available() {
             return Err("this desktop cannot make a screen of the client's size".into());
         }
         let turn = Turn::take()?;
@@ -75,6 +82,8 @@ impl VirtualScreen {
             Made::Headless(headless::Output::create(window, fps)?)
         } else if sway {
             Made::Sway(sway::Output::create(window, fps)?)
+        } else if kde {
+            Made::Kwin(kwin::Output::create(window, fps)?)
         } else {
             Made::Mode(Box::new(mode::Fitted::create(window, fps)?))
         };
@@ -86,6 +95,7 @@ impl VirtualScreen {
         match &mut self.made {
             Made::Headless(output) => output.resize(window),
             Made::Sway(output) => output.resize(window),
+            Made::Kwin(output) => output.resize(window),
             Made::Mode(fitted) => fitted.resize(window),
         }
     }
@@ -100,6 +110,7 @@ pub fn set_again() {
 pub fn restore_leftover() {
     headless::restore_leftover();
     sway::restore_leftover();
+    kwin::restore_leftover();
     if !compositor::available() {
         mode::restore_leftover();
     }

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Wayland: a client that asks for a screen of its window's size gets a screen of its own at that size while the
 # machine's own are switched off, resized when its window is, and the machine's screens back once it has gone,
-# also from a host that was killed meanwhile. Argument: sway.
+# also from a host that was killed meanwhile. Argument: sway or kwin.
 case $1 in
 sway)
   printf 'output HEADLESS-1 resolution 1920x1080 position 0 0\nexec foot -F sh -c "ls -la /usr/bin; sleep 1000"\n' > /tmp/sway.conf
@@ -11,6 +11,22 @@ sway)
   state() {
     swaymsg -r -t get_outputs | python3 -c "import json, sys
 print(', '.join(f\"{o['name']} {o['rect']['width']}x{o['rect']['height']}\" for o in json.load(sys.stdin) if o['active']))"
+  } ;;
+kwin)
+  if [ -z "$IN_SESSION" ]; then
+    dbus-uuidgen --ensure; mkdir -p /run/dbus; dbus-daemon --system --fork 2>/dev/null
+    exec dbus-run-session -- env IN_SESSION=1 sh "$0" "$@"
+  fi
+  pipewire >/tmp/pipewire.log 2>&1 & sleep 1; wireplumber >/tmp/wireplumber.log 2>&1 &
+  sleep 2
+  kwin_wayland --virtual --width 1920 --height 1080 --output-count 1 --no-lockscreen --socket wayland-0 >/tmp/compositor.log 2>&1 &
+  sleep 5
+  export WAYLAND_DISPLAY=wayland-0
+  foot -F sh -c "ls -la /usr/bin; sleep 1000" >/tmp/foot.log 2>&1 &
+  sleep 2
+  state() {
+    kscreen-doctor -j 2>/dev/null | python3 -c "import json, sys
+print(', '.join(f\"{o['name']} {o['size']['width']}x{o['size']['height']} at {o['scale']}\" for o in json.load(sys.stdin)['outputs'] if o.get('enabled') is not False))"
   } ;;
 esac
 host() { ./remote-desktop serve 127.0.0.1:8765 >>/tmp/host.log 2>&1 & echo $! > /tmp/host.pid; sleep 2; }

@@ -44,6 +44,7 @@ echo "== GNOME: pointer shapes";        run rd-test-gnome ./pointer-test.sh mutt
 echo "== KDE: motion";                  run --device /dev/dri rd-test-kde ./cast-test.sh kwin 8 "" motion | grep "$keep"
 echo "== KDE: clipboard";               run --device /dev/dri rd-test-kde ./clipboard-test.sh kwin | grep "$keep"
 echo "== KDE: two screens";             run --device /dev/dri rd-test-kde ./screens-test.sh kwin | grep "$screens"
+echo "== KDE: client size";             run --device /dev/dri rd-test-kde ./client-size-test.sh kwin | grep "before\|during\|after\|left\|picture"
 echo "== X11: motion";                  run rd-test-x11 ./x11-test.sh 8 "" motion | grep "$keep"
 echo "== X11: pointer, sessions";       run rd-test-x11 ./x11-extra.sh | grep "$keep"
 echo "== X11: clipboard";               run rd-test-x11 ./x11-clipboard.sh | grep "$keep"
