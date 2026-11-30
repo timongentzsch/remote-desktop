@@ -3,11 +3,10 @@
 
 use std::ffi::{c_char, c_int, c_long};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 
 use crate::capture::Shared;
 use crate::platform::clip::{IMAGE_LIMIT, TEXT_LIMIT};
-use crate::platform::inbox::LOOK;
+use crate::platform::inbox;
 pub use crate::platform::inbox::{Clip, Copied, Inbox};
 
 unsafe extern "C" {
@@ -19,43 +18,35 @@ unsafe extern "C" {
 }
 
 /// Shares the clipboard until `shared.stop` is set.
-pub fn run(inbox: &Inbox, shared: &Shared, mut copied: Copied) -> Result<(), String> {
-    let mut seen = unsafe { pasteboard_changes() };
-    let mut read = vec![0u8; IMAGE_LIMIT];
-    while !shared.stop.load(Ordering::Relaxed) {
-        if let Some(put) = inbox.take() {
-            match &put {
-                Clip::Text(text) => unsafe { pasteboard_write(text.as_ptr().cast(), text.len() as c_long, 0) },
-                Clip::Image(png) => unsafe { pasteboard_write(png.as_ptr().cast(), png.len() as c_long, 1) },
-                Clip::Files(paths) => {
-                    let lines = paths.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>().join("\n");
-                    unsafe { pasteboard_write_files(lines.as_ptr().cast(), lines.len() as c_long) }
-                }
-            }
-            seen = unsafe { pasteboard_changes() }; // not told back to the client it came from
-        }
-        let now = unsafe { pasteboard_changes() };
-        if now != seen {
-            seen = now;
-            let length = unsafe { pasteboard_read_files(read.as_mut_ptr().cast(), TEXT_LIMIT as c_long) };
-            if let Ok(length) = usize::try_from(length) {
-                let lines = String::from_utf8_lossy(&read[..length]).into_owned();
-                copied(Clip::Files(lines.lines().map(PathBuf::from).collect()));
-                std::thread::sleep(LOOK);
-                continue;
-            }
-            let mut image = 0;
-            let length = unsafe { pasteboard_read(read.as_mut_ptr().cast(), IMAGE_LIMIT as c_long, &mut image) };
-            if let Ok(length) = usize::try_from(length) {
-                let bytes = &read[..length];
-                match image {
-                    0 if length <= TEXT_LIMIT => copied(Clip::Text(String::from_utf8_lossy(bytes).into_owned())),
-                    0 => {}
-                    _ => copied(Clip::Image(bytes.to_vec())),
-                }
-            }
-        }
-        std::thread::sleep(LOOK);
-    }
+pub fn run(inbox: &Inbox, shared: &Shared, copied: Copied) -> Result<(), String> {
+    let mut buffer = vec![0u8; IMAGE_LIMIT];
+    let changes = || unsafe { pasteboard_changes() } as i64;
+    inbox::share(inbox, shared, copied, changes, put, || read(&mut buffer));
     Ok(())
+}
+
+fn put(clip: &Clip) {
+    match clip {
+        Clip::Text(text) => unsafe { pasteboard_write(text.as_ptr().cast(), text.len() as c_long, 0) },
+        Clip::Image(png) => unsafe { pasteboard_write(png.as_ptr().cast(), png.len() as c_long, 1) },
+        Clip::Files(paths) => {
+            let lines = paths.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>().join("\n");
+            unsafe { pasteboard_write_files(lines.as_ptr().cast(), lines.len() as c_long) }
+        }
+    }
+}
+
+/// The clipboard's files, else its text or image, if it is not too large; `buffer` holds what is read.
+fn read(buffer: &mut [u8]) -> Option<Clip> {
+    let length = unsafe { pasteboard_read_files(buffer.as_mut_ptr().cast(), TEXT_LIMIT as c_long) };
+    if let Ok(length) = usize::try_from(length) {
+        return Some(Clip::Files(String::from_utf8_lossy(&buffer[..length]).lines().map(PathBuf::from).collect()));
+    }
+    let mut image = 0;
+    let length = unsafe { pasteboard_read(buffer.as_mut_ptr().cast(), IMAGE_LIMIT as c_long, &mut image) };
+    let bytes = &buffer[..usize::try_from(length).ok()?];
+    match image {
+        0 => (bytes.len() <= TEXT_LIMIT).then(|| Clip::Text(String::from_utf8_lossy(bytes).into_owned())),
+        _ => Some(Clip::Image(bytes.to_vec())),
+    }
 }

@@ -4,7 +4,6 @@
 //! which every program pastes (picture.rs). Files go as Explorer copies them: a list of their paths.
 
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
@@ -21,7 +20,7 @@ use windows::core::w;
 use super::picture;
 use crate::capture::Shared;
 use crate::platform::clip::{IMAGE_LIMIT, TEXT_LIMIT};
-use crate::platform::inbox::LOOK;
+use crate::platform::inbox;
 pub use crate::platform::inbox::{Clip, Copied, Inbox};
 
 /// CF_UNICODETEXT: text as UTF-16, ending with a zero; CF_DIB: a device-independent bitmap; CF_HDROP: files, as
@@ -33,7 +32,7 @@ const FILES: u32 = 15;
 const DROPFILES: usize = 20;
 
 /// Shares the clipboard until `shared.stop` is set.
-pub fn run(inbox: &Inbox, shared: &Shared, mut copied: Copied) -> Result<(), String> {
+pub fn run(inbox: &Inbox, shared: &Shared, copied: Copied) -> Result<(), String> {
     // Converting pictures takes COM.
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().map_err(|error| format!("no COM: {error}"))?;
     let png = unsafe { RegisterClipboardFormatW(w!("PNG")) };
@@ -56,21 +55,8 @@ pub fn run(inbox: &Inbox, shared: &Shared, mut copied: Copied) -> Result<(), Str
         )
     }
     .map_err(|error| format!("the clipboard cannot be shared: {error}"))?;
-    let mut seen = unsafe { GetClipboardSequenceNumber() };
-    while !shared.stop.load(Ordering::Relaxed) {
-        if let Some(clip) = inbox.take() {
-            put(window, [png, effect], &clip);
-            seen = unsafe { GetClipboardSequenceNumber() }; // not told back to the client it came from
-        }
-        let now = unsafe { GetClipboardSequenceNumber() };
-        if now != seen {
-            seen = now;
-            if let Some(clip) = read(window, png) {
-                copied(clip);
-            }
-        }
-        std::thread::sleep(LOOK);
-    }
+    let changes = || unsafe { GetClipboardSequenceNumber() } as i64;
+    inbox::share(inbox, shared, copied, changes, |clip| put(window, [png, effect], clip), || read(window, png));
     let _ = unsafe { DestroyWindow(window) };
     Ok(())
 }
