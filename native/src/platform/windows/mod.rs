@@ -27,6 +27,7 @@ pub mod clipboard;
 pub mod fd;
 pub mod input;
 pub mod install;
+mod picture;
 pub mod virtual_screen;
 
 /// Where the password and the certificate are kept: the user's local application data, which only the user

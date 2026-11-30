@@ -27,6 +27,8 @@ Beside the regression there are tools for looking at one thing closely. They sta
     page-check.mjs    drives the client page in headless Chrome and prints what it shows
     fingers-check.mjs the page as a phone has it: each gesture on the picture and the trackpad, and what is sent
     decoder-check.mjs the page in a browser that does not decode what the host sends: it asks for less, once
+    clipboard-check.mjs images through the page's clipboard, both ways, against any host (noise-png.py makes
+                      images that do not compress, for the clipboard tests)
     serve-screens.sh, serve-x11.sh            desktops to point page-check.mjs at
     browser.mjs       the headless Chrome that the .mjs checks drive
     delay-check.mjs   the delay from moving the pointer to seeing it moved, on a real connection

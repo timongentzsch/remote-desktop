@@ -1,13 +1,15 @@
-//! Clipboard text in both directions. Windows counts every change of its clipboard, which is looked at a few
-//! times a second; text the client copied is put there through a window of the host's own, which nobody sees,
-//! as only a window may own what it puts on the clipboard.
+//! The clipboard in both directions. Windows counts every change of its clipboard, which is looked at a few times
+//! a second; what the client copied is put there through a window of the host's own, which nobody sees, as only a
+//! window may own what it puts on the clipboard. Images go as PNG where a program offers that, and as a bitmap,
+//! which every program pastes (picture.rs).
 
 use std::sync::atomic::Ordering;
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
-    OpenClipboard, SetClipboardData,
+    OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -15,15 +17,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
+use super::picture;
 use crate::capture::Shared;
-pub use crate::platform::inbox::{Copied, Inbox};
-use crate::platform::inbox::{LIMIT, LOOK};
+use crate::platform::clip::{IMAGE_LIMIT, TEXT_LIMIT};
+use crate::platform::inbox::LOOK;
+pub use crate::platform::inbox::{Clip, Copied, Inbox};
 
-/// CF_UNICODETEXT: text as UTF-16, ending with a zero.
+/// CF_UNICODETEXT: text as UTF-16, ending with a zero; CF_DIB: a device-independent bitmap.
 const TEXT: u32 = 13;
+const BITMAP: u32 = 8;
 
 /// Shares the clipboard until `shared.stop` is set.
 pub fn run(inbox: &Inbox, shared: &Shared, mut copied: Copied) -> Result<(), String> {
+    // Converting pictures takes COM.
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().map_err(|error| format!("no COM: {error}"))?;
+    let png = unsafe { RegisterClipboardFormatW(w!("PNG")) };
     let window = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -43,15 +51,15 @@ pub fn run(inbox: &Inbox, shared: &Shared, mut copied: Copied) -> Result<(), Str
     .map_err(|error| format!("the clipboard cannot be shared: {error}"))?;
     let mut seen = unsafe { GetClipboardSequenceNumber() };
     while !shared.stop.load(Ordering::Relaxed) {
-        if let Some(text) = inbox.take() {
-            put(window, &text);
+        if let Some(clip) = inbox.take() {
+            put(window, png, &clip);
             seen = unsafe { GetClipboardSequenceNumber() }; // not told back to the client it came from
         }
         let now = unsafe { GetClipboardSequenceNumber() };
         if now != seen {
             seen = now;
-            if let Some(text) = read(window) {
-                copied(text);
+            if let Some(clip) = read(window, png) {
+                copied(clip);
             }
         }
         std::thread::sleep(LOOK);
@@ -60,45 +68,70 @@ pub fn run(inbox: &Inbox, shared: &Shared, mut copied: Copied) -> Result<(), Str
     Ok(())
 }
 
-/// The clipboard's text, if it has some and it is not too long.
-fn read(window: HWND) -> Option<String> {
-    unsafe { IsClipboardFormatAvailable(TEXT) }.ok()?;
+/// The clipboard's text, or else its image, if it is not too large.
+fn read(window: HWND, png: u32) -> Option<Clip> {
+    let has = |format| unsafe { IsClipboardFormatAvailable(format) }.is_ok();
+    let format = [TEXT, png, BITMAP].into_iter().find(|&format| has(format))?;
     unsafe { OpenClipboard(Some(window)) }.ok()?;
-    let text = (|| {
-        let memory = HGLOBAL(unsafe { GetClipboardData(TEXT) }.ok()?.0);
-        let units = (unsafe { GlobalSize(memory) } / 2).min(LIMIT + 1);
-        let pointer = unsafe { GlobalLock(memory) }.cast::<u16>();
-        if pointer.is_null() {
-            return None;
-        }
-        let all = unsafe { std::slice::from_raw_parts(pointer, units) };
-        let text = all.iter().position(|&unit| unit == 0).map(|end| String::from_utf16_lossy(&all[..end]));
-        let _ = unsafe { GlobalUnlock(memory) };
-        text.filter(|text| text.len() <= LIMIT)
-    })();
+    let bytes = held(format);
     let _ = unsafe { CloseClipboard() };
-    text
+    let bytes = bytes?;
+    match format {
+        TEXT => {
+            let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|&pair| u16::from_le_bytes(pair)).collect();
+            let end = units.iter().position(|&unit| unit == 0)?;
+            Some(String::from_utf16_lossy(&units[..end])).filter(|text| text.len() <= TEXT_LIMIT).map(Clip::Text)
+        }
+        BITMAP => picture::dib_to_png(&bytes).filter(|png| png.len() <= IMAGE_LIMIT).map(Clip::Image),
+        _ => Some(Clip::Image(bytes)),
+    }
 }
 
-/// Puts `text` on the clipboard, owned by `window`.
-fn put(window: HWND, text: &str) {
-    let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    let Ok(memory) = (unsafe { GlobalAlloc(GMEM_MOVEABLE, units.len() * 2) }) else { return };
-    let pointer = unsafe { GlobalLock(memory) }.cast::<u16>();
+/// A copy of what the open clipboard holds in `format`, unless it is larger than an image may be.
+fn held(format: u32) -> Option<Vec<u8>> {
+    let memory = HGLOBAL(unsafe { GetClipboardData(format) }.ok()?.0);
+    let size = unsafe { GlobalSize(memory) };
+    let pointer = unsafe { GlobalLock(memory) }.cast::<u8>();
+    if pointer.is_null() || size > IMAGE_LIMIT {
+        let _ = unsafe { GlobalUnlock(memory) };
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(pointer, size) }.to_vec();
+    let _ = unsafe { GlobalUnlock(memory) };
+    Some(bytes)
+}
+
+/// Puts `clip` on the clipboard, owned by `window`: text, or an image as PNG and as a bitmap.
+fn put(window: HWND, png: u32, clip: &Clip) {
+    let contents: Vec<(u32, Vec<u8>)> = match clip {
+        Clip::Text(text) => vec![(TEXT, text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect())],
+        Clip::Image(image) => {
+            let Some(dib) = picture::png_to_dib(image) else { return };
+            vec![(png, image.clone()), (BITMAP, dib)]
+        }
+    };
+    if unsafe { OpenClipboard(Some(window)) }.is_err() {
+        return;
+    }
+    let _ = unsafe { EmptyClipboard() };
+    for (format, bytes) in contents {
+        set(format, &bytes);
+    }
+    let _ = unsafe { CloseClipboard() };
+}
+
+/// Puts `bytes` on the open clipboard as `format`.
+fn set(format: u32, bytes: &[u8]) {
+    let Ok(memory) = (unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }) else { return };
+    let pointer = unsafe { GlobalLock(memory) }.cast::<u8>();
     if pointer.is_null() {
         let _ = unsafe { GlobalFree(Some(memory)) };
         return;
     }
-    unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), pointer, units.len()) };
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len()) };
     let _ = unsafe { GlobalUnlock(memory) };
-    if unsafe { OpenClipboard(Some(window)) }.is_err() {
-        let _ = unsafe { GlobalFree(Some(memory)) };
-        return;
-    }
-    let _ = unsafe { EmptyClipboard() };
     // Once on the clipboard, the memory is the system's.
-    if unsafe { SetClipboardData(TEXT, Some(HANDLE(memory.0))) }.is_err() {
+    if unsafe { SetClipboardData(format, Some(HANDLE(memory.0))) }.is_err() {
         let _ = unsafe { GlobalFree(Some(memory)) };
     }
-    let _ = unsafe { CloseClipboard() };
 }

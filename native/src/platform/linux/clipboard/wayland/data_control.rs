@@ -6,11 +6,12 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::{Device, Manager, Offer, Source, device, offer, source};
 use crate::capture::Shared;
-use crate::platform::linux::clipboard::{Copied, Inbox, TEXT_TYPES, read_text};
+use crate::platform::linux::clipboard::{Clip, Copied, Inbox, bytes, choose, kinds, read_clip};
 use crate::platform::linux::compositor::{self, bind};
 use wayland_client::backend::ObjectId;
 use wayland_client::protocol::wl_seat::WlSeat;
@@ -31,15 +32,15 @@ pub fn run(inbox: &Inbox, shared: &Shared, copied: Copied) -> Result<(), String>
         device,
         offers: HashMap::new(),
         own: None,
-        last: String::new(),
+        last: None,
         copied,
         finished: false,
     };
 
     while !shared.stop.load(Ordering::Relaxed) && !clipboard.finished {
         compositor::turn(&mut events, &mut clipboard, Some(inbox.waker()), crate::platform::linux::clipboard::LOOK)?;
-        if let Some(text) = inbox.take() {
-            clipboard.set(text, &queue);
+        if let Some(clip) = inbox.take() {
+            clipboard.set(clip, &queue);
         }
     }
     Ok(())
@@ -51,33 +52,33 @@ struct Clipboard {
     device: Device,
     /// The types each announced offer comes in.
     offers: HashMap<ObjectId, Vec<String>>,
-    /// The selection this side put on the clipboard, and its text.
-    own: Option<(Source, String)>,
-    /// The text last passed in either direction, so that it is not passed straight back.
-    last: String,
+    /// The selection this side put on the clipboard, and what it holds.
+    own: Option<(Source, Arc<Clip>)>,
+    /// What was last passed in either direction, so that it is not passed straight back.
+    last: Option<Clip>,
     copied: Copied,
     finished: bool,
 }
 
 impl Clipboard {
-    /// Puts text from the client on the desktop's clipboard.
-    fn set(&mut self, text: String, queue: &QueueHandle<Self>) {
-        if text == self.last {
+    /// Puts what the client copied on the desktop's clipboard.
+    fn set(&mut self, clip: Clip, queue: &QueueHandle<Self>) {
+        if self.last.as_ref() == Some(&clip) {
             return;
         }
         let source = self.manager.create_data_source(queue, ());
-        for kind in TEXT_TYPES.into_iter().chain([OWN]) {
+        for kind in kinds(&clip).iter().chain([&OWN]) {
             source.offer(kind.to_string());
         }
         self.device.set_selection(Some(&source));
-        self.last.clone_from(&text);
-        if let Some((replaced, _)) = self.own.replace((source, text)) {
+        self.last = Some(clip.clone());
+        if let Some((replaced, _)) = self.own.replace((source, Arc::new(clip))) {
             replaced.destroy();
         }
     }
 
-    /// Reads an offer's text. The owning application writes it into a pipe; one that stalls is given up on.
-    fn receive(&self, offer: &Offer, kind: &str) -> Option<String> {
+    /// Reads an offer as `kind`. The owning application writes it into a pipe; one that stalls is given up on.
+    fn receive(&self, offer: &Offer, kind: &str) -> Option<Clip> {
         let mut ends = [0; 2];
         if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
             return None;
@@ -86,7 +87,7 @@ impl Clipboard {
         offer.receive(kind.to_string(), writing.as_fd());
         self.connection.flush().ok()?;
         drop(writing);
-        read_text(reading)
+        read_clip(reading, kind)
     }
 }
 
@@ -97,15 +98,14 @@ impl Dispatch<Device, ()> for Clipboard {
                 state.offers.insert(id.id(), Vec::new());
             }
             device::Event::Selection { id: Some(offer) } => {
-                let kinds = state.offers.remove(&offer.id()).unwrap_or_default();
-                let kind = TEXT_TYPES.iter().find(|kind| kinds.iter().any(|offered| offered == *kind));
-                if kinds.iter().any(|offered| offered == OWN) {
-                    // our own text coming back
-                } else if let Some(text) = kind.and_then(|kind| state.receive(&offer, kind))
-                    && text != state.last
+                let offered = state.offers.remove(&offer.id()).unwrap_or_default();
+                if offered.iter().any(|offered| offered == OWN) {
+                    // our own clip coming back
+                } else if let Some(clip) = choose(&offered).and_then(|kind| state.receive(&offer, kind))
+                    && state.last.as_ref() != Some(&clip)
                 {
-                    state.last.clone_from(&text);
-                    (state.copied)(text);
+                    state.last = Some(clip.clone());
+                    (state.copied)(clip);
                 }
                 offer.destroy();
             }
@@ -131,10 +131,12 @@ impl Dispatch<Source, ()> for Clipboard {
     fn event(state: &mut Self, source: &Source, event: source::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         let current = state.own.as_ref().filter(|(own, _)| own == source);
         match event {
-            // An application on the desktop is pasting: hand it the text.
+            // An application on the desktop is pasting: hand it the clip, from a thread of its own so that an
+            // application slow to read a large image does not hold up the clipboard.
             source::Event::Send { fd, .. } => {
-                if let Some((_, text)) = current {
-                    let _ = File::from(fd).write_all(text.as_bytes());
+                if let Some((_, clip)) = current {
+                    let clip = clip.clone();
+                    std::thread::spawn(move || drop(File::from(fd).write_all(bytes(&clip))));
                 }
             }
             // Something else was copied on the desktop, so our text is no longer the clipboard's.

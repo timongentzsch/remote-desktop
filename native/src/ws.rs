@@ -14,6 +14,8 @@ pub const PADDING: u8 = 0;
 pub const POINTER: u8 = 7;
 pub const SOUND: u8 = 8;
 pub const VIDEO: u8 = 9;
+/// A piece of an image on the clipboard, in either direction (session/incoming.rs).
+pub const CLIPBOARD: u8 = 10;
 
 /// What RFC 6455 has every server append to the client's key before hashing it.
 const ACCEPT_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";

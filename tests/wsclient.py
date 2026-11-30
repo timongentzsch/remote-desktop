@@ -1,5 +1,7 @@
-"""Test client: log in, optionally send input messages, record the video stream for a few seconds."""
-import json, os, ssl, struct, sys, time
+"""Test client: log in, optionally send input messages, record the video stream for a few seconds. With IMAGE set
+to a PNG file, it copies that image to the host after a second, as the page does; an image the host copies is
+saved as /tmp/from-host.png."""
+import hashlib, json, os, ssl, struct, sys, time
 
 from websocket_client import WebSocket, video_frame
 
@@ -20,6 +22,8 @@ packets = 0
 stats = []
 sent = 0
 received, rtt, last_ping = 0, 0.0, 0.0
+image, image_sent, incoming = os.environ.get("IMAGE"), False, None
+digest = lambda data: hashlib.sha256(data).hexdigest()[:12]
 while time.time() - start < seconds:
     if time.time() - last_ping >= 0.1:  # as a browser does: the host sets the bitrate by what these report
         last_ping = time.time()
@@ -28,6 +32,12 @@ while time.time() - start < seconds:
     if sent < len(messages) and time.time() - start > 1 + sent * 0.05:
         ws.send(json.dumps(messages[sent]))
         sent += 1
+    if image and not image_sent and time.time() - start > 1:  # a header, then pieces under the host's 64 kB
+        image_sent, png = True, open(image, "rb").read()
+        ws.send(json.dumps(["clipboard", {"type": "image/png", "size": len(png)}]))
+        for at in range(0, len(png), 60000):
+            ws.send(b"\x0a" + png[at:at + 60000])
+        print("clipboard image to the host: %d bytes, %s" % (len(png), digest(png)))
     opcode, data = ws.receive(0.05)
     if opcode == 8:
         print("server closed after %.2fs" % (time.time() - start))
@@ -35,6 +45,13 @@ while time.time() - start < seconds:
     received += len(data)
     if opcode == 2 and data:
         if data[0] == 0:  # padding used to measure the link
+            continue
+        if data[0] == 10 and incoming is not None:  # a piece of an image on the host's clipboard
+            incoming[1].extend(data[1:])
+            if len(incoming[1]) >= incoming[0]:
+                open("/tmp/from-host.png", "wb").write(incoming[1])
+                print("clipboard image from the host: %d bytes, %s" % (len(incoming[1]), digest(bytes(incoming[1]))))
+                incoming = None
             continue
         if data[0] == 7:  # the pointer's shape: sizes, tip, then red, green, blue, alpha
             width, height, tip_x, tip_y = struct.unpack_from(">4H", data, 1)
@@ -59,6 +76,8 @@ while time.time() - start < seconds:
         elif kind == "screens":
             names, shown = values
             print("screens: %s, showing %s" % (json.dumps(names), shown))
+        elif kind == "clipboard" and isinstance(values[0], dict):
+            incoming = (values[0]["size"], bytearray())
         elif kind == "clipboard":
             print("clipboard text from the host: %r" % values[0][:80])
         elif kind in ("problems", "ended"):

@@ -14,7 +14,7 @@ use rustbus::params::Container;
 use rustbus::wire::UnixFd;
 use rustbus::wire::unmarshal::traits::Variant;
 
-use super::{Copied, Inbox, TEXT_TYPES, read_text};
+use super::{Clip, Copied, Inbox, bytes, choose, kinds, read_clip};
 use crate::capture::Shared;
 use crate::platform::linux::gnome::{self, Service, unreadable};
 
@@ -29,38 +29,41 @@ pub fn run(inbox: &Inbox, shared: &Shared, mut copied: Copied) -> Result<(), Str
     mutter.call(&session, SESSION, "Start", &[])?;
     mutter.call(&session, SESSION, "EnableClipboard", &[gnome::options(Vec::new())])?;
 
-    // The text this side offers, and the one last passed in either direction, so that it is not passed
-    // straight back.
-    let (mut own, mut last) = (String::new(), String::new());
+    // What this side offers, and what was last passed in either direction, so that it is not passed straight
+    // back.
+    let (mut own, mut last) = (None::<Clip>, None::<Clip>);
     while !shared.stop.load(Ordering::Relaxed) {
         if let Some(signal) = mutter.signal(LOOK)? {
             match signal.dynheader.member.as_deref() {
-                // Something was copied on the desktop: fetch it if it is text and not this side's own.
+                // Something was copied on the desktop: fetch it if it is text or an image, and not this side's own.
                 Some("SelectionOwnerChanged") => {
                     let change = signal.body.parser().get::<HashMap<String, Variant>>().map_err(unreadable)?;
                     let ours = change.get("session-is-owner").and_then(|ours| ours.get::<bool>().ok()).unwrap_or(false);
-                    let kinds =
+                    let offered =
                         change.get("mime-types").and_then(|kinds| kinds.get::<Vec<String>>().ok()).unwrap_or_default();
-                    let kind = TEXT_TYPES.iter().find(|kind| kinds.iter().any(|offered| offered == *kind));
+                    let kind = choose(&offered).filter(|_| !ours);
                     // By the time it is asked for, the content may have been replaced; then Mutter refuses.
-                    let content = match (ours, kind) {
-                        (false, Some(kind)) => mutter.call(&session, SESSION, "SelectionRead", &[(*kind).into()]).ok(),
-                        _ => None,
-                    };
-                    let text = content.and_then(|reply| file(&reply).ok()).and_then(read_text);
-                    if let Some(text) = text.filter(|text| *text != last) {
-                        last.clone_from(&text);
-                        copied(text);
+                    let content =
+                        kind.and_then(|kind| mutter.call(&session, SESSION, "SelectionRead", &[kind.into()]).ok());
+                    let clip = content
+                        .and_then(|reply| file(&reply).ok())
+                        .zip(kind)
+                        .and_then(|(file, kind)| read_clip(file, kind));
+                    if let Some(clip) = clip.filter(|clip| last.as_ref() != Some(clip)) {
+                        last = Some(clip.clone());
+                        copied(clip);
                     }
                 }
-                // An application on the desktop is pasting: write the text where Mutter says.
+                // An application on the desktop is pasting: write the clip where Mutter says.
                 Some("SelectionTransfer") => {
                     let mut request = signal.body.parser();
                     let (_kind, serial) =
                         (request.get::<&str>().map_err(unreadable)?, request.get::<u32>().map_err(unreadable)?);
                     // Mutter refuses if the application has stopped waiting meanwhile, which is no harm.
                     if let Ok(reply) = mutter.call(&session, SESSION, "SelectionWrite", &[serial.into()]) {
-                        let written = file(&reply)?.write_all(own.as_bytes()).is_ok();
+                        let written = own
+                            .as_ref()
+                            .is_some_and(|own| file(&reply).is_ok_and(|mut file| file.write_all(bytes(own)).is_ok()));
                         let _ = mutter.call(&session, SESSION, "SelectionWriteDone", &[serial.into(), written.into()]);
                     }
                 }
@@ -68,10 +71,10 @@ pub fn run(inbox: &Inbox, shared: &Shared, mut copied: Copied) -> Result<(), Str
                 _ => {}
             }
         }
-        if let Some(new) = inbox.take().filter(|new| *new != last) {
-            (own, last) = (new.clone(), new);
-            let kinds = Container::make_array("s", TEXT_TYPES.into_iter()).expect("an array of strings");
-            mutter.call(&session, SESSION, "SetSelection", &[gnome::options(vec![("mime-types", kinds.into())])])?;
+        if let Some(new) = inbox.take().filter(|new| last.as_ref() != Some(new)) {
+            let offered = Container::make_array("s", kinds(&new).iter().copied()).expect("an array of strings");
+            (own, last) = (Some(new.clone()), Some(new));
+            mutter.call(&session, SESSION, "SetSelection", &[gnome::options(vec![("mime-types", offered.into())])])?;
         }
     }
     Ok(())

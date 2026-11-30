@@ -340,7 +340,7 @@ const SAVED = ['bitrate', 'patience', 'fps', 'size', 'chroma', 'cursor', 'sound'
 // What the host sends, as native/src/ws.rs and stream/flv.rs say: a binary message's first byte tells its kind,
 // and video goes in FLV, a header that begins with "F" and then tags of [type, size:3, time:3+1, stream:3,
 // data, size again:4]. Video's tag type is its kind.
-const PADDING = 0, POINTER = 7, SOUND = 8, VIDEO = 9;
+const PADDING = 0, POINTER = 7, SOUND = 8, VIDEO = 9, CLIPBOARD = 10;
 const FLV_SIGNATURE = 0x46, FLV_HEADER = 13, TAG_HEAD = 11, TAG_TAIL = 4;
 // A video tag's codec, in its first byte's low four bits: H.264, or HEVC (stream/flv.rs).
 const AVC = 7, HEVC = 12;
@@ -783,19 +783,50 @@ function showStatistics(frames, parts, received, allowed, heldBack, way) {
 
 // ---- Clipboard ----
 
-// Clipboard text is kept the same on both sides: the local one is offered whenever this window gains focus
-// (the browser asks for permission once), and text copied remotely is written to the local clipboard.
-let clipboard = '';
+// The clipboard is kept the same on both sides: text, or else an image as PNG. The local one is offered whenever
+// this window gains focus (the browser asks for permission once), and what was copied remotely is written to the
+// local clipboard. An image goes as a header, then in pieces the host takes one message at a time (ws.rs).
+const PNG = 'image/png', IMAGE_LIMIT = 16 << 20;
+let clipboard = '';   // the text last passed, or the hash of the image
+let unwritten = null; // an image from the host the browser would not write without focus, written on the next
+let incoming = null;  // an image from the host whose pieces are coming: its size and the pieces so far
+const hash = async blob => [...new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()))].join();
 async function offerClipboard() {
   try {
-    const text = await navigator.clipboard.readText();
-    const length = new TextEncoder().encode(JSON.stringify(['clipboard', text])).length;
-    if (!text || text === clipboard || length > LONGEST_MESSAGE) return;
-    clipboard = text;
-    send('clipboard', text);
+    const [item] = await navigator.clipboard.read();
+    if (item.types.includes('text/plain')) {
+      const text = await (await item.getType('text/plain')).text();
+      const length = new TextEncoder().encode(JSON.stringify(['clipboard', text])).length;
+      if (!text || text === clipboard || length > LONGEST_MESSAGE) return;
+      clipboard = text;
+      send('clipboard', text);
+    } else if (item.types.includes(PNG)) {
+      const image = await item.getType(PNG), seen = await hash(image);
+      if (image.size > IMAGE_LIMIT || seen === clipboard) return;
+      clipboard = seen;
+      const bytes = new Uint8Array(await image.arrayBuffer());
+      send('clipboard', { type: PNG, size: bytes.length });
+      for (let at = 0; at < bytes.length; at += LONGEST_MESSAGE) {
+        const piece = new Uint8Array(1 + Math.min(LONGEST_MESSAGE, bytes.length - at));
+        piece[0] = CLIPBOARD;
+        piece.set(bytes.subarray(at, at + piece.length - 1), 1);
+        socket.send(piece);
+      }
+    }
   } catch {}  // not permitted, or the window is not focused
 }
-addEventListener('focus', () => connected() && offerClipboard());
+// Chrome encodes an image anew as it writes it, so what is then on the clipboard is noted as passed.
+async function writeImage(image) {
+  try {
+    await navigator.clipboard.write([new ClipboardItem({ [PNG]: image })]);
+    unwritten = null;
+    const [item] = await navigator.clipboard.read();
+    clipboard = await hash(await item.getType(PNG));
+  } catch {
+    unwritten = image;
+  }
+}
+addEventListener('focus', () => connected() && (unwritten ? writeImage(unwritten) : offerClipboard()));
 
 // ---- Session ----
 
@@ -980,7 +1011,10 @@ function connect() {
     ended(reason) { ended = `The host does not show its screen: ${reason}`; showProblems(); },
     ping(sent) { roundTrip = performance.now() - sent; },
     stats(encode, send, kbps, heldBack) { host = { encode, send, kbps, heldBack }; },
-    clipboard(text) { navigator.clipboard.writeText(clipboard = text).catch(() => {}); },
+    clipboard(clip) {
+      if (typeof clip === 'string') navigator.clipboard.writeText(clipboard = clip).catch(() => {});
+      else if (clip.type === PNG) incoming = { size: clip.size, pieces: [], got: 0 };
+    },
     // The host's screens and the one it shows. The choice is only offered where there is one to make.
     screens(names, shown) {
       settings.screen.replaceChildren(...names.map(name => new Option(name)));
@@ -1003,6 +1037,14 @@ function connect() {
   const carried = {
     [SOUND](data) { sound?.play(new Uint8Array(data, 1)); },
     [PADDING]() {},  // only there to show the host what the link carries
+    [CLIPBOARD](data) {
+      if (!incoming) return;
+      incoming.pieces.push(new Uint8Array(data, 1));
+      incoming.got += data.byteLength - 1;
+      if (incoming.got < incoming.size) return;
+      if (incoming.got === incoming.size) writeImage(new Blob(incoming.pieces, { type: PNG }));
+      incoming = null;
+    },
     [POINTER](data) {
       const view = new DataView(data), [width, height, x, y] = [1, 3, 5, 7].map(at => view.getUint16(at));
       // A shape of no size: the host has no pointer for this page to draw, as it is hidden or in the picture.

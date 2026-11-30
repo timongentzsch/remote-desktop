@@ -11,7 +11,7 @@ Your running Linux desktop, Mac or Windows PC in a browser tab. One binary on th
 - **Adaptive:** the bitrate follows the measured link. A still screen sends nothing and sharpens to full
   quality; motion that a low bitrate makes coarse is scaled down, and back when still. One control says what
   gives way, response or quality.
-- **Complete:** sound (Opus), clipboard text, keyboard with system shortcuts, a pointer drawn by the client,
+- **Complete:** sound (Opus), clipboard text and images, keyboard with system shortcuts, a pointer drawn by the client,
   choice of screen, the login screen. No configuration.
 - **Direct:** browser to host over TLS. No account, no relay, no vendor's server.
 
@@ -23,7 +23,7 @@ Your running Linux desktop, Mac or Windows PC in a browser tab. One binary on th
 - **Not a session of its own.** It shows the machine's own screen, login screen included. The size Client
   gives it a screen of the browser window's size while connected: a virtual one on Hyprland and macOS, the
   display's own mode on X11 and, with its scale, on Windows, restored afterwards.
-- **Not file transfer.** Clipboard text only.
+- **Not file transfer.** Clipboard text and images only.
 
 ## What it runs on
 

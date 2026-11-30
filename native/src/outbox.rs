@@ -11,7 +11,8 @@ const AUDIO_BACKLOG: usize = 10;
 
 /// The queue between a session's sources and its writer. It holds at most one piece of video, so a slow link makes the
 /// capture skip frames instead of queueing them, while control messages and sound are never stuck behind video.
-/// Sound that cannot leave in time is dropped: late sound is worse than a gap.
+/// Sound that cannot leave in time is dropped: late sound is worse than a gap. The pieces of a large transfer, such
+/// as an image on the clipboard, take turns with video, so that neither holds the other up for long.
 #[derive(Default)]
 pub struct Outbox {
     pending: Mutex<Pending>,
@@ -28,6 +29,9 @@ struct Pending {
     waiting_since: Option<Instant>,
     audio: VecDeque<Vec<u8>>,
     control: VecDeque<Vec<u8>>,
+    /// The pieces of the transfer under way, and whether the last thing taken was one of them.
+    bulk: VecDeque<Vec<u8>>,
+    bulk_last: bool,
     closed: bool,
 }
 
@@ -77,6 +81,15 @@ impl Outbox {
         self.changed.notify_all();
     }
 
+    /// Starts a transfer: `header` goes out as a control message, then `pieces` in turns with video. What is left of
+    /// an earlier transfer is dropped, as it is out of date.
+    pub fn push_transfer(&self, header: Vec<u8>, pieces: impl IntoIterator<Item = Vec<u8>>) {
+        let mut pending = self.pending.lock().unwrap();
+        pending.control.push_back(header);
+        pending.bulk = pieces.into_iter().collect();
+        self.changed.notify_all();
+    }
+
     /// The next thing to send, waiting up to `patience` for one: control messages first, then sound, then video,
     /// unless `video` says that the way it takes has no room for it now.
     pub fn next(&self, patience: Duration, video: bool) -> Next {
@@ -84,6 +97,7 @@ impl Outbox {
             (pending.video.is_none() || !video)
                 && pending.audio.is_empty()
                 && pending.control.is_empty()
+                && pending.bulk.is_empty()
                 && !pending.closed
         };
         let (mut pending, _) = self.changed.wait_timeout_while(self.pending.lock().unwrap(), patience, idle).unwrap();
@@ -95,7 +109,13 @@ impl Outbox {
             return Next::Closed;
         } else if let Some(packet) = pending.audio.pop_front() {
             Next::Sound(packet)
+        } else if let Some(piece) =
+            (!(pending.bulk_last && video && pending.video.is_some())).then(|| pending.bulk.pop_front()).flatten()
+        {
+            pending.bulk_last = true;
+            Next::Send(piece)
         } else if let Some((piece, ready, frame)) = pending.video.take_if(|_| video) {
+            pending.bulk_last = false;
             Next::Video(piece, ready, frame)
         } else {
             return Next::Nothing;
@@ -169,5 +189,29 @@ mod tests {
         outbox.close();
         assert_eq!(outbox.next(Duration::from_secs(60), true), Next::Closed);
         assert!(!outbox.push_video(vec![4], None));
+    }
+
+    #[test]
+    fn a_transfer_takes_turns_with_video_and_a_newer_one_replaces_it() {
+        let outbox = Outbox::default();
+        outbox.push_transfer(vec![0], [vec![1], vec![2]]);
+        outbox.push_transfer(vec![10], [vec![11], vec![12], vec![13]]);
+        assert!(outbox.push_video(vec![20], None));
+        let mut sent = Vec::new();
+        loop {
+            match outbox.next(Duration::ZERO, true) {
+                Next::Send(bytes) => sent.push(bytes[0]),
+                Next::Video(bytes, _, _) => {
+                    sent.push(bytes[0]);
+                    assert!(outbox.push_video(vec![bytes[0] + 1], None));
+                }
+                _ => break,
+            }
+            if sent.len() == 8 {
+                break;
+            }
+        }
+        // Both headers, then pieces of the newer transfer only, never two in a row while video waits.
+        assert_eq!(sent, [0, 10, 11, 20, 12, 21, 13, 22]);
     }
 }

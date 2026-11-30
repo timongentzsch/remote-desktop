@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::audio::Sound;
 use crate::capture::{Output, Shared};
 use crate::outbox::{Next, Outbox};
+use crate::platform::clip::{self, Clip};
 use crate::platform::virtual_screen::VirtualScreen;
 use crate::platform::{self, Input, clipboard};
 use crate::quic::Link;
@@ -21,9 +22,11 @@ use crate::tls::Connection;
 use crate::{screen, ws};
 
 mod datagrams;
+mod incoming;
 mod login;
 
 use datagrams::{Datagrams, Need};
+use incoming::Incoming;
 use login::Login;
 
 /// How long a logged-in client may stay silent. Its page measures the round trip several times a second, and
@@ -151,12 +154,17 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>) {
             }
         }),
     ];
-    // Clipboard text goes both ways where the desktop allows it; the session works without.
+    // The clipboard goes both ways where the desktop allows it; the session works without. An image goes as a
+    // header, then in pieces that take turns with the picture.
     if let Some(inbox) = inbox.clone() {
         let (outbox, shared) = (outbox.clone(), shared.clone());
         threads.push(thread::spawn(move || {
-            let copied = Box::new(move |copied: String| {
-                outbox.push_control(text(&json!(["clipboard", copied])));
+            let copied = Box::new(move |copied: Clip| match copied {
+                Clip::Text(copied) => outbox.push_control(text(&json!(["clipboard", copied]))),
+                Clip::Image(png) => outbox.push_transfer(
+                    text(&json!(["clipboard", {"type": clip::PNG, "size": png.len()}])),
+                    incoming::pieces(ws::CLIPBOARD, &png).map(|piece| ws::frame(ws::BINARY, &piece)),
+                ),
             });
             if let Err(reason) = clipboard::run(&inbox, &shared, copied) {
                 warn!("the clipboard is not shared: {reason}");
@@ -191,10 +199,16 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>) {
         let moved = moved.clone();
         link.on_move(Box::new(move |count, x, y| moved(count, x.into(), y.into())));
     }
-    let mut held = HashSet::new();
+    let (mut held, mut pasted) = (HashSet::new(), Incoming::default());
     while let Ok(Some(message)) = ws::read(&mut &**connection) {
         if connection.take_reply_pending() {
             outbox.push_control(Vec::new());
+        }
+        if let Some((&ws::CLIPBOARD, piece)) = message.split_first() {
+            if let (Some(inbox), Some(png)) = (&inbox, pasted.add(piece)) {
+                inbox.put(Clip::Image(png));
+            }
+            continue;
         }
         let Ok(Value::Array(parts)) = serde_json::from_slice(&message) else { continue };
         let number = |index: usize| parts.get(index).and_then(Value::as_i64).unwrap_or(0);
@@ -234,11 +248,14 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>) {
                     outbox.push_control(message);
                 }
             }
-            Some("clipboard") => {
-                if let (Some(inbox), Some(text)) = (&inbox, parts.get(1).and_then(Value::as_str)) {
-                    inbox.put(text.to_string());
+            // Text, or the header of an image whose pieces follow.
+            Some("clipboard") => match (&inbox, parts.get(1)) {
+                (Some(inbox), Some(Value::String(text))) => inbox.put(Clip::Text(text.clone())),
+                (_, Some(header)) if header["type"] == clip::PNG => {
+                    pasted.begin(header["size"].as_u64().unwrap_or(0) as usize, clip::IMAGE_LIMIT)
                 }
-            }
+                _ => {}
+            },
             Some("decode") => shared.decode_micros.store(number(1).clamp(0, u32::MAX.into()) as u32, Ordering::Relaxed),
             // Echoed, with the time the client put into it, so that it can tell the round trip. It also carries
             // the round trip measured last and how many bytes have arrived, which the bitrate is set by.

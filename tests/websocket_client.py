@@ -31,8 +31,10 @@ class WebSocket:
         header, _, self.buffer = header.partition(b"\r\n\r\n")
         self.status = header.split(b"\r\n", 1)[0].decode()
 
-    def send(self, text):
-        data = text.encode()
+    def send(self, message):
+        """Sends a str as a text message, bytes as a binary one."""
+        binary = isinstance(message, bytes)
+        data = message if binary else message.encode()
         n = len(data)
         if n < 126:
             size = bytes([0x80 | n])
@@ -41,7 +43,7 @@ class WebSocket:
         else:
             size = b"\xff" + n.to_bytes(8, "big")
         mask = os.urandom(4)
-        self.socket.sendall(b"\x81" + size + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+        self.socket.sendall((b"\x82" if binary else b"\x81") + size + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
 
     def _pop(self):
         buf = self.buffer

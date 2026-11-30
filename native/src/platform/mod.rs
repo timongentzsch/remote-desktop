@@ -3,6 +3,7 @@
 //! macOS and Windows. The rest of the host (the server and sessions, the bitrate, QUIC, the stream and its
 //! encoders, and the client) is the same everywhere. What Linux and macOS do alike is in unix/.
 
+pub mod clip;
 pub mod tcp;
 #[cfg(unix)]
 mod unix;
@@ -80,7 +81,7 @@ mod display {
 pub use os::input::Input;
 
 // What the session sends along: the desktop's sound, 48 kHz stereo samples that `record_sound(shared, sound)`
-// hands to the encoder (audio.rs), and clipboard text both ways (`clipboard::{Inbox, run}`).
+// hands to the encoder (audio.rs), and the clipboard both ways (`clipboard::{Inbox, run}`, clip.rs).
 pub use os::audio::run as record_sound;
 pub use os::clipboard;
 

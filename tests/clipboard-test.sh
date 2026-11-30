@@ -20,5 +20,11 @@ exec dbus-run-session -- sh -c '
   echo "desktop clipboard after the client copied (read before the desktop copy): see below"
   python3 wsclient.py "{\"password\":\"\"}" 2 /tmp/out.flv "[\"clipboard\", \"second text from the client\", 0]" | grep "clipboard"
   echo "desktop clipboard now: $(wl-paste -n 2>/dev/null | head -c 100)"
+  # An image each way, too large for one message: the client copies one, then the desktop another.
+  python3 noise-png.py 400 300 /tmp/to-host.png; python3 noise-png.py 300 300 /tmp/on-desktop.png
+  (sleep 3; echo "pasted image on the desktop after the client copied: $(wl-paste --type image/png | sha256sum | cut -c1-12)"
+   wl-copy --type image/png </tmp/on-desktop.png) &
+  IMAGE=/tmp/to-host.png python3 wsclient.py "{\"password\":\"\"}" 6 /tmp/out.flv | grep "clipboard image"; wait $!
+  echo "images expected: to the host $(sha256sum </tmp/to-host.png | cut -c1-12), from it $(sha256sum </tmp/on-desktop.png | cut -c1-12)"
   cat /tmp/host.log | cut -c1-160
 '

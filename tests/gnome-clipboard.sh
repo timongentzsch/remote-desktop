@@ -19,6 +19,12 @@ exec dbus-run-session -- sh -c '
   (sleep 2; echo "pasted on the desktop after the client copied: $(paste)"; sleep 1; printf "copied on the desktop: äöü" | xclip -selection clipboard -i) &
   python3 wsclient.py "{\"password\":\"\"}" 6 /tmp/a.flv "[\"clipboard\", \"from the client: grüße 123\", 0]" | grep "clipboard"; wait $!
   echo "pasted on the desktop after the session: $(paste)"
+  # An image each way, too large for one message: the client copies one, then the desktop another.
+  python3 noise-png.py 400 300 /tmp/to-host.png; python3 noise-png.py 300 300 /tmp/on-desktop.png
+  (sleep 3; echo "pasted image on the desktop after the client copied: $(timeout 3 xclip -selection clipboard -o -t image/png | sha256sum | cut -c1-12)"
+   xclip -selection clipboard -t image/png -i /tmp/on-desktop.png) &
+  IMAGE=/tmp/to-host.png python3 wsclient.py "{\"password\":\"\"}" 6 /tmp/a.flv | grep "clipboard image"; wait $!
+  echo "images expected: to the host $(sha256sum </tmp/to-host.png | cut -c1-12), from it $(sha256sum </tmp/on-desktop.png | cut -c1-12)"
   sort /tmp/host.log | uniq -c | cut -c1-170
   grep -i "remote\|clipboard\|selection" /tmp/compositor.log | tail -3 | cut -c1-160
 '
