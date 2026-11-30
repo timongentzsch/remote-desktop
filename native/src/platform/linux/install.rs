@@ -9,6 +9,7 @@ use std::process::Command;
 
 use crate::install::{run, run_quietly, write};
 use crate::platform::linux::firewall;
+use crate::platform::linux::kwin::PROTOCOL;
 use crate::{NAME, fail, port, update};
 
 pub const BINARY: &str = "/usr/local/bin/remote-desktop";
@@ -132,7 +133,7 @@ Type=Application
 Name=Remote Desktop
 Exec={BINARY} serve
 NoDisplay=true
-X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1
+X-KDE-Wayland-Interfaces={PROTOCOL}
 "
     )
 }

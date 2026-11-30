@@ -1,16 +1,14 @@
 //! Displays that went to sleep: capture gets no frames from one, and a key press wakes it.
 
 use std::fs;
-use std::thread;
+
 use std::time::Duration;
 
 use super::input::{Input, KEY_LEFTSHIFT};
 
-/// The kernel's displays, whose power state says whether one sleeps, and how long one may take to wake and how
-/// often that is looked at.
+/// The kernel's displays, whose power state says whether one sleeps, and how long one may take to wake.
 const DISPLAYS: &str = "/sys/class/drm";
 const WAKING: Duration = Duration::from_secs(3);
-const WAKE_LOOK: Duration = Duration::from_millis(100);
 
 /// Whether the displays sleep, by the kernel's word for each connector, its status and its power state: some
 /// are connected and none of those is on. One that is off beside one that is on, as a laptop's own under a
@@ -31,12 +29,7 @@ pub fn wake_displays(input: &Input) {
     if asleep() {
         input.key(KEY_LEFTSHIFT, true);
         input.key(KEY_LEFTSHIFT, false);
-        for _ in 0..WAKING.as_millis() / WAKE_LOOK.as_millis() {
-            if !asleep() {
-                break;
-            }
-            thread::sleep(WAKE_LOOK);
-        }
+        super::wait_for(WAKING, || !asleep());
     }
 }
 

@@ -20,6 +20,7 @@ use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop, ev
 /// An extra type on what this side puts on the clipboard. The compositor announces every clipboard change,
 /// this side's own too; the mark tells those apart, so that they are not read back and sent to the client.
 const OWN: &str = "application/x-remote-desktop-own";
+
 pub fn run(inbox: &Inbox, shared: &Shared, copied: Copied) -> Result<(), String> {
     let (connection, globals, mut events) = compositor::connect::<Clipboard>()?;
     let queue = events.handle();
@@ -139,7 +140,8 @@ impl Dispatch<Source, ()> for Clipboard {
                     std::thread::spawn(move || drop(File::from(fd).write_all(&content(&clip, &mime_type))));
                 }
             }
-            // Something else was copied on the desktop, so our text is no longer the clipboard's.
+            // Something else was copied on the desktop, so what this side copied is no longer the
+            // clipboard's.
             source::Event::Cancelled => {
                 if current.is_some() {
                     state.own = None;

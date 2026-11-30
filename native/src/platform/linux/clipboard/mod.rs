@@ -26,7 +26,7 @@ const STALL: Duration = Duration::from_secs(1);
 const CHUNK: usize = 1 << 16;
 /// How often the clipboard thread looks whether the session has ended, between the desktop's events.
 pub const LOOK: Duration = Duration::from_millis(250);
-/// The names text goes by on a Wayland clipboard, most precise first.
+/// The names text goes by on a clipboard, Wayland's or X11's, most precise first.
 const TEXT_TYPES: [&str; 4] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING"];
 /// Files as file managers copy them: a list of their URIs, and GNOME's own form of it, which says "copy" first
 /// and is what GTK's file manager pastes from.

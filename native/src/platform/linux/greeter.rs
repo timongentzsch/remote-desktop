@@ -190,12 +190,7 @@ pub fn await_desktop() {
     }
     // logind lets the user of the session that a seat shows create input devices, a moment after it shows it.
     let device = CString::new(input::DEVICE).unwrap_or_default();
-    for _ in 0..LOOKS {
-        if unsafe { libc::access(device.as_ptr(), libc::W_OK) } == 0 {
-            break;
-        }
-        thread::sleep(LOOK);
-    }
+    super::wait_for(LOOK * LOOKS, || unsafe { libc::access(device.as_ptr(), libc::W_OK) } == 0);
     let desktop: Desktop = OF_THE_USER
         .iter()
         .chain(&OF_THE_SESSION)

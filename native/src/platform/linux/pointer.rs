@@ -10,11 +10,12 @@ use std::sync::{Mutex, Once};
 use std::thread;
 use std::time::Duration;
 
-use super::hyprland;
+use super::{Note, hyprland};
 
 /// How many sessions want the pointer hidden now; it shows again when the last one ends.
 static HIDING: Mutex<u32> = Mutex::new(0);
-const MARKER: &str = "remote-desktop-pointer";
+/// Notes that the pointer is hidden.
+const NOTE: Note = Note("remote-desktop-pointer");
 const SWITCH: &str = "cursor:invisible";
 /// How often the switch is looked at while the pointer is to be hidden.
 const LOOK: Duration = Duration::from_secs(1);
@@ -32,7 +33,7 @@ pub fn hide() -> Option<HiddenPointer> {
         hyprland::keep_settings();
         static LOOKED_AFTER: Once = Once::new();
         LOOKED_AFTER.call_once(|| drop(thread::spawn(look_after)));
-        let _ = std::fs::write(hyprland::marker(MARKER), "");
+        let _ = NOTE.write("");
         if let Err(error) = set_invisible(true) {
             warn!("the desktop's pointer stays in the picture: {error}");
             return None;
@@ -76,7 +77,7 @@ fn look_after() {
 
 /// Shows the pointer again if a host ended with it hidden, as one that crashed would.
 pub fn restore_leftover() {
-    if hyprland::marker(MARKER).exists() && hyprland::running() {
+    if NOTE.read().is_some() && hyprland::running() {
         show();
     }
 }
@@ -85,7 +86,7 @@ fn show() {
     if let Err(error) = set_invisible(false) {
         warn!("could not show the desktop's pointer again: {error}");
     }
-    let _ = std::fs::remove_file(hyprland::marker(MARKER));
+    NOTE.remove();
 }
 
 fn set_invisible(invisible: bool) -> Result<(), String> {

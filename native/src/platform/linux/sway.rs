@@ -1,6 +1,7 @@
 //! Sway, through `swaymsg`. Its socket is in `SWAYSOCK` where the host was started from the desktop, and else
 //! in the login session's runtime directory, as a host started by systemd finds it.
 
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -20,8 +21,10 @@ fn socket() -> Option<PathBuf> {
     Some(newest.path())
 }
 
+/// Whether Sway answers on its socket: one left behind by a Sway that ended, or named in an environment taken
+/// over from another desktop, does not.
 pub fn running() -> bool {
-    socket().is_some()
+    socket().is_some_and(|socket| UnixStream::connect(socket).is_ok())
 }
 
 /// Runs a command, which Sway answers with a list of results that each say whether it succeeded.

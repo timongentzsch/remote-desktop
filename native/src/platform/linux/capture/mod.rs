@@ -1,5 +1,6 @@
 //! Screen capture on Linux. Desktops hand out the screen's picture in different ways. Each way is a module here
-//! with one function, `run`, which feeds pictures to a `Stream` for as long as the stream wants them.
+//! whose `run` feeds pictures to a `Stream` for as long as the stream wants them; PipeWire's (pipewire.rs) is
+//! shared by GNOME and KDE, and memory.rs is the memory Wayland and X11 copy pictures into.
 
 mod kwin;
 mod memory;
@@ -21,10 +22,9 @@ pub fn run(settings: Settings, shared: Arc<Shared>, sink: Sink) -> Result<(), St
         return x11::run(stream);
     }
     let offered = compositor::protocols()?;
-    let offers = |protocol: &str| offered.iter().any(|name| name == protocol);
     if wayland::offered(&offered) {
         wayland::run(stream)
-    } else if offers(kwin::PROTOCOL) {
+    } else if offered.iter().any(|name| name == super::kwin::PROTOCOL) {
         kwin::run(stream)
     } else {
         // GNOME's compositor has no Wayland protocol for this; it is asked over D-Bus.

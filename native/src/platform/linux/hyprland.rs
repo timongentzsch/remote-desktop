@@ -4,7 +4,6 @@
 
 use std::io::{BufRead, BufReader};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Once;
 use std::thread;
@@ -32,7 +31,10 @@ pub fn keep_settings() {
 
 /// Reads Hyprland's events, one a line, for as long as it runs.
 fn listen() -> std::io::Result<()> {
-    let socket = marker("hypr").join(std::env::var_os(SIGNATURE).unwrap_or_default()).join(".socket2.sock");
+    let socket = super::runtime_directory()
+        .join("hypr")
+        .join(std::env::var_os(SIGNATURE).unwrap_or_default())
+        .join(".socket2.sock");
     for event in BufReader::new(UnixStream::connect(socket)?).lines() {
         if event?.starts_with(RELOADED) {
             super::set_again();
@@ -71,11 +73,4 @@ pub fn hyprctl(arguments: &[&str]) -> Result<(), String> {
     } else {
         Err(format!("hyprctl {}: {reply}", arguments.join(" ")))
     }
-}
-
-/// Where the host notes what it has changed in the desktop, so that one that ended without undoing it, as one
-/// that crashed would, undoes it at its next start: in the login session's runtime directory, where Hyprland
-/// has its sockets too.
-pub fn marker(name: &str) -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from).join(name)
 }

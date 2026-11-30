@@ -13,6 +13,7 @@ pub mod greeter;
 mod hyprland;
 pub mod input;
 pub mod install;
+mod kwin;
 pub mod pointer;
 mod sway;
 mod typing;
@@ -22,7 +23,14 @@ mod xserver;
 pub use super::unix::{fd, hostname, serve_quietly, without_echo, write_private};
 pub use install::{data_directory, downloads};
 
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
 use crate::screen::Screen;
+
+/// How often a `wait_for` looks.
+const POLL: Duration = Duration::from_millis(50);
 
 /// Undoes what a host that ended without undoing it, as one that crashed would, left changed in the desktop.
 pub fn restore_leftovers() {
@@ -34,6 +42,45 @@ pub fn restore_leftovers() {
 fn set_again() {
     virtual_screen::set_again();
     pointer::hide_again();
+}
+
+/// The login session's runtime directory, where Hyprland and Sway keep their sockets.
+fn runtime_directory() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from)
+}
+
+/// What the host notes it has changed in the desktop, in a file of this name in the runtime directory, so that a
+/// host that ended without undoing it, as one that crashed would, undoes it at its next start.
+pub struct Note(pub &'static str);
+
+impl Note {
+    pub fn write(&self, contents: &str) -> Result<(), String> {
+        std::fs::write(self.path(), contents).map_err(|error| format!("cannot note what was changed: {error}"))
+    }
+
+    pub fn read(&self) -> Option<String> {
+        std::fs::read_to_string(self.path()).ok()
+    }
+
+    pub fn remove(&self) {
+        let _ = std::fs::remove_file(self.path());
+    }
+
+    fn path(&self) -> PathBuf {
+        runtime_directory().join(self.0)
+    }
+}
+
+/// Whether `done` came true within `limit`, asking it every `POLL`.
+pub fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let began = Instant::now();
+    while !done() {
+        if began.elapsed() > limit {
+            return false;
+        }
+        thread::sleep(POLL);
+    }
+    true
 }
 
 /// The desktop's screens, as its compositor or X server tells them.

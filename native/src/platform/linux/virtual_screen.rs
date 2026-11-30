@@ -1,8 +1,8 @@
-//! A screen of the size of the client's window, for a client that asked to match its device. Hyprland and Sway
-//! make a headless output for it and switch the machine's own screens off meanwhile (headless.rs, sway.rs), and
-//! so does KDE with a virtual output (kwin.rs); GNOME makes a virtual monitor for the capture that asks for it
-//! (gnome.rs); an X server gives its screen a mode of that size (mode.rs). The machine's screens are as they were when the
-//! client goes. Elsewhere the session shows one of the machine's screens as usual.
+//! A screen of the size of the client's window, for a client that asked to match its device, while the machine's
+//! own screens are switched off: a headless output on Hyprland and Sway (headless.rs, sway.rs), a virtual output
+//! on KDE (kwin.rs), a virtual monitor that GNOME makes for the capture that asks for it (gnome.rs), and on an X
+//! server a mode of that size for its screen (mode.rs). The machine's screens are as they were when the client
+//! goes. Elsewhere the session shows one of the machine's screens as usual.
 
 mod gnome;
 mod headless;
@@ -11,18 +11,16 @@ mod mode;
 mod sway;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use super::{compositor, display_config, hyprland, sway as sway_ipc};
-use crate::screen::Window;
+use super::{compositor, display_config, hyprland, kwin as kde, sway as sway_ipc, wait_for};
+use crate::screen::{self, Window};
 
 /// How long a session that ends may take to give the screen back to the next, as when the client reconnects
 /// with other settings.
 const HANDOVER: Duration = Duration::from_secs(5);
-const POLL: Duration = Duration::from_millis(50);
-/// The protocol by which KDE announces it can cast, and so make, an output (see capture/kwin.rs).
-const KDE: &str = "zkde_screencast_unstable_v1";
+/// How long the desktop may take to show the made screen alone.
+const APPEARING: Duration = Duration::from_secs(3);
 /// One client at a time has the machine's screens changed for it.
 static IN_USE: AtomicBool = AtomicBool::new(false);
 
@@ -83,24 +81,19 @@ impl VirtualScreen {
 
     /// Makes the screen for `window` at `fps` frames a second.
     pub fn create(window: Window, fps: u32, _screen: Option<&str>) -> Result<Self, String> {
-        let (hyprland, sway) = (hyprland::running(), sway_ipc::running());
-        let kde =
-            !hyprland && !sway && compositor::protocols().is_ok_and(|offered| offered.iter().any(|name| name == KDE));
-        let gnome = !hyprland && !sway && !kde && compositor::available() && display_config::current().is_ok();
-        if !hyprland && !sway && !kde && !gnome && compositor::available() {
-            return Err("this desktop cannot make a screen of the client's size".into());
-        }
         let turn = Turn::take()?;
-        let made = if hyprland {
+        let made = if hyprland::running() {
             Made::Headless(headless::Output::create(window, fps)?)
-        } else if sway {
+        } else if sway_ipc::running() {
             Made::Sway(sway::Output::create(window, fps)?)
-        } else if kde {
+        } else if kde::offered() {
             Made::Kwin(kwin::Output::create(window, fps)?)
-        } else if gnome {
+        } else if !compositor::available() {
+            Made::Mode(Box::new(mode::Fitted::create(window, fps)?))
+        } else if display_config::current().is_ok() {
             Made::Gnome(gnome::Output::create(window)?)
         } else {
-            Made::Mode(Box::new(mode::Fitted::create(window, fps)?))
+            return Err("this desktop cannot make a screen of the client's size".into());
         };
         Ok(Self { made, _turn: turn })
     }
@@ -126,21 +119,22 @@ pub fn set_again() {
 pub fn restore_leftover() {
     headless::restore_leftover();
     sway::restore_leftover();
-    kwin::restore_leftover();
-    gnome::restore_leftover();
+    kwin::restore();
+    gnome::restore();
     if !compositor::available() {
         mode::restore_leftover();
     }
 }
 
-/// Whether `done` came true within `limit`, asking it every `POLL`.
-fn wait_for(limit: Duration, done: impl Fn() -> bool) -> bool {
-    let began = Instant::now();
-    while !done() {
-        if began.elapsed() > limit {
-            return false;
-        }
-        thread::sleep(POLL);
-    }
-    true
+/// Waits until the desktop lists the screen `name` as its only one, at the top left, and of `size` where given:
+/// the session places the pointer by the screens listed once the screen is made.
+fn shown_alone(name: &str, size: Option<(i32, i32)>) -> Result<(), String> {
+    let alone = wait_for(APPEARING, || {
+        let screens = screen::list();
+        screens.len() == 1
+            && screens[0].name == name
+            && (screens[0].x, screens[0].y) == (0, 0)
+            && size.is_none_or(|size| (screens[0].width, screens[0].height) == size)
+    });
+    if alone { Ok(()) } else { Err("the machine's own screens did not go off".into()) }
 }

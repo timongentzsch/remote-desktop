@@ -8,11 +8,14 @@ use std::time::Duration;
 use super::pipewire;
 use crate::platform::linux::display_config::{self, Area, Arrangement};
 use crate::platform::linux::gnome::{self, Service};
+use crate::platform::linux::wait_for;
 use crate::screen::{self, Layout, Window};
 use crate::stream::Stream;
 
 /// How long GNOME may take to start the screen cast it was asked for.
 const STARTING: Duration = Duration::from_secs(5);
+/// How long Mutter may take to make the virtual monitor once the stream is open.
+const APPEARING: Duration = Duration::from_secs(5);
 
 const SERVICE: &str = "org.gnome.Mutter.ScreenCast";
 const SESSION: &str = "org.gnome.Mutter.ScreenCast.Session";
@@ -70,28 +73,21 @@ pub fn run(stream: Stream) -> Result<(), String> {
     pipewire::run(node, stream, "GNOME")
 }
 
-/// How long Mutter may take to make the virtual monitor once the stream is open.
-const APPEARING: Duration = Duration::from_secs(5);
-const LOOK: Duration = Duration::from_millis(100);
-
 /// Waits for the virtual monitor, the one not among those `before`, then makes it the only one, at the scale
 /// nearest the client's window that Mutter allows, and has the session place its pointer anew.
 fn alone(window: Window, before: &Arrangement, screens: &Arc<Layout>) -> Result<(), String> {
-    let began = std::time::Instant::now();
-    let (now, made) = loop {
-        let now = display_config::current()?;
-        let new = now
-            .monitors
-            .iter()
-            .position(|monitor| before.monitors.iter().all(|old| old.connector != monitor.connector));
-        if let Some(new) = new {
-            break (now, new);
-        }
-        if began.elapsed() > APPEARING {
-            return Err("GNOME made no virtual screen".into());
-        }
-        std::thread::sleep(LOOK);
-    };
+    let mut found = None;
+    wait_for(APPEARING, || {
+        found = display_config::current().ok().and_then(|now| {
+            let new = now
+                .monitors
+                .iter()
+                .position(|monitor| before.monitors.iter().all(|old| old.connector != monitor.connector))?;
+            Some((now, new))
+        });
+        found.is_some()
+    });
+    let (now, made) = found.ok_or("GNOME made no virtual screen")?;
     let monitor = &now.monitors[made];
     let mode = monitor.current.clone().ok_or("the virtual screen has no mode")?;
     let scales = monitor.modes.iter().find(|(id, _)| *id == mode).map(|(_, scales)| scales.as_slice()).unwrap_or(&[]);

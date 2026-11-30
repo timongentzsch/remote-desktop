@@ -35,7 +35,8 @@ pub fn run(inbox: &Inbox, shared: &Shared, mut copied: Copied) -> Result<(), Str
     while !shared.stop.load(Ordering::Relaxed) {
         if let Some(signal) = mutter.signal(LOOK)? {
             match signal.dynheader.member.as_deref() {
-                // Something was copied on the desktop: fetch it if it is text or an image, and not this side's own.
+                // Something was copied on the desktop: fetch it if it is text, an image or files,
+                // and not this side's own.
                 Some("SelectionOwnerChanged") => {
                     let change = signal.body.parser().get::<HashMap<String, Variant>>().map_err(unreadable)?;
                     let ours = change.get("session-is-owner").and_then(|ours| ours.get::<bool>().ok()).unwrap_or(false);
