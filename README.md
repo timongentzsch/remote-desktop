@@ -16,12 +16,13 @@ Your running Linux desktop, Mac or Windows PC in a browser tab. One binary on th
 - **Complete:** sound (Opus), clipboard text and images, files both ways (dropped on the page into the host's
   Downloads and onto its clipboard; copied on the host, offered for download), keyboard with system shortcuts, a
   pointer drawn by the client, choice of screen, the login screen. No configuration.
-- **Direct:** browser to host over TLS. No account, no relay, no vendor's server.
+- **Direct:** browser to host over TLS, inside your tailnet. No account or server of ours; your own devices
+  log in by who they are, and no other network sees the host.
 
 ## What it is not
 
-- **Not a way around routers.** The client has to reach the host: over Tailscale, which it is made for, on
-  the same network, or through a port you open.
+- **Not without Tailscale.** Host and client are on the same tailnet; the host opens no port to anything
+  else.
 - **Not a game streamer.** No gamepads, no HDR.
 - **Not a session of its own.** It shows the machine's own screen, login screen included. The size Client
   gives it a screen of the browser window's size while connected, the machine's own switched off meanwhile: a
@@ -54,12 +55,9 @@ WebTransport for video over UDP.
 
 ## Install
 
-With Tailscale, the preferred way: a certificate browsers trust, reachable wherever the tailnet reaches,
-nobody else answered. In a terminal of the desktop session to control:
-
-    curl -fsSL https://github.com/timongentzsch/remote-desktop/releases/latest/download/install.sh | sh -s -- --tailscale
-
-Without it, with a certificate each client has to trust once:
+It needs Tailscale on the host, logged in, with its `tailscale` command (on a Mac the Tailscale app installs
+it from its settings), and HTTPS certificates enabled for the tailnet in Tailscale's admin console, under DNS.
+In a terminal of the desktop session to control:
 
     curl -fsSL https://github.com/timongentzsch/remote-desktop/releases/latest/download/install.sh | sh
 
@@ -69,14 +67,14 @@ On Windows, in a terminal, with the same options:
     .\remote-desktop-x86_64-windows.exe install
 
 The script says which system it found and what the install will ask for, downloads the binary and runs
-`remote-desktop install`. That asks for a password for the web page (Enter for none), on a Mac guides through
+`remote-desktop install`. That asks for a password for others on your tailnet (Enter for none: only your own
+devices), on a Mac guides through
 its two permissions one at a time, and ends with the status that `remote-desktop` alone shows: installed,
 running, address, what the host may do, updates. Run again, it repairs what is missing.
 
 | Option | |
 |---|---|
-| `--tailscale` | Certificate from Tailscale; only devices on the tailnet are answered (see [Certificates](#certificates)). |
-| `--no-password` | No password, without asking. With `--tailscale`, only your own devices get in (see [Certificates](#certificates)). |
+| `--no-password` | No password for others on the tailnet, without asking: only your own devices get in (see [Certificates](#certificates)). |
 | `--port=N` | Another port than 443, where that is taken. Kept by later installs; the address ends in `:N`. |
 | `--auto-update` | Newer versions install themselves (see [Updates](#updates)). Kept by later installs. Linux with systemd, and Windows. |
 
@@ -88,7 +86,7 @@ What it sets up:
 | Started by | systemd user service, or the desktop's autostart | LaunchAgent | Run key, at logon |
 | Password, certificate | `~/.config/remote-desktop/` | `~/Library/Application Support/remote-desktop/` | `%LOCALAPPDATA%\remote-desktop\` |
 | Log | journal | `~/Library/Logs/remote-desktop.log` | with the password |
-| Besides | udev rule for `/dev/uinput`; port in ufw or firewalld, TCP and UDP; system service for the login screen; with `--auto-update`, a path unit and a service that replace the binary as root | Screen & System Audio Recording and Accessibility, which the install guides through, again after each new version | firewall rule, with an administrator's consent |
+| Besides | udev rule for `/dev/uinput`; port for the tailnet in ufw or firewalld, TCP and UDP; system service for the login screen; with `--auto-update`, a path unit and a service that replace the binary as root | Screen & System Audio Recording and Accessibility, which the install guides through, again after each new version | firewall rule for the tailnet, with an administrator's consent |
 
 Where the system keeps the host from something, its page says so: a Mac that was not allowed to record the
 screen or to control, a Linux host without `/dev/uinput`, on Windows a window in front that runs as
@@ -103,14 +101,15 @@ port to the user's host, and the page reconnects by itself. Seen working with SD
 graphical login: without, let the display manager log the user in and lock the session at once.
 
     remote-desktop                 how the host is: installed, running, address, permissions, updates
-    remote-desktop install         set it up, or repair it, guided through what the system asks to allow
+    remote-desktop install         set it up on Tailscale, or repair it, guided through what the system asks to allow
     remote-desktop update          install the newest release, if it is newer
-    remote-desktop password        set the password for the web page (Enter for none; --none without asking)
-    remote-desktop certificate     make a new certificate (--tailscale: take Tailscale's)
+    remote-desktop password        set the password for others on the tailnet (Enter for none; --none without asking)
+    remote-desktop certificate     take Tailscale's certificate again, for a changed machine or tailnet name
     remote-desktop uninstall       remove what install set up
 
 A changed password or certificate is taken up at once: the host starts again, after asking where someone is
-connected. `remote-desktop serve ADDRESS` runs a host by hand on another address.
+connected. `remote-desktop serve ADDRESS` runs a host by hand on another address; without Tailscale's
+certificate, as in tests, it makes one of its own that clients have to trust.
 
 ## Updates
 
@@ -137,20 +136,18 @@ themselves back: install over those by hand, as at first.
 
 The host always serves HTTPS: browsers decode video and capture the keyboard on secure pages only.
 
-**Tailscale (preferred).** `install --tailscale`, on a tailnet with HTTPS certificates enabled. Browsers trust
-the certificate, it renews itself, and the address is `https://<machine>.<tailnet>.ts.net`. Headscale issues
-such certificates from 0.30 on, with `dns.certificates` and a DNS challenge provider. The host then listens
+The certificate is Tailscale's, taken by `install` on a tailnet with HTTPS certificates enabled. Browsers trust
+it, it renews itself, and the address is `https://<machine>.<tailnet>.ts.net`. Headscale issues such
+certificates from 0.30 on, with `dns.certificates` and a DNS challenge provider. The host listens
 on its tailnet address and on the machine itself only, so no other network sees the port, and it answers
 Tailscale's addresses only (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`); what a subnet router forwards does not
 count. Your own devices, those of the Tailscale user the host's machine is logged in as, need no password.
 Everyone else needs the password, and a host without one lets only your devices in. Tagged devices are
 nobody's.
 
-**Self-signed.** What `install` makes otherwise: valid for 820 days, for the hostname and addresses the
-machine had. Each client trusts it once; on a Mac:
-
-    scp user@host:.config/remote-desktop/certificate.pem remote-desktop.pem
-    security add-trusted-cert -r trustRoot -p ssl -k ~/Library/Keychains/login.keychain-db remote-desktop.pem
+Versions up to 0.14 could also install with a certificate of their own, for everyone who reached the port.
+Such a host keeps working after an update, and its status says so; `remote-desktop install` moves it onto
+Tailscale and closes the port to everyone else.
 
 There is no relay and no router traversal. Where Tailscale relays two devices instead of connecting them
 directly, that shows as delay: `tailscale ping <machine>` says which it is.
@@ -161,16 +158,16 @@ Whoever logs in controls the desktop session: treat the address and password lik
 
 - TLS throughout, QUIC for the video. The UDP port carries nothing without a token that only a logged-in
   session's page has.
-- After a wrong password no login is accepted for a second, on any connection. Use a long password where
-  untrusted networks reach the port, or Tailscale.
+- Your own devices log in by who they are on the tailnet. Others need the password; after a wrong one no login
+  is accepted for a second, on any connection. With `password --none`, only your own devices get in.
 - The page keeps the password in the browser's local storage after a successful login.
-- With `password --none`, whoever reaches the port controls the desktop. Other web sites cannot do so through
-  a visitor's browser: the host accepts connections from its own page only.
+- Other web sites cannot control the desktop through a visitor's browser: the host accepts connections from its
+  own page only.
 - The udev rule lets every program of the user at the machine create input devices.
 - The login-screen service answers before anyone has logged in, behind the same password. It is root until it
   has read the password and the certificate, then the display manager's user.
   `sudo systemctl disable --now remote-desktop-login` switches it off.
-- The host listens on all interfaces unless started with `serve ADDRESS`.
+- The host listens on its tailnet address and on the machine itself only; `serve ADDRESS` listens where told.
 - With `--auto-update`, whoever can publish a release of this repository decides what runs on the host, on
   Linux also as root at the login screen.
 

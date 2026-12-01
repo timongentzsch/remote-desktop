@@ -1,12 +1,11 @@
 #!/bin/sh
-# Installs the remote desktop host for the desktop session this runs in, in one line:
+# Installs the remote desktop host for the desktop session this runs in, on Tailscale, in one line:
 #
 #     curl -fsSL https://github.com/timongentzsch/remote-desktop/releases/latest/download/install.sh | sh
 #
 # Options follow `sh -s --` and go to `remote-desktop install`:
 #
-#     --tailscale     a certificate from Tailscale, and only devices on the tailnet are answered
-#     --no-password   no login password (with --tailscale: anyone on the tailnet who may reach this machine)
+#     --no-password   no password for others on the tailnet: only your own devices get in
 #     --port=PORT     another port than HTTPS's own, 443, where that one is taken
 #     --auto-update   newer versions install themselves
 #
@@ -60,9 +59,7 @@ case $(uname -s) in
     MINGW* | MSYS* | CYGWIN*) fail "on Windows, $windows" ;;
     *) fail "there is no build for $(uname -s), only Linux, macOS and Windows" ;;
 esac
-case " $* " in
-    *" --tailscale "*) command -v tailscale >/dev/null || fail "--tailscale needs Tailscale's command, tailscale, on this machine and in the PATH: https://tailscale.com/download" ;;
-esac
+command -v tailscale >/dev/null || fail "the host runs on Tailscale, and its command, tailscale, is not on this machine or not in the PATH: https://tailscale.com/download"
 
 # Where the program is downloaded to and run from once. Some systems run nothing from their temporary folder.
 directory=$(mktemp -d)

@@ -92,7 +92,7 @@ fn listens_on(pid: u32, port: u16) -> bool {
 
 /// Copies this binary into place (through sudo), unless it is the one there, and starts the host as the user's
 /// LaunchAgent.
-pub fn start(_tailnet_only: bool) {
+pub fn start() {
     let this = std::env::current_exe().unwrap_or_else(|error| fail(&format!("cannot locate this program: {error}")));
     if this != std::path::Path::new(BINARY) {
         run("sudo", &["mkdir", "-p", "/usr/local/bin"]);
@@ -163,7 +163,7 @@ pub fn stop() {
 }
 
 /// The host itself answers only the tailnet where the certificate is Tailscale's: there is no firewall to follow.
-pub fn follow_certificate(_tailnet_only: bool) {}
+pub fn follow_certificate() {}
 
 /// Tailscale on a Mac lets its user have certificates.
 pub fn allow_tailscale() {}

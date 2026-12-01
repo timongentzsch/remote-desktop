@@ -1,0 +1,20 @@
+#!/bin/sh
+# A stand-in for Tailscale's command in the install tests, whose containers are on no tailnet: the tailnet allows
+# HTTPS certificates, this machine is host.example.ts.net, its tailnet address is the container's own, and every
+# device on it is the same user's. `cert` makes a certificate for the name with openssl. The tests copy it to
+# /fake/tailscale.
+name=host.example.ts.net
+case $1 in
+    status) echo "{\"Self\": {\"DNSName\": \"$name.\", \"UserID\": 1}, \"CertDomains\": [\"$name\"]}" ;;
+    whois) echo '{"Node": {"User": 1}, "UserProfile": {"ID": 1}}' ;;
+    ip) hostname -i | cut -d' ' -f1 ;;
+    set) ;;
+    cert)
+        shift
+        while [ $# -gt 1 ]; do
+            case $1 in --cert-file) cert=$2; shift 2 ;; --key-file) key=$2; shift 2 ;; *) shift ;; esac
+        done
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 -subj "/CN=$1" \
+            -addext "subjectAltName=DNS:$1,DNS:localhost,IP:127.0.0.1" -keyout "$key" -out "$cert" 2>/dev/null ;;
+    *) echo "tailscale stand-in: $1 is not stood in for" >&2; exit 1 ;;
+esac

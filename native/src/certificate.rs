@@ -58,11 +58,12 @@ fn tailnet_name(status: &[u8]) -> Result<String, String> {
 
 /// Switches to a certificate issued through Tailscale, which browsers trust without any setup.
 pub fn use_tailscale() -> Result<(), String> {
-    let status = Command::new("tailscale")
-        .args(["status", "--json"])
-        .output()
-        .map_err(|error| format!("cannot run tailscale: {error}"))?;
+    let status = Command::new("tailscale").args(["status", "--json"]).output().map_err(|error| {
+        format!("the host runs on Tailscale, and its command tailscale cannot be run ({error}): https://tailscale.com/download")
+    })?;
     let name = tailnet_name(&status.stdout)?;
+    // A first install asks before it has written anything else into the folder.
+    std::fs::create_dir_all(data_directory()).map_err(|error| error.to_string())?;
     fetch_tailscale_certificate(&name)?;
     std::fs::write(tailscale_marker(), &name).map_err(|error| error.to_string())
 }

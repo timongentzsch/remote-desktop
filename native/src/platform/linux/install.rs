@@ -277,7 +277,7 @@ fn stop_host() {
 
 /// Copies this binary into place, grants access to uinput (both through sudo) and starts the host: as a
 /// service of the user's systemd, or without one now and through the desktop's autostart at each login.
-pub fn start(tailnet_only: bool) {
+pub fn start() {
     let this = std::env::current_exe().unwrap_or_else(|error| fail(&format!("cannot locate this program: {error}")));
     if this != std::path::Path::new(BINARY) {
         run("sudo", &["install", "-Dm755", &this.to_string_lossy(), BINARY]);
@@ -294,7 +294,7 @@ pub fn start(tailnet_only: bool) {
             &format!("{rule} && modprobe uinput && udevadm control --reload && udevadm trigger --name-match=uinput"),
         ],
     );
-    firewall::open(tailnet_only);
+    firewall::open();
 
     write(&desktop_entry_path(), &desktop_entry());
     if has_systemd() {
@@ -344,10 +344,10 @@ pub fn stop() {
     run("sudo", &["udevadm", "control", "--reload"]);
 }
 
-/// Who the host answers follows where the certificate comes from, and the firewall with it.
-pub fn follow_certificate(tailnet_only: bool) {
+/// The firewall lets the tailnet in, also where an earlier version let everyone in.
+pub fn follow_certificate() {
     if std::path::Path::new(BINARY).exists() {
-        firewall::follow_certificate(tailnet_only);
+        firewall::follow_certificate();
     }
 }
 

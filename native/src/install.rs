@@ -15,12 +15,14 @@ const PORT_PATIENCE: std::time::Duration = std::time::Duration::from_millis(500)
 /// Seconds a host on this machine may take to answer, as curl is told them.
 const HOST_PATIENCE: &str = "3";
 
-/// `remote-desktop install`: asks for a password unless there is one (none, by default), makes the certificate
-/// unless there is one, leaves the host running as a service, on `chosen` where a port is given and else on the
-/// one it had, guides through what the system has the user allow, and ends with the status. With `auto_update`,
-/// newer versions install themselves from then on, where they can (see update.rs). Run again, it repairs.
-pub fn install(tailscale: bool, no_password: bool, chosen: Option<u16>, auto_update: bool) {
+/// `remote-desktop install`: takes Tailscale's certificate, asks for a password for others on the tailnet unless
+/// there is one (none, by default), leaves the host running as a service, on `chosen` where a port is given and
+/// else on the one it had, guides through what the system has the user allow, and ends with the status. With
+/// `auto_update`, newer versions install themselves from then on, where they can (see update.rs). Run again, it
+/// repairs, and moves a host of an earlier version with a certificate of its own onto Tailscale.
+pub fn install(no_password: bool, chosen: Option<u16>, auto_update: bool) {
     service::check_port(chosen.unwrap_or_else(port));
+    use_tailscale();
     if let Some(chosen) = chosen {
         write_private(&port_path(), chosen.to_string().as_bytes()).unwrap_or_else(|error| fail(&error));
     }
@@ -36,19 +38,12 @@ pub fn install(tailscale: bool, no_password: bool, chosen: Option<u16>, auto_upd
     } else if !password_path().exists() {
         write_password(&ask_password());
     }
-    if tailscale {
-        use_tailscale();
-    } else if !certificate::path().exists() {
-        certificate::create().unwrap_or_else(|error| fail(&error));
-    }
-    // A certificate from Tailscale stays when installing again without --tailscale, and so does what it implies.
-    service::start(certificate::tailscale_name().is_some());
+    service::start();
     if status::wait().is_some() {
         service::guide();
     }
     println!();
     status::show();
-    show_trust();
 }
 
 /// `remote-desktop uninstall`: undoes `install`. The password and certificate stay, so installing again keeps
@@ -61,19 +56,14 @@ pub fn uninstall() {
     );
 }
 
-/// `remote-desktop certificate [--tailscale]`: makes a fresh self-signed certificate, for when the machine's
-/// name or address changed, or switches to one from Tailscale.
-pub fn renew_certificate(tailscale: bool) {
-    if tailscale {
-        use_tailscale();
-    } else {
-        certificate::create().unwrap_or_else(|error| fail(&error));
-    }
-    service::follow_certificate(tailscale);
+/// `remote-desktop certificate`: takes Tailscale's certificate again, for when the machine's or the tailnet's
+/// name changed.
+pub fn renew_certificate() {
+    use_tailscale();
+    service::follow_certificate();
     println!("The certificate changed.");
     restart();
     println!("Clients open {}", status::address());
-    show_trust();
 }
 
 fn use_tailscale() {
@@ -81,26 +71,19 @@ fn use_tailscale() {
     certificate::use_tailscale().unwrap_or_else(|error| fail(&error));
 }
 
-/// How a client comes to trust a self-signed certificate. Tailscale's is trusted as it is.
-fn show_trust() {
-    if certificate::tailscale_name().is_some() {
-        return;
-    }
-    println!("\nThe certificate is self-signed, so each client has to trust it once. It also answers to:");
-    println!("    {}", certificate::names()[1..].join(", "));
-    println!("On a Mac:");
-    println!("    scp <this machine>:{} remote-desktop.pem", certificate::path().display());
-    println!(
-        "    security add-trusted-cert -r trustRoot -p ssl -k ~/Library/Keychains/login.keychain-db remote-desktop.pem"
-    );
-}
-
-/// `remote-desktop password [--none]`: sets the login password, none where Enter alone is typed or `none`, and
-/// has the host take it up.
+/// `remote-desktop password [--none]`: sets the password others on the tailnet log in with, none where Enter
+/// alone is typed or `none`, and has the host take it up. The owner's own devices need none (see session::run).
 pub fn set_password(none: bool) {
     let password = if none { String::new() } else { ask_password() };
     write_password(&password);
-    println!("{}", if password.is_empty() { "No password is asked for now." } else { "The password is set." });
+    println!(
+        "{}",
+        if password.is_empty() {
+            "Only your own devices get in now."
+        } else {
+            "The password is set: others on your tailnet log in with it."
+        }
+    );
     restart();
 }
 
@@ -114,7 +97,7 @@ fn ask_password() -> String {
         eprintln!();
         line.trim_end_matches(['\r', '\n']).to_owned()
     };
-    let password = ask("Password for the web page (Enter for none): ");
+    let password = ask("Password for others on your tailnet (Enter for none: your own devices only): ");
     if !password.is_empty() && io::stdin().is_terminal() && ask("Once more: ") != password {
         fail("the two passwords differ");
     }

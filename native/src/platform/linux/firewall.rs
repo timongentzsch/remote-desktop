@@ -1,8 +1,8 @@
 //! The firewall, where one is active that this knows how to configure: ufw or firewalld. The host's port is
 //! opened for TCP, which the page and the session take, and for UDP of the same number, which video takes where
-//! it can (see quic.rs). With a certificate from Tailscale it is opened for the tailnet only, as the host then
-//! answers nobody else (see `server::on_tailnet`): on Tailscale's interface, or, where firewalld has that
-//! interface in no zone of its own, for the tailnet's addresses.
+//! it can (see quic.rs). It is opened for the tailnet only, as the host answers nobody else (see
+//! `server::on_tailnet`): on Tailscale's interface, or, where firewalld has that interface in no zone of its own,
+//! for the tailnet's addresses.
 
 use crate::install::{run, run_quietly};
 use crate::{NAME, port};
@@ -47,7 +47,7 @@ impl Firewall {
         }
     }
 
-    fn change(self, add: bool, tailnet_only: bool) {
+    fn change(self, add: bool) {
         let (path, profile) = self.profile(port());
         if !add && !std::path::Path::new(path).exists() {
             return;
@@ -58,13 +58,13 @@ impl Firewall {
                 let all = ["allow", NAME];
                 let tailnet = ["allow", "in", "on", TAILNET_INTERFACE, "to", "any", "app", NAME];
                 // ufw finds a rule to delete by the ports its profile has: the old profile has to be there still.
+                // The rule for everyone is what earlier versions made without Tailscale.
                 for rule in [&all[..], &tailnet[..]] {
                     run_quietly("sudo", &[&["ufw", "delete"][..], rule].concat());
                 }
                 if add {
                     write();
-                    let rule = if tailnet_only { &tailnet[..] } else { &all[..] };
-                    run("sudo", &[&["ufw"][..], rule].concat());
+                    run("sudo", &[&["ufw"][..], &tailnet[..]].concat());
                 }
             }
             Self::Firewalld => {
@@ -90,7 +90,7 @@ impl Firewall {
                 if add {
                     let zone_of = |query: &str| sudo_output(&["firewall-cmd", query]).filter(|zone| !zone.is_empty());
                     let interface = format!("--get-zone-of-interface={TAILNET_INTERFACE}");
-                    let own = tailnet_only.then(|| zone_of(&interface)).flatten();
+                    let own = zone_of(&interface);
                     let service = format!("--add-service={NAME}");
                     if let Some(zone) = own {
                         run("sudo", &["firewall-cmd", "--permanent", &format!("--zone={zone}"), &service]);
@@ -98,9 +98,8 @@ impl Firewall {
                         // Tailscale's interface is in no zone unless someone put it in one: the default zone
                         // then speaks for it, and there the tailnet is let in by its addresses.
                         let zone = format!("--zone={zone}");
-                        let rules = tailnet.iter().map(|rule| format!("--add-rich-rule={rule}"));
-                        for change in if tailnet_only { rules.collect() } else { vec![service] } {
-                            run("sudo", &["firewall-cmd", "--permanent", &zone, &change]);
+                        for rule in &tailnet {
+                            run("sudo", &["firewall-cmd", "--permanent", &zone, &format!("--add-rich-rule={rule}")]);
                         }
                     } else {
                         println!("firewalld names no default zone: the port is left closed.");
@@ -117,10 +116,10 @@ impl Firewall {
     }
 }
 
-/// Opens the service to everyone or only to Tailscale.
-pub fn open(tailnet_only: bool) {
+/// Opens the service to the tailnet.
+pub fn open() {
     if let Some(firewall) = Firewall::active() {
-        firewall.change(true, tailnet_only);
+        firewall.change(true);
     }
 }
 
@@ -130,10 +129,10 @@ pub fn check_port(port: u16) {
     check_listeners(port, Firewall::active().is_some());
 }
 
-pub fn follow_certificate(tailnet_only: bool) {
+pub fn follow_certificate() {
     if let Some(firewall) = Firewall::active() {
         check_listeners(port(), true);
-        firewall.change(true, tailnet_only);
+        firewall.change(true);
     }
 }
 
@@ -176,7 +175,7 @@ fn host_owns_socket(line: &str, installed: impl Fn(u32) -> bool) -> bool {
 
 pub fn close() {
     if let Some(firewall) = Firewall::active() {
-        firewall.change(false, false);
+        firewall.change(false);
     }
 }
 

@@ -41,14 +41,13 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PORT: u16 = 443;
 const HELP: &str = "\
 remote-desktop                 how the host is: installed, running, address, permissions, updates
-remote-desktop install         set it up, or repair it, guided through what the system asks to allow
-    --tailscale                    a certificate from Tailscale; only the tailnet is answered
-    --no-password                  no password, without asking
+remote-desktop install         set it up on Tailscale, or repair it, guided through what the system asks to allow
+    --no-password                  no password for others on the tailnet, without asking
     --port=PORT                    another port than 443
     --auto-update                  newer versions install themselves
 remote-desktop update          install the newest release, if it is newer
-remote-desktop password        set the password for the web page (Enter for none; --none without asking)
-remote-desktop certificate     make a new certificate (--tailscale: take Tailscale's)
+remote-desktop password        set the password for others on the tailnet (Enter for none; --none without asking)
+remote-desktop certificate     take Tailscale's certificate again, for a changed machine or tailnet name
 remote-desktop uninstall       remove what install set up";
 
 fn fail(message: &str) -> ! {
@@ -90,14 +89,15 @@ fn main() {
             if options.iter().any(|option| !known(option) && !option.starts_with("--port=")) {
                 fail(HELP);
             }
-            install::install(given("--tailscale"), given("--no-password"), port, given("--auto-update"))
+            install::install(given("--no-password"), port, given("--auto-update"))
         }
         (Some("uninstall"), None) => install::uninstall(),
         (Some("update"), None) => update::update(),
         (Some("password"), None) => install::set_password(false),
         (Some("password"), Some(option)) if option == "--none" => install::set_password(true),
-        (Some("certificate"), None) => install::renew_certificate(false),
-        (Some("certificate"), Some(option)) if option == "--tailscale" => install::renew_certificate(true),
+        // --tailscale is what earlier versions needed, and is still taken.
+        (Some("certificate"), None) => install::renew_certificate(),
+        (Some("certificate"), Some(option)) if option == "--tailscale" => install::renew_certificate(),
         // Not for users: what makes the virtual display on macOS (see platform/macos/virtual_screen.rs).
         #[cfg(target_os = "macos")]
         (Some(platform::virtual_screen::HELPER), Some(width)) => {

@@ -100,16 +100,13 @@ pub fn show() {
         }
         None => (Mark::InTheWay, "Running", "no".into()),
     });
-    let tailnet_only = certificate::tailscale_name().is_some();
     let open = std::fs::read(password_path()).is_ok_and(|password| password.trim_ascii().is_empty());
-    let who = match (tailnet_only, open) {
-        (true, true) => "your own devices on the tailnet",
-        (true, false) => "your own devices on the tailnet, others with the password",
-        (false, true) => "anyone who reaches the port, no password",
-        (false, false) => "anyone who reaches the port, password set",
-    };
-    let mark = if open && !tailnet_only { Mark::Limited } else { Mark::Fine };
-    lines.push((mark, "Address", format!("{}, {who}", address())));
+    lines.push(match (certificate::tailscale_name().is_some(), open) {
+        (true, true) => (Mark::Fine, "Address", format!("{}, your own devices on the tailnet", address())),
+        (true, false) => (Mark::Fine, "Address", format!("{}, your own devices, others with the password", address())),
+        // An earlier version's host with a certificate of its own, which an update leaves as it was.
+        (false, _) => (Mark::InTheWay, "Address", "not on Tailscale yet; run: remote-desktop install".into()),
+    });
     if let Some(running) = &running {
         lines.push(if running.records {
             (Mark::Fine, "Screen", "may record the screen".into())

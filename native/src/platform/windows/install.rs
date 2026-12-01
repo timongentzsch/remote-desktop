@@ -94,7 +94,7 @@ fn listens_on(program: &Path, port: u16) -> bool {
 }
 
 /// Copies this binary into place, starts it at every logon from now on, opens the firewall for it and starts it.
-pub fn start(tailnet_only: bool) {
+pub fn start() {
     let this = std::env::current_exe().unwrap_or_else(|error| fail(&format!("cannot locate this program: {error}")));
     let binary = binary();
     end_running(&binary);
@@ -105,7 +105,7 @@ pub fn start(tailnet_only: bool) {
     }
     let command = format!("\"{}\" serve", binary.display());
     run("reg", &["add", RUN_KEY, "/v", NAME, "/t", "REG_SZ", "/d", &command, "/f"]);
-    open_firewall(tailnet_only);
+    open_firewall();
     start_host(&binary).unwrap_or_else(|error| fail(&format!("cannot start {}: {error}", binary.display())));
     println!("Installed {} and started it; from now on it starts at logon.", binary.display());
 }
@@ -119,9 +119,9 @@ pub fn stop() {
     let _ = std::fs::remove_file(binary().with_extension("old")); // what an update leaves (see update.rs)
 }
 
-/// The rule follows where the certificate comes from: everyone, or the tailnet only.
-pub fn follow_certificate(tailnet_only: bool) {
-    open_firewall(tailnet_only);
+/// The rule lets the tailnet in, also where an earlier version let everyone in.
+pub fn follow_certificate() {
+    open_firewall();
 }
 
 /// Tailscale on Windows lets its user have certificates.
@@ -148,12 +148,11 @@ fn end_running(program: &Path) {
     }
 }
 
-/// Lets others reach the program, over TCP and UDP alike: the one rule for it, made anew.
-fn open_firewall(tailnet_only: bool) {
-    let from = if tailnet_only { format!(" remoteip={TAILNET}") } else { String::new() };
+/// Lets the tailnet reach the program, over TCP and UDP alike: the one rule for it, made anew.
+fn open_firewall() {
     let rule = format!(
         "netsh advfirewall firewall delete rule name={NAME} & netsh advfirewall firewall add rule name={NAME} \
-         dir=in action=allow enable=yes profile=any program=\"{}\"{from}",
+         dir=in action=allow enable=yes profile=any program=\"{}\" remoteip={TAILNET}",
         binary().display()
     );
     if !as_administrator(&rule) {
