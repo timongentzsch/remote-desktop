@@ -5,7 +5,7 @@ the host offers are downloaded into /tmp/fetched/. With RATE set, it plays a bro
 controller and prints second by second what the host allowed and what arrived."""
 import hashlib, json, os, ssl, struct, sys, time
 
-from websocket_client import WebSocket, test_tls, video_frame
+from websocket_client import WebSocket, test_tls
 
 password, seconds, out = sys.argv[1], float(sys.argv[2]), sys.argv[3]
 messages = [json.loads(m) for m in sys.argv[4:]]
@@ -91,7 +91,7 @@ while time.time() - start < seconds:
             sound.write(struct.pack(">H", len(data) - 1) + data[1:])
             packets += 1
         else:
-            if video_frame(data):
+            if len(data) >= 13 and data[0] == 9 and data[12] == 1:  # an FLV video tag with a coded frame, not the configuration
                 first = first or time.time() - start
                 frames, arrived = frames + 1, time.time()
                 gap, last_frame = max(gap, arrived - last_frame), arrived

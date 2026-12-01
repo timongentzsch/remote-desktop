@@ -3,7 +3,7 @@
 // the desktop drawing it, capture, encoding, the way down and decoding; not the two displays themselves.
 // The host has to paint the pointer into the picture for this, so the session is opened that way.
 // Arguments: the page's address, how many moves to time (default 40).
-import { percentile, sleep, withPage } from './browser.mjs';
+import { percentile, pointerPlaces, sleep, withPage } from './browser.mjs';
 
 const [address, moves = '40'] = process.argv.slice(2);
 
@@ -14,20 +14,16 @@ const measured = await withPage(address, async ({ connect, evaluate }) => {
 
   // In the page: every picture that is drawn is looked at where the pointer is expected.
   return evaluate(`(async () => {
-    const SIDE = 64, pause = ms => new Promise(done => setTimeout(done, ms));
-    const places = [[0.25, 0.3], [0.6, 0.65]];
-    const patch = ([x, y]) => context.getImageData(Math.round(x * canvas.width) - SIDE / 2, Math.round(y * canvas.height) - SIDE / 2, SIDE, SIDE).data;
-    const differs = (a, b) => { let count = 0; for (let i = 0; i < a.length; i += 4) if (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]) > 60) count++; return count > 12; };
+    ${pointerPlaces}
     let drawn = () => {};
     const draw = context.drawImage.bind(context);
     context.drawImage = (...picture) => { draw(...picture); drawn(); };
-    const move = ([x, y]) => moveTo(Math.round(x * POINTER_RANGE), Math.round(y * POINTER_RANGE));
     move(places[1]);
     await pause(600);
     const delays = [];
     for (let turn = 0; turn < ${+moves}; turn++) {
       const place = places[turn % 2], before = patch(place), began = performance.now();
-      const arrived = new Promise(done => { drawn = () => differs(patch(place), before) && done(performance.now() - began); });
+      const arrived = new Promise(done => { drawn = () => differing(patch(place), before) > 12 && done(performance.now() - began); });
       move(place);
       delays.push(await Promise.race([arrived, pause(2000).then(() => null)]));
       drawn = () => {};

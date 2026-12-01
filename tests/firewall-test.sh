@@ -1,13 +1,9 @@
 #!/bin/sh
 # install and uninstall with a real ufw and a real firewalld, which takes --cap-add NET_ADMIN: the rule opens the
 # host's port for the tailnet, follows a change of port, takes the place of an earlier version's rule for
-# everyone, and goes with uninstall. sudo, modprobe and udevadm are stand-ins as in install-test.sh, and tailscale
-# is tailscale-standin.
-mkdir -p /fake /etc/udev/rules.d /run/dbus
-printf '#!/bin/sh\nexec "$@"\n' > /fake/sudo
-for tool in modprobe udevadm; do printf '#!/bin/sh\n' > /fake/$tool; done
-cp ./tailscale-standin /fake/tailscale
-chmod +x /fake/*; export PATH=/fake:$PATH USER=${USER:-root}
+# everyone, and goes with uninstall. sudo, modprobe, udevadm and tailscale are from standins/.
+mkdir -p /etc/udev/rules.d /run/dbus
+export PATH=$PWD/standins:$PATH USER=${USER:-root}
 cp ./remote-desktop /tmp/remote-desktop
 install() { /tmp/remote-desktop install --no-password "$@" >/dev/null || exit 1; }
 expect() { [ "$2" = "$3" ] && echo "$1: $2" || { echo "FAILED, $1: '$2' instead of '$3'"; exit 1; }; }

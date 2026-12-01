@@ -11,6 +11,15 @@ export { sleep };
 // The value at a share (0 to 1) of the way through sorted values.
 export const percentile = (sorted, share) => sorted[Math.min(sorted.length - 1, Math.floor(share * sorted.length))];
 
+// In the page, for delay-check and pointer-check: two places for the remote pointer, the picture's square around
+// one, how many of two squares' pixels differ, and moving the pointer to a place.
+export const pointerPlaces = `
+  const SIDE = 64, pause = ms => new Promise(done => setTimeout(done, ms));
+  const places = [[0.25, 0.3], [0.6, 0.65]];
+  const patch = ([x, y]) => context.getImageData(Math.round(x * canvas.width) - SIDE / 2, Math.round(y * canvas.height) - SIDE / 2, SIDE, SIDE).data;
+  const differing = (a, b) => { let count = 0; for (let i = 0; i < a.length; i += 4) if (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]) > 60) count++; return count; };
+  const move = ([x, y]) => moveTo(Math.round(x * POINTER_RANGE), Math.round(y * POINTER_RANGE));`;
+
 export async function withPage(address, check, evaluateOptions = { awaitPromise: true }) {
   const profile = mkdtempSync(join(tmpdir(), 'desktop-check-'));
   const chrome = spawn(process.env.CHROME ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', [
@@ -63,8 +72,10 @@ export async function withPage(address, check, evaluateOptions = { awaitPromise:
       if (Date.now() >= deadline) throw new Error(`Page did not finish loading: ${address}`);
       await sleep(100);
     }
-    // Logs in as the page's Connect button does, without going full screen; `before` chooses settings first.
-    const connect = (before = '') => evaluate(`${before}; login.fullscreen.checked = false; login.requestSubmit(); 'submitted'`);
+    // Logs in as the page's Connect button does, without going full screen, with the password in PASSWORD_FILE if
+    // that is set; `before` chooses settings first.
+    const password = process.env.PASSWORD_FILE && `login.password.value = ${JSON.stringify(readFileSync(process.env.PASSWORD_FILE, 'utf8').trimEnd())};`;
+    const connect = (before = '') => evaluate(`${before}; ${password || ''} login.fullscreen.checked = false; login.requestSubmit(); 'submitted'`);
     return await check({ command, evaluate, connect });
   } finally {
     socket?.close();

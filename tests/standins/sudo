@@ -1,0 +1,3 @@
+#!/bin/sh
+# The install tests run as root: sudo only runs the command.
+exec "$@"

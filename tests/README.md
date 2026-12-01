@@ -17,6 +17,7 @@ Each step is a script that runs inside one of the images, with this directory mo
     wsclient.py, websocket_client.py          that client: logs in, records the stream, prints what it was told
     opus2ogg.py, pitch.py, mutter-pointer.py  helpers of single tests
     xorg-two.conf                             an X server with room for two monitors
+    standins/                                 sudo, modprobe, udevadm and tailscale for the install tests
 
 Beside the regression there are tools for looking at one thing closely. They start their own containers:
 
@@ -37,8 +38,6 @@ Beside the regression there are tools for looking at one thing closely. They sta
     browser.mjs       the headless Chrome that the .mjs checks drive
     delay-check.mjs   the delay from moving the pointer to seeing it moved, on a real connection
     pointer-check.mjs whether the desktop's own pointer is in the picture, round after round, on a real connection
-    hostloop.py       the host's own share of that delay, measured on the host
-    bridge.py         reaches a host that listens on its own machine only, without opening it to the network
 
 ### Scrolling and dragging
 

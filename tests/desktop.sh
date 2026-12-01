@@ -39,11 +39,11 @@ session_up() {
   sleep 2
 }
 
-# No password, and a certificate for localhost and 127.0.0.1 made as tailscale-standin makes Tailscale's: the
+# No password, and a certificate for localhost and 127.0.0.1 made as standins/tailscale makes Tailscale's: the
 # host makes none itself.
 host_ready() {
   ./remote-desktop password --none >/dev/null
-  ./tailscale-standin cert --cert-file ~/.config/remote-desktop/certificate.pem \
+  standins/tailscale cert --cert-file ~/.config/remote-desktop/certificate.pem \
     --key-file ~/.config/remote-desktop/key.pem localhost
 }
 

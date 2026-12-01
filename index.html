@@ -37,25 +37,25 @@
   .host { display: flex; align-items: center; gap: var(--edge); }
   .host h1 { margin: 0; font-size: 16px; font-weight: 500; letter-spacing: .08em; text-transform: uppercase; }
   .field { display: grid; grid-template-columns: 1fr auto; row-gap: 8px; }
-  .field label { grid-column: 1 / -1; font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+  .field label, .option small, .summary, .version, .transfer small, .stats small, .says { font-size: 12px; color: var(--muted); }
+  .field label { grid-column: 1 / -1; letter-spacing: .08em; text-transform: uppercase; }
   .field input { min-width: 0; height: var(--field); box-sizing: border-box; padding: 0 14px; border: 1px solid var(--text); border-right: 0; background: var(--ground); font-size: 16px; letter-spacing: .2em; }
   .primary { height: var(--field); padding: 0 22px; border: 1px solid var(--text); background: var(--text); color: var(--ground); font-weight: 500; letter-spacing: .08em; text-transform: uppercase; }
   /* While the login is out, the button says so and turns a small square. */
   .primary[aria-busy="true"] { display: flex; align-items: center; gap: 10px; cursor: progress; }
   .primary[aria-busy="true"]::before { content: ""; width: 8px; height: 8px; border: 1px solid currentColor; animation: turn 1s linear infinite; }
   @keyframes turn { to { rotate: 1turn; } }
-  @media (prefers-reduced-motion: reduce) { .primary[aria-busy="true"]::before { animation: none; background: currentColor; } }
   .open .field { grid-template-columns: 1fr; }
   .open .field label, .open .field input { display: none; }
   .option { display: flex; align-items: flex-start; gap: 14px; cursor: pointer; }
   .option input, .setting input { appearance: none; flex: none; width: 18px; height: 18px; margin: 0; border: 1px solid var(--text); background: var(--ground); cursor: pointer; }
   :is(.option, .setting) input:checked { background: var(--text); box-shadow: inset 0 0 0 4px var(--ground); }
-  .option small { display: block; margin-top: 4px; font-size: 12px; color: var(--muted); }
-  .summary { margin: 0; max-width: 360px; min-height: 1.4em; font-size: 12px; color: var(--muted); text-align: center; white-space: pre-line; }
+  .option small { display: block; margin-top: 4px; }
+  .summary { margin: 0; max-width: 360px; min-height: 1.4em; text-align: center; white-space: pre-line; }
   .problem { color: var(--text); }
   .summary.warning, .warned :is(.amiss, .pill) { color: var(--warn); }
   /* Which version runs, and a newer one, in the corner of the login page. */
-  .version { position: absolute; right: max(var(--edge), env(safe-area-inset-right)); bottom: max(var(--edge), env(safe-area-inset-bottom)); margin: 0; display: flex; gap: 12px; font-size: 12px; color: var(--muted); }
+  .version { position: absolute; right: max(var(--edge), env(safe-area-inset-right)); bottom: max(var(--edge), env(safe-area-inset-bottom)); margin: 0; display: flex; gap: 12px; }
   .version a { text-decoration: none; }
   .version a:hover { text-decoration: underline; }
   /* Before connecting, the panel has only its settings, under the login. */
@@ -87,7 +87,6 @@
   .pill svg { transition: rotate .15s; }
   :is(.pill-shown, .pinned, .panel-open, .transferring) .pill, .pill:focus-visible { translate: none; transition-delay: 0s; }
   @media (hover: none) { .pill { translate: none; } }
-  @media (prefers-reduced-motion: reduce) { .pill { transition-duration: 0s; } }
   .panel-open .pill svg, [data-pin^="top"] .pill svg, .touch.side .pill svg { rotate: 180deg; }
   [data-pin^="top"].panel-open .pill svg { rotate: none; }
 
@@ -109,7 +108,6 @@
   .transfer { padding: 10px var(--inset); display: flex; flex-direction: column; gap: 6px; }
   .transfer .line { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
   .transfer .line > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .transfer small { font-size: 12px; color: var(--muted); }
   .transfer button { height: 24px; padding: 0 8px; border: 1px solid var(--text); background: var(--ground); }
   .progress { height: 6px; display: flex; background: var(--line); }
   .progress i { flex: 0 0 var(--done, 0%); background: var(--text); }
@@ -120,12 +118,15 @@
   .drop { position: fixed; inset: var(--edge); border: 1px dashed var(--text); display: flex; align-items: flex-end; justify-content: center; padding-bottom: var(--edge); pointer-events: none; z-index: 2; }
   .drop span { padding: 6px 10px; background: var(--ground); }
   .now { display: flex; gap: 18px; font-size: 16px; font-weight: 500; white-space: nowrap; }
-  .stats small, .says { font-size: 12px; color: var(--muted); }
   .delay { gap: 6px; }
   .bar { display: flex; gap: 2px; height: 6px; }
   .bar i { flex: var(--weight, 1) 1 0; min-width: 2px; background: var(--text); transition: flex-grow .8s ease; }
   .bar i:nth-child(even) { background: var(--dim); }
-  @media (prefers-reduced-motion: reduce) { .bar i { transition: none; } }
+  @media (prefers-reduced-motion: reduce) {
+    .primary[aria-busy="true"]::before { animation: none; background: currentColor; }
+    .pill { transition-duration: 0s; }
+    .bar i { transition: none; }
+  }
   .legend { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
   .legend span:nth-child(even) { color: var(--muted); }
   .legend span { white-space: nowrap; }
@@ -143,8 +144,7 @@
   .setting input { margin-left: auto; }
   .setting select { appearance: none; flex: 1 1 0; min-width: 0; height: 100%; margin-right: calc(-1 * var(--inset)); padding: 0 var(--inset) 0 0; border: 0; background: var(--ground); color: var(--text); text-align: right; text-align-last: right; text-overflow: ellipsis; cursor: pointer; }
   /* A setting is marked as a whole, its name included, while its select has the focus or its list is open. */
-  .setting:has(select:focus-visible) { outline: 2px solid var(--text); outline-offset: -2px; }
-  .setting:has(select:open) { outline: 2px solid var(--text); outline-offset: -2px; }  /* apart: not every browser knows :open */
+  .setting:has(:is(select:focus-visible, select:open)) { outline: 2px solid var(--text); outline-offset: -2px; }  /* :is passes over :open where it is unknown */
   .setting select:focus-visible { outline: none; }
   /* Where the browser lets a select's list be drawn by the page (Chrome), it looks like the panel. Elsewhere it
      is the system's menu. */
@@ -402,14 +402,8 @@ const context = canvas.getContext('2d', { alpha: false, desynchronized: true });
 // asks for it REDUCED.
 const HEVC_PROBE = 'hvc1.1.6.L150.B0';
 const REDUCED = '420';  // the colour detail every decoder takes, as the setting names it
-const decodes = async codec => {
-  try {
-    return (await VideoDecoder.isConfigSupported({ codec, optimizeForLatency: true })).supported === true;
-  } catch {
-    return false;
-  }
-};
-let decodesHevc = decodes(HEVC_PROBE);
+// A browser without WebCodecs throws here, in the promise, and still reaches the login.
+let decodesHevc = (async () => (await VideoDecoder.isConfigSupported({ codec: HEVC_PROBE, optimizeForLatency: true })).supported === true)().catch(() => false);
 
 // The codec string of an HEVC stream, from its hvcC record (stream/record.rs): the profile, the compatibility
 // flags in reverse bit order, the tier and level, and the constraint flags without the zero bytes at their end.
@@ -899,11 +893,7 @@ function showStatistics(frames, parts, received, allowed, heldBack, way) {
     (Math.abs(sourceSize.width - width * ratio) > 1 || Math.abs(sourceSize.height - height * ratio) > 1)
     ? ` (browser requested ${Math.round(width * ratio)} × ${Math.round(height * ratio)})` : '';
   const percent = Math.round(ratio * 100);
-  let scale = '';
-  if (Number.isFinite(windowsScale)) {
-    scale = `, Windows scale ${windowsScale}%`;
-    if (windowsScale !== percent) scale += ` (${percent}% requested)`;
-  }
+  const scale = Number.isFinite(windowsScale) ? `, Windows scale ${windowsScale}%${windowsScale !== percent ? ` (${percent}% requested)` : ''}` : '';
   $('now-picture').textContent =
     `${canvas.width} × ${canvas.height}${requested}${scale}, ${colourDetail} colour detail, ${way}, up to ${megabits(allowed)} Mbit/s`;
   $('notice').textContent = `This connection carries about ${megabits(allowed)} Mbit/s. Moving pictures are softened so the session stays responsive.`;
@@ -1022,6 +1012,8 @@ function transferWords() {
   if (!transfer) return '';
   return `${transfer.down ? 'Downloading' : 'Uploading'} ${Math.floor(100 * transfer.done / Math.max(transfer.total, 1))}%`;
 }
+// Why the transfer under way stopped, as the pill and the menu say it.
+const stopped = why => `${transfer?.down ? 'Download' : 'Upload'} stopped: ${why}`;
 function stopTransfer(why = '', words = '') {
   transfer = null;
   failed = why;
@@ -1044,7 +1036,7 @@ async function upload(files) {
       while (going() && (way.bufferedAmount > UPLOAD_BACKLOG || performance.now() < mine.next)) await pause(5);
       let bytes;
       try { bytes = going() && new Uint8Array(await file.slice(at, at + LONGEST_MESSAGE).arrayBuffer()); }
-      catch (error) { if (going()) cancelTransfer(`Upload stopped: ${error.message}`); return; }
+      catch (error) { if (going()) cancelTransfer(stopped(error.message)); return; }
       if (!going()) return;
       way.send(tagged(FILE, bytes));
       mine.done += bytes.length;
@@ -1086,7 +1078,7 @@ function fileComing(header) {
       };
     }
     if (header.size === 0) await landed(mine);
-  }).catch(error => cancelTransfer(`Download stopped: ${error.message}`));
+  }).catch(error => cancelTransfer(stopped(error.message)));
 }
 async function landed(mine) {
   await mine.file.close();
@@ -1106,7 +1098,7 @@ function pieceArrived(data) {
     await mine.file.write(bytes);
     mine.file.got += bytes.length;
     if (mine.file.got >= mine.file.header.size) await landed(mine);
-  }).catch(error => cancelTransfer(`Download stopped: ${error.message}`));
+  }).catch(error => cancelTransfer(stopped(error.message)));
 }
 function dropLanding() {
   landing?.file?.abort();
@@ -1354,13 +1346,13 @@ function connect() {
     // Files copied on the host, which may be downloaded; the header of one coming down; one saved on the host
     // from an upload; and why an upload or download stopped.
     files(list) { offer = list; showTransfer(); },
-    file(header) { header ? fileComing(header) : cancelTransfer(); },
+    file: fileComing,
     saved({ folder, index, count }) {
       if (!transfer || transfer.down) return;
       transfer.index = index + 1;
       if (index + 1 === count) stopTransfer('', `Uploaded to ${folder}`);
     },
-    'file-failed'(reason) { stopTransfer(`${transfer?.down ? 'Download' : 'Upload'} stopped: ${reason}`); },
+    'file-failed'(reason) { stopTransfer(stopped(reason)); },
     clipboard(clip) {
       if (typeof clip === 'string') navigator.clipboard.writeText(clipboard = clip).catch(() => {});
       else if (clip.type === PNG) incoming = { size: clip.size, pieces: [], got: 0 };
@@ -1448,7 +1440,7 @@ function connect() {
     // A transfer stops with the session; on the host the half-written file is removed.
     dropLanding();
     offer = [];
-    if (transfer) stopTransfer(`${transfer.down ? 'Download' : 'Upload'} stopped: the connection ended`);
+    if (transfer) stopTransfer(stopped('the connection ended'));
     else showTransfer();
     ws.onmessage = null;
     ws.close();
