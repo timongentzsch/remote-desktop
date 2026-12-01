@@ -12,11 +12,14 @@ use rustls::ServerConfig;
 
 use crate::platform::{self, Input};
 use crate::screen::Layout;
+use crate::tailnet::{self, Origin};
 use crate::tls::Connection;
-use crate::{certificate, fail, quic, session, tailnet, update, ws};
+use crate::{certificate, fail, quic, session, update, ws};
 
 /// The client's manifest, which is also what tells this host from another program on its port (update.rs).
 pub const MANIFEST_PATH: &str = "/manifest.json";
+/// Where the host lists the owner's machines that run a host.
+const MACHINES_PATH: &str = "/machines";
 /// Where the host says how it is (`status`).
 pub const STATUS_PATH: &str = "/status";
 const MANIFEST: &[u8] = include_bytes!("../../manifest.json");
@@ -261,17 +264,30 @@ fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
         })
     };
     if let (true, Some(key)) = (path == "/ws", header("sec-websocket-key")) {
-        // Browsers let any page open a WebSocket to any server and say in Origin which page is asking. Only
-        // this server's own page may: another site must not reach the desktop through a visitor's browser.
+        // Browsers let any page open a WebSocket to any server and say in Origin which page is asking. This
+        // server's own page may, and on the tailnet so may the page of another machine on it, whose window opens
+        // sessions to several; another site must not reach the desktop through a visitor's browser. Only a page
+        // from one of the owner's machines lets the owner in without the password.
         let own = format!("https://{}", header("host").unwrap_or(""));
-        if header("origin").is_some_and(|origin| origin != own) {
+        let from = match header("origin") {
+            None => Origin::Owners, // not a browser
+            Some(origin) if origin == own => Origin::Owners,
+            Some(_) if !host.tailnet_only => Origin::Elsewhere,
+            Some(origin) => tailnet::origin(origin),
+        };
+        if from == Origin::Elsewhere {
             return connection.write(&empty_response("403 Forbidden"));
         }
         let accept = ws::accept_key(key);
         connection.write(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes())?;
         let _viewer = host.viewers.clone();
-        session::run(&connection, host, owner());
+        session::run(&connection, host, from == Origin::Owners && owner());
         return Ok(());
+    }
+    // The owner's machines that run a host, for the owner's window (see tailnet::machines), and for nobody else.
+    if path == MACHINES_PATH {
+        let list = if owner() { tailnet::machines(crate::port()) } else { serde_json::json!([]) };
+        return connection.write(&ok("application/json", "no-cache", list.to_string().as_bytes()));
     }
     // How the host is, for `remote-desktop` on this machine (see status.rs), and for nobody else.
     if path == STATUS_PATH && from_here {

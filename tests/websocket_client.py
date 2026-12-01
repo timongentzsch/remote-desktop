@@ -13,7 +13,9 @@ class WebSocket:
     def __init__(self, host, port, context, name):
         self.socket = context.wrap_socket(socket.create_connection((host, port)), server_hostname=name)
         key = base64.b64encode(os.urandom(16))
-        self.socket.sendall(b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        # ORIGIN, where set, is the page the connection says it comes from, as a browser says it.
+        origin = ("Origin: %s\r\n" % os.environ["ORIGIN"]).encode() if os.environ.get("ORIGIN") else b""
+        self.socket.sendall(b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" + origin +
                             b"Sec-WebSocket-Key: " + key + b"\r\nSec-WebSocket-Version: 13\r\n\r\n")
         header = bytearray()
         while b"\r\n\r\n" not in header:
