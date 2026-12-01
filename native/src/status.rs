@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::install::{ask_host, served_manifest};
+use crate::install::ask_host;
 use crate::platform::{self, install::binary, password_path};
 use crate::{PORT, certificate, port, server};
 
@@ -94,10 +94,6 @@ pub fn show() {
             "Running",
             format!("version {}, for {}, {} connected", running.version, duration(running.seconds), running.viewers),
         ),
-        // An earlier version serves its page but says nothing of itself.
-        None if served_manifest(port()).is_some() => {
-            (Mark::Limited, "Running", "an earlier version, which says no more of itself".into())
-        }
         None => (Mark::InTheWay, "Running", "no".into()),
     });
     let open = std::fs::read(password_path()).is_ok_and(|password| password.trim_ascii().is_empty());
@@ -133,8 +129,7 @@ pub fn show() {
         return;
     }
     println!("Ready. Open {} in Chrome.", address());
-    // An earlier version that serves is one this program is newer than.
-    if running.is_none_or(|running| running.newer.is_some_and(|(_, automatic)| !automatic)) {
+    if running.is_some_and(|running| running.newer.is_some_and(|(_, automatic)| !automatic)) {
         println!("For the newer version, run: remote-desktop update");
     }
 }

@@ -270,9 +270,9 @@ fn autostart_path() -> PathBuf {
 }
 
 /// Stops a host that was started without systemd: the process whose whole command line is the binary's path
-/// and `serve`, or the path alone, as earlier versions started it.
+/// and `serve`.
 fn stop_host() {
-    let _ = Command::new("pkill").args(["-x", "-f", &format!("{BINARY}( serve)?")]).status();
+    let _ = Command::new("pkill").args(["-x", "-f", &format!("{BINARY} serve")]).status();
 }
 
 /// Copies this binary into place, grants access to uinput (both through sudo) and starts the host: as a

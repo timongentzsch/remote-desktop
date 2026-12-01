@@ -71,12 +71,9 @@ fn listen_everywhere() -> String {
 }
 
 fn main() {
-    use std::io::IsTerminal;
     let mut arguments = std::env::args().skip(1);
     match (arguments.next().as_deref(), arguments.next()) {
-        // In a terminal, the status. Without one, as earlier versions' services run it, the host.
-        (None, _) if std::io::stdout().is_terminal() => status::show(),
-        (None, _) => server::run(&listen_everywhere()),
+        (None, None) => status::show(),
         (Some("serve"), address) => server::run(&address.unwrap_or_else(listen_everywhere)),
         // What the system service that `install` sets up runs.
         (Some("login-screen"), address) => platform::login_screen(&address.unwrap_or_else(listen_everywhere)),
