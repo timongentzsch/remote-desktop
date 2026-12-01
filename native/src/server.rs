@@ -162,9 +162,11 @@ pub fn on_tailnet(address: IpAddr) -> bool {
 /// TCP listener. A host that answers the tailnet only and is to listen everywhere listens on its tailnet address
 /// instead, where no other network sees the port, and on this machine's own for `remote-desktop` and updates.
 pub fn listen(address: &str) -> (Vec<TcpListener>, io::Result<UdpSocket>) {
-    let everywhere = address.parse::<SocketAddr>().is_ok_and(|address| address.ip().is_unspecified());
-    let listeners = if everywhere && certificate::tailscale_name().is_some() {
-        let port = address.parse::<SocketAddr>().map_or(0, |address| address.port());
+    let everywhere = address.parse::<SocketAddr>().ok().filter(|address| address.ip().is_unspecified());
+    let listeners = if let Some(everywhere) = everywhere
+        && certificate::tailscale_name().is_some()
+    {
+        let port = everywhere.port();
         let tailnet = bind(&SocketAddr::from((tailnet_address(), port)).to_string());
         let port = tailnet.local_addr().map_or(port, |address| address.port());
         vec![tailnet, bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)).to_string())]
