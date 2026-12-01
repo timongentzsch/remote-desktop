@@ -80,9 +80,13 @@ fn listens_on(pid: u32, port: u16) -> bool {
     let output = Command::new("/usr/sbin/lsof")
         .args(["-nP", "-a", "-p", &pid.to_string(), &format!("-i4TCP:{port}"), "-sTCP:LISTEN", "-Fn"])
         .output();
-    let wildcard = format!("n*:{port}");
+    // On every address, or on the tailnet's and this machine's own (see server::listen).
+    let port = format!(":{port}");
     output.is_ok_and(|result| {
-        result.status.success() && String::from_utf8_lossy(&result.stdout).lines().any(|line| line == wildcard)
+        result.status.success()
+            && String::from_utf8_lossy(&result.stdout)
+                .lines()
+                .any(|line| line.starts_with('n') && line.ends_with(&port))
     })
 }
 
@@ -170,12 +174,14 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
-    fn only_the_managed_process_can_replace_a_wildcard_listener() {
-        let listener = TcpListener::bind(("0.0.0.0", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        assert!(check_tcp_port(port, || listens_on(std::process::id(), port)).is_ok());
-        assert!(check_tcp_port(port, || listens_on(1, port)).is_err());
-        drop(listener);
-        assert!(check_tcp_port(port, || panic!("free ports do not need an ownership lookup")).is_ok());
+    fn only_the_managed_process_can_replace_a_listener() {
+        for address in ["0.0.0.0", "127.0.0.1"] {
+            let listener = TcpListener::bind((address, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            assert!(check_tcp_port(port, || listens_on(std::process::id(), port)).is_ok());
+            assert!(check_tcp_port(port, || listens_on(1, port)).is_err());
+            drop(listener);
+            assert!(check_tcp_port(port, || panic!("free ports do not need an ownership lookup")).is_ok());
+        }
     }
 }

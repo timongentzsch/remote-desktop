@@ -87,7 +87,7 @@ pub fn check_port(port: u16) {
 
 fn listens_on(program: &Path, port: u16) -> bool {
     managed_command(program,
-        "$listeners = @(Get-NetTCPConnection -LocalAddress 0.0.0.0 -LocalPort $env:RD_INSTALL_PORT -State Listen -ErrorAction Stop); \
+        "$listeners = @(Get-NetTCPConnection -LocalPort $env:RD_INSTALL_PORT -State Listen -ErrorAction Stop); \
          if (!$listeners.Count) { exit 1 }; foreach ($listener in $listeners) { \
          if ((Get-Process -Id $listener.OwningProcess -ErrorAction Stop).Path -ne $env:RD_INSTALL_PROGRAM) { exit 1 } }")
         .env("RD_INSTALL_PORT", port.to_string()).output().is_ok_and(|out| out.status.success())
@@ -177,13 +177,15 @@ mod tests {
     use std::process::Stdio;
 
     #[test]
-    fn only_the_installed_path_can_replace_a_wildcard_listener() {
-        let listener = TcpListener::bind(("0.0.0.0", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let program = std::env::current_exe().unwrap();
-        assert!(check_tcp_port(port, || listens_on(&program, port)).is_ok());
-        let other = program.with_file_name("other-host.exe");
-        assert!(check_tcp_port(port, || listens_on(&other, port)).is_err());
+    fn only_the_installed_path_can_replace_a_listener() {
+        for address in ["0.0.0.0", "127.0.0.1"] {
+            let listener = TcpListener::bind((address, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let program = std::env::current_exe().unwrap();
+            assert!(check_tcp_port(port, || listens_on(&program, port)).is_ok());
+            let other = program.with_file_name("other-host.exe");
+            assert!(check_tcp_port(port, || listens_on(&other, port)).is_err());
+        }
     }
 
     #[test]

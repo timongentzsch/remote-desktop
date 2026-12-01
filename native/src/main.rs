@@ -28,6 +28,7 @@ mod server;
 mod session;
 mod status;
 mod stream;
+mod tailnet;
 mod tls;
 mod typing;
 mod update;

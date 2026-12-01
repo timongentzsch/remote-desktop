@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{self, ErrorKind, Read};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -13,7 +13,7 @@ use rustls::ServerConfig;
 use crate::platform::{self, Input};
 use crate::screen::Layout;
 use crate::tls::Connection;
-use crate::{certificate, fail, quic, session, update, ws};
+use crate::{certificate, fail, quic, session, tailnet, update, ws};
 
 /// The client's manifest, which is also what tells this host from another program on its port (install.rs).
 pub const MANIFEST_PATH: &str = "/manifest.json";
@@ -64,6 +64,8 @@ const LOGIN_PATIENCE: Duration = Duration::from_secs(10);
 /// screen follow each other on it, and the one that leaves needs a moment.
 const PORT_PATIENCE: Duration = Duration::from_secs(20);
 const PORT_RETRY: Duration = Duration::from_millis(250);
+/// How often a host that answers the tailnet only looks for its address there while Tailscale is not up.
+const TAILNET_RETRY: Duration = Duration::from_secs(1);
 
 /// Tailscale's addresses (see `on_tailnet`): 100.64.0.0/10, and fd7a:115c:a1e0::/48.
 pub const TAILNET_V4: (Ipv4Addr, u32) = (Ipv4Addr::new(100, 64, 0, 0), 10);
@@ -156,15 +158,42 @@ pub fn on_tailnet(address: IpAddr) -> bool {
         }
 }
 
-/// Bind both transports before the login-screen service drops privileges. UDP is optional.
-pub fn listen(address: &str) -> (TcpListener, io::Result<UdpSocket>) {
+/// Bind both transports before the login-screen service drops privileges. UDP is optional, and follows the first
+/// TCP listener. A host that answers the tailnet only and is to listen everywhere listens on its tailnet address
+/// instead, where no other network sees the port, and on this machine's own for `remote-desktop` and updates.
+pub fn listen(address: &str) -> (Vec<TcpListener>, io::Result<UdpSocket>) {
+    let everywhere = address.parse::<SocketAddr>().is_ok_and(|address| address.ip().is_unspecified());
+    let listeners = if everywhere && certificate::tailscale_name().is_some() {
+        let port = address.parse::<SocketAddr>().map_or(0, |address| address.port());
+        let tailnet = bind(&SocketAddr::from((tailnet_address(), port)).to_string());
+        let port = tailnet.local_addr().map_or(port, |address| address.port());
+        vec![tailnet, bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)).to_string())]
+    } else {
+        vec![bind(address)]
+    };
+    let udp = listeners[0].local_addr().and_then(UdpSocket::bind);
+    (listeners, udp)
+}
+
+/// Waits for Tailscale to be up, as at a start before it.
+fn tailnet_address() -> Ipv4Addr {
+    for waited in 0.. {
+        if let Some(address) = tailnet::address() {
+            return address;
+        }
+        if waited == 0 {
+            warn!("waiting for Tailscale's address on the tailnet");
+        }
+        thread::sleep(TAILNET_RETRY);
+    }
+    unreachable!()
+}
+
+fn bind(address: &str) -> TcpListener {
     let began = Instant::now();
     loop {
         match TcpListener::bind(address) {
-            Ok(listener) => {
-                let udp = listener.local_addr().and_then(UdpSocket::bind);
-                return (listener, udp);
-            }
+            Ok(listener) => return listener,
             Err(error) if error.kind() == ErrorKind::AddrInUse && began.elapsed() < PORT_PATIENCE => {
                 thread::sleep(PORT_RETRY)
             }
@@ -176,7 +205,7 @@ pub fn listen(address: &str) -> (TcpListener, io::Result<UdpSocket>) {
 }
 
 /// Answers TCP connections and starts the UDP endpoint when its port was available.
-pub fn serve((listener, udp): (TcpListener, io::Result<UdpSocket>), host: Arc<Host>) -> ! {
+pub fn serve((mut listeners, udp): (Vec<TcpListener>, io::Result<UdpSocket>), host: Arc<Host>) -> ! {
     match udp.and_then(|socket| quic::Endpoint::open(socket, host.tailnet_only)) {
         Ok(udp) => drop(host.udp.set(udp)),
         Err(error) => warn!("no UDP side, video stays on TCP: {error}"),
@@ -184,6 +213,15 @@ pub fn serve((listener, udp): (TcpListener, io::Result<UdpSocket>), host: Arc<Ho
     if host.tailnet_only {
         warn!("answering devices on the tailnet only");
     }
+    let last = listeners.pop().expect("listen gives at least one listener");
+    for listener in listeners {
+        let host = host.clone();
+        thread::spawn(move || accept(&listener, &host));
+    }
+    accept(&last, &host)
+}
+
+fn accept(listener: &TcpListener, host: &Arc<Host>) -> ! {
     for socket in listener.incoming().flatten() {
         if host.tailnet_only && !socket.peer_addr().is_ok_and(|peer| on_tailnet(peer.ip())) {
             continue; // closed unanswered
@@ -197,7 +235,10 @@ pub fn serve((listener, udp): (TcpListener, io::Result<UdpSocket>), host: Arc<Ho
 }
 
 fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
-    let from_here = socket.peer_addr().is_ok_and(|peer| peer.ip().to_canonical().is_loopback());
+    let peer = socket.peer_addr().ok().map(|peer| peer.ip().to_canonical());
+    let from_here = peer.is_some_and(|peer| peer.is_loopback());
+    // On a host that answers the tailnet only, its owner's own devices need no password (see session::run).
+    let owner = || host.tailnet_only && peer.is_some_and(|peer| !peer.is_loopback() && tailnet::owner(peer));
     let configuration = host.tls.lock().unwrap().clone();
     let connection = Arc::new(Connection::accept(&configuration, socket, LOGIN_PATIENCE)?);
     let (mut head, began) = (Vec::new(), Instant::now());
@@ -227,7 +268,7 @@ fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
         let accept = ws::accept_key(key);
         connection.write(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes())?;
         let _viewer = host.viewers.clone();
-        session::run(&connection, host);
+        session::run(&connection, host, owner());
         return Ok(());
     }
     // How the host is, for `remote-desktop` on this machine (see status.rs), and for nobody else.
@@ -239,7 +280,8 @@ fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
             if path == "/" {
                 // The page hides its password field when none is needed, and says before the login which version
                 // runs and whether a newer one is out.
-                let open = if host.password.is_empty() { "class=\"open\" " } else { "" };
+                let needless = owner() || (host.password.is_empty() && !host.tailnet_only);
+                let open = if needless { "class=\"open\" " } else { "" };
                 let newer = host.newer.lock().unwrap().clone().map_or(String::new(), |(version, automatic)| {
                     format!("data-newer=\"{version}\" data-automatic=\"{automatic}\" ")
                 });
@@ -302,7 +344,7 @@ mod tests {
     #[test]
     fn udp_follows_the_bound_tcp_address() {
         let (tcp, udp) = super::listen("127.0.0.1:0");
-        assert_eq!(tcp.local_addr().unwrap(), udp.unwrap().local_addr().unwrap());
+        assert_eq!(tcp[0].local_addr().unwrap(), udp.unwrap().local_addr().unwrap());
     }
 
     #[test]

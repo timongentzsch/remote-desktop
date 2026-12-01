@@ -102,10 +102,14 @@ pub fn show() {
     });
     let tailnet_only = certificate::tailscale_name().is_some();
     let open = std::fs::read(password_path()).is_ok_and(|password| password.trim_ascii().is_empty());
-    let who = if tailnet_only { "tailnet only" } else { "anyone who reaches the port" };
-    let password = if open { "no password" } else { "password set" };
+    let who = match (tailnet_only, open) {
+        (true, true) => "your own devices on the tailnet",
+        (true, false) => "your own devices on the tailnet, others with the password",
+        (false, true) => "anyone who reaches the port, no password",
+        (false, false) => "anyone who reaches the port, password set",
+    };
     let mark = if open && !tailnet_only { Mark::Limited } else { Mark::Fine };
-    lines.push((mark, "Address", format!("{}, {who}, {password}", address())));
+    lines.push((mark, "Address", format!("{}, {who}", address())));
     if let Some(running) = &running {
         lines.push(if running.records {
             (Mark::Fine, "Screen", "may record the screen".into())

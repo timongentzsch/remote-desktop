@@ -63,15 +63,18 @@ struct FromClient {
     received: Mutex<Option<rate::Mark>>,
 }
 
-/// Checks the client's login, then streams to it and injects its input until it leaves.
-pub fn run(connection: &Arc<Connection>, host: &Arc<Host>) {
+/// Checks the client's login, then streams to it and injects its input until it leaves. On a host that answers
+/// the tailnet only, the `owner`'s own devices need no password and every other one needs it: without a
+/// password set, only the owner gets in.
+pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: bool) {
     let login = ws::read(&mut &**connection)
         .ok()
         .flatten()
         .and_then(|message| serde_json::from_slice(&message).ok())
         .unwrap_or_default();
     let login = Login::read(&login);
-    if !login::admitted(login.password.as_bytes(), &host.password) {
+    let others_barred = host.tailnet_only && host.password.is_empty();
+    if !owner && (others_barred || !login::admitted(login.password.as_bytes(), &host.password)) {
         return;
     }
     connection.set_patience(SILENCE_LIMIT);

@@ -76,7 +76,7 @@ running, address, what the host may do, updates. Run again, it repairs what is m
 | Option | |
 |---|---|
 | `--tailscale` | Certificate from Tailscale; only devices on the tailnet are answered (see [Certificates](#certificates)). |
-| `--no-password` | No password, without asking. With `--tailscale`, access is what the tailnet's rules allow. |
+| `--no-password` | No password, without asking. With `--tailscale`, only your own devices get in (see [Certificates](#certificates)). |
 | `--port=N` | Another port than 443, where that is taken. Kept by later installs; the address ends in `:N`. |
 | `--auto-update` | Newer versions install themselves (see [Updates](#updates)). Kept by later installs. Linux with systemd, and Windows. |
 
@@ -139,10 +139,12 @@ The host always serves HTTPS: browsers decode video and capture the keyboard on 
 
 **Tailscale (preferred).** `install --tailscale`, on a tailnet with HTTPS certificates enabled. Browsers trust
 the certificate, it renews itself, and the address is `https://<machine>.<tailnet>.ts.net`. Headscale issues
-such certificates from 0.30 on, with `dns.certificates` and a DNS challenge provider. The host then answers
-Tailscale's addresses only (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and the machine itself. Tailscale drops
-those addresses on every other interface, and what a subnet router forwards does not count. Who may connect
-is up to the tailnet's access rules.
+such certificates from 0.30 on, with `dns.certificates` and a DNS challenge provider. The host then listens
+on its tailnet address and on the machine itself only, so no other network sees the port, and it answers
+Tailscale's addresses only (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`); what a subnet router forwards does not
+count. Your own devices, those of the Tailscale user the host's machine is logged in as, need no password.
+Everyone else needs the password, and a host without one lets only your devices in. Tagged devices are
+nobody's.
 
 **Self-signed.** What `install` makes otherwise: valid for 820 days, for the hostname and addresses the
 machine had. Each client trusts it once; on a Mac:
