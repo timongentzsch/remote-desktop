@@ -76,8 +76,5 @@ chmod +x "$directory/remote-desktop"
 
 # Piped into sh, standard input is this script: the password prompt and sudo need the terminal instead.
 # Without one, as over a plain ssh command, no password is set, nothing is guided, and sudo has to need none.
-if (: </dev/tty) 2>/dev/null; then
-    "$directory/remote-desktop" install "$@" </dev/tty
-else
-    "$directory/remote-desktop" install "$@" </dev/null
-fi
+input=/dev/null; (: </dev/tty) 2>/dev/null && input=/dev/tty
+"$directory/remote-desktop" install "$@" <$input
