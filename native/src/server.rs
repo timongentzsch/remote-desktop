@@ -170,11 +170,19 @@ pub fn listen(address: &str) -> (Vec<TcpListener>, io::Result<UdpSocket>) {
         && certificate::tailscale_name().is_some()
     {
         let port = everywhere.port();
-        let tailnet = bind(&SocketAddr::from((tailnet_address(), port)).to_string());
-        let port = tailnet.local_addr().map_or(port, |address| address.port());
-        vec![tailnet, bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)).to_string())]
+        let tailnet = SocketAddr::from((tailnet_address(), port)).to_string();
+        match bind(&tailnet) {
+            Ok(tailnet) => {
+                let port = tailnet.local_addr().map_or(port, |address| address.port());
+                vec![tailnet, listening(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)).to_string())]
+            }
+            // macOS gives a program a port below 1024 on every address only: there the check in `accept`
+            // turns away what the tailnet's address alone would have kept out.
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => vec![listening(&everywhere.to_string())],
+            Err(error) => cannot_listen(&tailnet, error),
+        }
     } else {
-        vec![bind(address)]
+        vec![listening(address)]
     };
     let udp = listeners[0].local_addr().and_then(UdpSocket::bind);
     (listeners, udp)
@@ -194,19 +202,25 @@ fn tailnet_address() -> Ipv4Addr {
     unreachable!()
 }
 
-fn bind(address: &str) -> TcpListener {
+fn listening(address: &str) -> TcpListener {
+    bind(address).unwrap_or_else(|error| cannot_listen(address, error))
+}
+
+/// Binds, waiting `PORT_PATIENCE` for a port that the host before this one still has.
+fn bind(address: &str) -> io::Result<TcpListener> {
     let began = Instant::now();
     loop {
         match TcpListener::bind(address) {
-            Ok(listener) => return listener,
             Err(error) if error.kind() == ErrorKind::AddrInUse && began.elapsed() < PORT_PATIENCE => {
                 thread::sleep(PORT_RETRY)
             }
-            Err(error) => {
-                fail(&format!("cannot listen on {address}: {error}. Another port: remote-desktop install --port=PORT"))
-            }
+            bound => return bound,
         }
     }
+}
+
+fn cannot_listen(address: &str, error: io::Error) -> ! {
+    fail(&format!("cannot listen on {address}: {error}. Another port: remote-desktop install --port=PORT"))
 }
 
 /// Answers TCP connections and starts the UDP endpoint when its port was available.
