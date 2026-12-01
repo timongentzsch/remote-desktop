@@ -116,10 +116,10 @@ impl Firewall {
     }
 }
 
-/// Opens the service to the tailnet.
-pub fn open() {
+/// Opens the service to the tailnet, or closes it.
+pub fn change(open: bool) {
     if let Some(firewall) = Firewall::active() {
-        firewall.change(true);
+        firewall.change(open);
     }
 }
 
@@ -164,12 +164,6 @@ fn host_owns_socket(line: &str, installed: impl Fn(u32) -> bool) -> bool {
             let pid = owner.split_once("\",pid=").and_then(|(_, rest)| rest.split_once(','));
             pid.and_then(|(number, _)| number.parse().ok()).is_some_and(&installed)
         })
-}
-
-pub fn close() {
-    if let Some(firewall) = Firewall::active() {
-        firewall.change(false);
-    }
 }
 
 /// firewalld's rules that let the tailnet's addresses, and nobody else, reach the service.

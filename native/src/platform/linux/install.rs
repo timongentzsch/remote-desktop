@@ -294,7 +294,7 @@ pub fn start() {
             &format!("{rule} && modprobe uinput && udevadm control --reload && udevadm trigger --name-match=uinput"),
         ],
     );
-    firewall::open();
+    firewall::change(true);
 
     write(&desktop_entry_path(), &desktop_entry());
     if has_systemd() {
@@ -338,7 +338,7 @@ pub fn stop() {
     if has_systemd() {
         run("systemctl", &["--user", "daemon-reload"]);
     }
-    firewall::close();
+    firewall::change(false);
     let units = [LOGIN_UNIT, UPDATE_WATCH, UPDATE_UNIT].map(system_unit_path);
     run("sudo", &["rm", "-f", BINARY, UDEV_RULE_PATH, &units[0], &units[1], &units[2]]);
     run("sudo", &["udevadm", "control", "--reload"]);

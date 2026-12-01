@@ -6,15 +6,14 @@
 
 use std::time::Duration;
 
-use crate::platform::linux::{Note, display_config};
+use crate::platform::linux::{Note, display_config, wait_for};
 use crate::screen::Window;
 
 /// The name the session shows the screen by, before Mutter has named it.
 pub const NAME: &str = crate::NAME;
 /// Mutter rearranges its monitors itself as the virtual one goes, and refuses an arrangement set against the one
-/// before: it is set again against the newest, a few times, a moment apart.
-const TRIES: u32 = 5;
-const APART: Duration = Duration::from_millis(200);
+/// before: it is set again against the newest, for up to this long.
+const TRYING: Duration = Duration::from_secs(1);
 /// Notes the machine's arrangement of monitors as it was.
 const NOTE: Note = Note("remote-desktop-gnome-screen");
 
@@ -54,14 +53,11 @@ pub fn restore() {
     let areas = serde_json::from_str(&kept).ok().as_ref().and_then(display_config::from_json);
     if let Some(areas) = areas {
         let apply = || display_config::current().and_then(|now| now.apply(&areas));
-        let mut done = apply();
-        for _ in 1..TRIES {
-            if done.is_ok() {
-                break;
-            }
-            std::thread::sleep(APART);
+        let mut done = Ok(());
+        wait_for(TRYING, || {
             done = apply();
-        }
+            done.is_ok()
+        });
         if let Err(error) = done {
             warn!("could not bring the screens back: {error}");
         }
