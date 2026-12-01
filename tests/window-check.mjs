@@ -1,0 +1,129 @@
+// The window with several machines, against one host in a container: /machines is stood in for in the page, and
+// the machine "other.test" is the same host reached under another name (its WebSocket and WebTransport are sent
+// to the page's host), so that two sessions run side by side. Arguments: the page's address, and the seconds a
+// hidden session lives (60).
+import { sleep, withPage } from './browser.mjs';
+const [address, life = '60'] = process.argv.slice(2);
+const host = new URL(address).host;
+const standIn = `
+  const listed = [
+    { name: 'rd-rate-host', address: 'https://${host}', system: 'linux', version: '0.15.0', here: true },
+    { name: 'other', address: 'https://other.test:8765', system: 'macOS', version: '0.16.0', here: false },
+    { name: 'old', address: 'https://old.test', system: 'windows', version: '0.15.2', here: false },
+  ];
+  const fetching = window.fetch;
+  window.fetch = (url, ...rest) => url === '/machines' ? Promise.resolve(new Response(JSON.stringify(listed))) : fetching(url, ...rest);
+  const mapped = url => String(url).replace('other.test:8765', '${host}').replace('other.test', '${new URL(address).hostname}');
+  const Socket = WebSocket;
+  window.opened = [];
+  window.WebSocket = class extends Socket { constructor(url, ...rest) { super(mapped(url), ...rest); opened.push(String(url)); } };
+  const Transport = window.WebTransport;
+  if (Transport) window.WebTransport = class extends Transport { constructor(url, ...rest) { super(mapped(url), ...rest); } };`;
+const say = (what, result, good) => { console.log(good ? 'ok  ' : 'FAIL', what, JSON.stringify(result)); if (!good) process.exitCode = 1; };
+
+await withPage(address, async ({ command, connect, evaluate }) => {
+  await command('Page.enable', {});
+  await command('Page.addScriptToEvaluateOnNewDocument', { source: standIn });
+  await command('Page.reload', {});
+  await sleep(1500);
+  const strip = () => evaluate(`JSON.stringify([document.body.classList.contains('strip'), $('machines').parentElement === document.body,
+    ...[...$('machines').querySelectorAll('button:not(#add)')].map(b => [b.textContent, b.className, b.ariaCurrent, b.disabled])])`).then(JSON.parse);
+  let r = await strip();
+  say('the strip: this machine first, then the others with their systems; the old one says so and is not offered', r,
+    r[0] && r[1] && r[2][0] === 'rd-rate-hostlinux' && r[3][0] === 'othermacOS' && r[4][0] === 'oldupdate this machine' && r[4][3] === true && r[2][2] === 'true');
+  r = await evaluate(`JSON.stringify([getComputedStyle(document.querySelector('.connect')).top, getComputedStyle($('machines')).height])`);
+  say('the login sits below the strip', r, JSON.parse(r)[0] === '33px');
+  await connect();
+  await sleep(5000);
+  const state = () => evaluate(`JSON.stringify({ shown: shown.machine.name, connected: connected(), pill: $('pill-text').textContent.split(' / ').slice(0, 1).concat($('pill-text').textContent.includes('UDP') ? 'UDP' : 'TCP').join(' '), opened: opened.length,
+    sessions: machines.filter(m => m.session).map(m => [m.name, m.session.live, !!m.session.hidden, m.session.socket?.readyState]),
+    marks: [...$('machines').querySelectorAll('button:not(#add)')].map(b => b.className), canvas: [canvas.width, canvas.height] })`).then(JSON.parse);
+  // Frames drawn in the next two seconds.
+  const drawn = () => evaluate(`(async () => { const draw = context.drawImage.bind(context); let count = 0;
+    context.drawImage = (...a) => { count++; draw(...a); }; await new Promise(done => setTimeout(done, 2000)); context.drawImage = draw; return count; })()`);
+  r = await state();
+  say('this machine connected, over UDP', r, r.connected && r.pill.endsWith('UDP') && r.opened === 1);
+  const click = name => evaluate(`[...$('machines').querySelectorAll('button')].find(b => b.textContent.startsWith('${name}')).click(); true`);
+  await click('other');
+  await sleep(4000);
+  r = await state();
+  say('"other" shown: it connected, this machine hidden with its connection open', r, r.shown === 'other' && r.connected && r.opened === 2 && JSON.stringify(r.sessions[0]) === '["rd-rate-host",true,true,1]' && r.marks[0] === 'live' && r.marks[1] === 'live');
+  r = [await drawn(), (await state()).pill];
+  say('"other" streams', r, r[0] > 30);
+  await sleep(3000);
+  await click('rd-rate-host');
+  await sleep(1500);
+  r = [await drawn(), await state()];
+  say('back to this machine within the minute: it goes on, no new connection', r, r[0] > 30 && r[1].opened === 2 && r[1].connected && JSON.stringify(r[1].sessions[1]) === '["other",true,true,1]');
+  await sleep(2000);
+  r = await state();
+  say('and its video is back on UDP', r.pill, r.pill.endsWith('UDP'));
+  // Away and back at once, while video still takes UDP: a frame to begin with is asked for over UDP.
+  await evaluate(`window.failures = 0; true`);
+  await click('other');
+  await sleep(300);
+  await click('rd-rate-host');
+  await sleep(500);
+  r = [await drawn(), await state()];
+  say('away for 0.3 s and back: it goes on at once, no new connection', r, r[0] > 30 && r[1].opened === 2 && r[1].pill.endsWith('UDP'));
+  console.log(`waiting ${+life + 5} s with "other" hidden`);
+  await sleep((+life + 5) * 1000);
+  r = await state();
+  say('"other", hidden for longer than that, has ended and is marked so', r, JSON.stringify(r.sessions[1]) === '["other",false,true,3]' && r.marks[1] === '' && r.connected);
+  await click('other');
+  await sleep(4000);
+  r = [await drawn(), await state()];
+  say('"other" shown again: a new connection, and it streams', r, r[0] > 30 && r[1].opened === 3 && r[1].connected);
+  // "+" adds a machine by its name: it asks for a password, which is kept with it.
+  await evaluate(`$('add').click(); $('adding').value = 'third.test:9999'; $('adding').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); true`);
+  await sleep(500);
+  r = JSON.parse(await evaluate(`JSON.stringify([shown.machine.name, connected(), getComputedStyle(login.password).display, document.activeElement === login.password, [...$('machines').querySelectorAll('button:not(#add)')].map(b => b.textContent + ':' + b.className), JSON.parse(localStorage.machines)['third.test:9999']])`));
+  say('"+" with third.test:9999: shown, its login asks for the password, its mark says so, kept', r, r[0] === 'third' && !r[1] && r[2] !== 'none' && r[3] && r[4][3] === 'third:asks' && r[5].address === 'https://third.test:9999');
+  r = JSON.parse(await evaluate(`JSON.stringify(Object.keys(JSON.parse(localStorage.machines)))`));
+  say('settings and passwords kept per machine, by host', r, r.includes(host) && r.includes('other.test:8765'));
+  // Settings are the machine's own: changed for "other", they are not this machine's.
+  await click('other');
+  await sleep(3000);
+  await evaluate(`settings.fps.value = '30'; settings.dispatchEvent(new Event('change')); true`);
+  await sleep(500);
+  await click('rd-rate-host');
+  await sleep(1000);
+  r = JSON.parse(await evaluate(`JSON.stringify([settings.fps.value, JSON.parse(localStorage.machines)['other.test:8765'].settings.fps])`));
+  say('a setting changed for "other" stays its own', r, r[0] === '60' && r[1] === '30');
+  await command('Page.reload', {});
+  await sleep(2000);
+  r = (await strip()).slice(2).map(b => b[0] + ':' + b[1]);
+  say('after a reload the added machine is still there', r, r.join() === 'rd-rate-hostlinux:,othermacOS:,oldupdate this machine:,third:asks');
+});
+
+// A phone: no strip; the machines head the menu.
+await withPage(address, async ({ command, connect, evaluate }) => {
+  await command('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
+  await command('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+  await command('Page.enable', {});
+  await command('Page.addScriptToEvaluateOnNewDocument', { source: standIn });
+  await command('Page.reload', {});
+  await sleep(1500);
+  await connect();
+  await sleep(4000);
+  const r = JSON.parse(await evaluate(`$('pill').click(); JSON.stringify([document.body.classList.contains('strip'), $('machines').parentElement === settings, settings.firstElementChild === $('machines'), $('machines').hidden, [...$('machines').children].filter(c => !c.hidden).map(c => c.textContent.trim()), connected()])`));
+  say('phone: no strip, the machines head the menu', r, !r[0] && r[1] && r[2] && !r[3] && r[4].length === 4 && r[5]);
+});
+
+// A browser without WebTransport: video takes the WebSocket, where no frame can be asked for; shown again, the
+// session begins anew.
+await withPage(address, async ({ command, connect, evaluate }) => {
+  await command('Page.enable', {});
+  await command('Page.addScriptToEvaluateOnNewDocument', { source: standIn + 'window.WebTransport = undefined;' });
+  await command('Page.reload', {});
+  await sleep(1500);
+  await connect();
+  await sleep(4000);
+  const click = name => evaluate(`[...$('machines').querySelectorAll('button')].find(b => b.textContent.startsWith('${name}')).click(); true`);
+  await click('other');
+  await sleep(3000);
+  await click('rd-rate-host');
+  await sleep(3000);
+  const r = JSON.parse(await evaluate(`JSON.stringify([connected(), opened.length, $('pill-text').textContent])`));
+  say('TCP only: back to this machine, a new connection, connected over TCP', r, r[0] && r[1] === 3 && r[2].endsWith('TCP'));
+});
