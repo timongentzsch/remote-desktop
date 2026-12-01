@@ -49,8 +49,6 @@ const IN_SIGHT: Duration = Duration::from_secs(1);
 const DOWNLOAD_DELAY: u32 = 25;
 /// Whatever sound takes of the rate, video is left at least one part in this many.
 const MOSTLY_VIDEO: u32 = 2;
-/// Where padding's noise begins (see `padding`); any number but zero does.
-const NOISE_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 /// What the client's messages tell the session's writer.
 struct FromClient {
     /// The highest bitrate it wants, in kbit/s.
@@ -379,7 +377,7 @@ fn send(
 ) {
     let mut congestion = connection.congestion();
     let mut controller = Controller::new(Instant::now(), told.ceiling.load(Ordering::Relaxed), 0);
-    let (mut written, mut patience, mut noise) = (0, LOOK, NOISE_SEED);
+    let (mut written, mut patience) = (0, LOOK);
     let (mut reported, mut frames, mut sending, mut send) = (Instant::now(), 0, Duration::ZERO, 0.0);
     let mut datagrams = link.map(Datagrams::new);
     let (mut by_udp, mut kbps) = (false, rate::start(told.ceiling.load(Ordering::Relaxed)));
@@ -527,15 +525,10 @@ fn send(
             match &mut udp {
                 Some(udp) => {
                     let size = udp.link.room();
-                    let pieces = (0..due.div_ceil(size)).map(|_| {
-                        let mut piece = padding(size, &mut noise);
-                        piece.truncate(size);
-                        piece
-                    });
-                    udp.send(pieces.collect(), kbps);
+                    udp.send((0..due.div_ceil(size)).map(|_| padding(size)).collect(), kbps);
                 }
                 None => {
-                    let piece = ws::frame(ws::BINARY, &padding(due, &mut noise));
+                    let piece = ws::frame(ws::BINARY, &padding(due));
                     if connection.write(&piece).is_err() {
                         break;
                     }
@@ -556,16 +549,12 @@ fn tell_scale(outbox: &Outbox, screen: &VirtualScreen) {
     }
 }
 
-/// A padding message of about `length` bytes. They are noise: a tunnel that compresses cannot shrink them and
-/// so make the link look faster than video will find it.
-fn padding(length: usize, noise: &mut u64) -> Vec<u8> {
-    let mut message = vec![ws::PADDING];
-    while message.len() < length {
-        *noise ^= *noise << 13;
-        *noise ^= *noise >> 7;
-        *noise ^= *noise << 17;
-        message.extend(noise.to_le_bytes());
-    }
+/// A padding message of `length` bytes. They are noise: a tunnel that compresses cannot shrink them and so make
+/// the link look faster than video will find it.
+fn padding(length: usize) -> Vec<u8> {
+    use ring::rand::SecureRandom;
+    let mut message = vec![ws::PADDING; length.max(1)];
+    let _ = ring::rand::SystemRandom::new().fill(&mut message[1..]);
     message
 }
 
@@ -575,10 +564,9 @@ mod tests {
 
     #[test]
     fn padding_is_marked_and_does_not_repeat() {
-        let mut noise = 1;
-        let (first, second) = (padding(4096, &mut noise), padding(4096, &mut noise));
+        let (first, second) = (padding(4096), padding(4096));
         assert_eq!(first[0], ws::PADDING);
-        assert!((4096..4104).contains(&first.len()));
+        assert_eq!(first.len(), 4096);
         assert_ne!(first, second);
     }
 }
