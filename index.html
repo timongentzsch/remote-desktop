@@ -32,7 +32,7 @@
   :is(.option, .steps, .setting) input:focus-visible { outline-offset: 2px; }
 
   /* Connect screen */
-  .connect { position: fixed; inset: 0; box-sizing: border-box; padding: 24px; display: flex; flex-direction: column; align-items: center; justify-content: safe center; gap: 32px; overflow-y: auto; }
+  .connect { position: fixed; inset: var(--strip, 0px) 0 0; box-sizing: border-box; padding: 24px; display: flex; flex-direction: column; align-items: center; justify-content: safe center; gap: 32px; overflow-y: auto; }
   .card { width: 100%; max-width: 360px; display: flex; flex-direction: column; gap: 32px; }
   .host { display: flex; align-items: center; gap: var(--edge); }
   .host h1 { margin: 0; font-size: 16px; font-weight: 500; letter-spacing: .08em; text-transform: uppercase; }
@@ -62,13 +62,31 @@
   .connect .panel { flex: none; max-width: 360px; }
   .connect .panel > :is(.amiss, .notice, .stats, .delay, .actions) { display: none; }
 
+  /* The machines of the window: a strip above the screen, on a phone a list at the top of the menu. Each has a
+     mark: filled while connected, grey while not, a yellow frame where it wants a password. */
+  .strip { --strip: calc(var(--control) + 1px); }
+  .machines { display: flex; overflow-x: auto; background: var(--ground); }
+  body > .machines { border-bottom: 1px solid var(--line); }
+  .panel .machines { flex-direction: column; }
+  .machines button, .machines input { flex: none; height: var(--control); box-sizing: border-box; padding: 0 var(--inset); display: flex; align-items: center; gap: 8px; border: 0; border-right: 1px solid var(--line); background: var(--ground); white-space: nowrap; }
+  .panel .machines :is(button, input) { border-right: 0; }
+  .panel .machines > * + * { border-top: 1px solid var(--line); }
+  .machines small { color: var(--muted); font-size: inherit; }
+  .machines small:empty { display: none; }
+  .machines [aria-current="true"] { box-shadow: inset 0 -2px var(--text); }
+  .machines button:disabled { cursor: default; }
+  .machines button:disabled small { color: var(--warn); }
+  .mark { width: 8px; height: 8px; box-sizing: border-box; background: var(--dim); }
+  .live .mark { background: var(--text); }
+  .asks .mark { border: 1px solid var(--warn); background: none; }
+
   /* Session */
-  canvas { display: none; width: 100%; height: 100%; object-fit: contain; background: var(--ground); cursor: var(--pointer, default); }
+  canvas { display: none; width: 100%; height: calc(100% - var(--strip, 0px)); object-fit: contain; background: var(--ground); cursor: var(--pointer, default); }
   .overlay { display: none; position: fixed; left: 0; right: 0; bottom: var(--edge); box-sizing: border-box; padding: 0 var(--edge); flex-direction: column; align-items: center; gap: 8px; pointer-events: none; }
   .overlay > * { pointer-events: auto; }
   /* The pill and its panel stand where the Menu setting puts them: at the middle of the bottom edge or in a
      corner, the panel on the pill's inner side. */
-  [data-pin^="top"] .overlay { top: var(--edge); bottom: auto; flex-direction: column-reverse; }
+  [data-pin^="top"] .overlay { top: calc(var(--strip, 0px) + var(--edge)); bottom: auto; flex-direction: column-reverse; }
   [data-pin$="left"] .overlay { align-items: flex-start; }
   [data-pin$="right"] .overlay { align-items: flex-end; }
   [data-pin^="top"] { --away: -1; }
@@ -253,6 +271,10 @@
 
 <div class="overlay">
   <form class="panel" id="settings" hidden>
+    <nav class="machines" id="machines" aria-label="Machines" hidden>
+      <button type="button" id="add" aria-label="Add a machine" title="Add a machine by its name or address">+</button>
+      <input id="adding" placeholder="Name or address" aria-label="Machine to add, by name or address" autocapitalize="off" autocomplete="off" spellcheck="false" hidden>
+    </nav>
     <p class="amiss" id="amiss" hidden></p>
     <p class="notice" id="notice"></p>
     <div class="stats">
@@ -385,8 +407,9 @@ const LONGEST_MESSAGE = 60000;
 
 // A session with a machine (its name, and the address of its host): its connection and what ends it, its
 // session to the host's UDP side where there is one, how many moves of the pointer were sent, and what the
-// page keeps of it from one connection to the next. Each part is described where it is used.
-const newSession = machine => ({
+// page keeps of it from one connection to the next. Each part is described where it is used. The machine knows
+// its session.
+const newSession = machine => machine.session = ({
   machine, socket: null, stop: null, path: null, moves: 0, retryUntil: 0, leaving: false, problems: [], ended: '',
   shape: null, sourceSize: canvas, clientWindow: null, windowsScale: undefined, clipboard: '', incoming: null,
   transfer: null, offer: [], failed: '', finished: null, landing: null, pacing: { quietest: Infinity, rate: 1e6, late: false },
@@ -668,7 +691,7 @@ function pieceJoiner(use, ask) {
   const open = new Map();  // by number: the pieces under way and those whole but not yet due
   let due = null;          // the number of the piece to hand on next; null until the stream has begun
   let from = 0;            // pieces before this one are from a way the video has left since
-  let used = NOTHING, missing = NOTHING, timer = 0;
+  let used = NOTHING, missing = NOTHING, timer = 0, newest = 0;
   let base = null, skipped = [];  // where the decoder last began, and the stretches of pieces passed over since
   const has = number => number >= base && number <= used && !skipped.some(([first, end]) => number >= first && number < end);
   const starts = bytes => begins(bytes) || (missing !== NOTHING && base !== null && after(bytes) !== null && has(after(bytes)));
@@ -700,6 +723,7 @@ function pieceJoiner(use, ask) {
       const view = new DataView(datagram.buffer, datagram.byteOffset);
       const number = view.getUint32(1), length = view.getUint32(4) & 0xFFFFFF, base = view.getUint16(8);
       const k = datagram[10], index = datagram[12], size = datagram.length - HEAD;
+      newest = Math.max(newest, number);
       if (number < from || number < (missing !== NOTHING ? missing : due ?? 0)) return;
       if (open.size > MOST_OPEN) open.clear();
       let piece = open.get(number);
@@ -724,6 +748,14 @@ function pieceJoiner(use, ask) {
       clearTimeout(timer);
       open.clear();
       [from, due, missing, timer] = [number, null, NOTHING, 0];
+    },
+    // The decoder begins anew, as when a hidden session is shown again: it has nothing to go on from, and what
+    // comes next is missing, which the host is told as when a piece is lost.
+    again() {
+      clearTimeout(timer);
+      open.clear();
+      [due, base, used, missing, timer] = [null, null, NOTHING, newest + 1, 0];
+      ask();
     },
     // The last piece handed on and the first that is missing, as the host wants to know them.
     status: () => [used, missing],
@@ -869,6 +901,7 @@ function setConnected(on, problem = '', warning = false) {
   $('summary').textContent = problem;
   $('summary').classList.toggle('problem', !!problem);
   $('summary').classList.toggle('warning', warning);
+  showMachines();
 }
 
 // The version that runs, and a newer one with its release notes, in the login page's corner only. Hovering the
@@ -1156,6 +1189,7 @@ $('transfer-cancel').onclick = () => cancelTransfer(shown);
 // have restarted, or have handed over between the login screen and the desktop behind it: until a session's
 // `retryUntil`, unless it is `leaving`.
 const RETRY = 30000, RECONNECT = 1000;  // ms
+const HIDDEN_LIFE = 60000;  // ms a session that is not shown is kept (see `me.hide`)
 // What the host says is wrong with it: what keeps it from controlling its desktop (a session's `problems`, while
 // that is so), and why it does not show its screen (`ended`, until it shows it again). Both stand at the menu's
 // top, for the session shown.
@@ -1245,7 +1279,7 @@ visualViewport.addEventListener('scroll', place);
 // many device pixels each has (a session's `clientWindow`). It is told at login, and again once a resize has
 // settled. A Windows host says the scale it set (`windowsScale`).
 const WINDOW_SETTLE = 300;
-const windowSize = () => [innerWidth, innerHeight, devicePixelRatio];
+const windowSize = () => [innerWidth, innerHeight - (TOUCH ? 0 : $('machines').offsetHeight), devicePixelRatio];
 let resizing;
 function resizeWindow() {
   const me = shown;
@@ -1265,30 +1299,33 @@ function connect(me = shown) {
   me.sourceSize = canvas;
   me.clientWindow = null;
   me.windowsScale = undefined;
-  me.leaving = false;
+  me.screens = null;
+  [me.leaving, me.live, me.hidden] = [false, false, false];
   document.body.classList.toggle('remote-cursor', settings.cursor.value === 'yes');
   const ws = me.socket = new WebSocket(new URL('/ws', me.machine.address.replace(/^http/, 'ws')));
   const send = (...message) => sendTo(me, ...message);
   // A decoder that gave up on what the host can leave out is asked again without it; one that gave up on
   // plain H.264 has nothing left to ask for.
   let undecoded = false;
-  const video = videoPlayer(onHevc => {
+  const player = () => videoPlayer(onHevc => {
     if (onHevc) decodesHevc = Promise.resolve(false);
     else undecoded = true;
     ws.close();
-  }), sound = soundPlayer();
-  let live = false;  // whether the stream has begun, which is what shows that the login was accepted
+  });
+  let video = player(), sound = soundPlayer();
+  // `me.live`: whether the stream has begun, which is what shows that the login was accepted.
   let greeted = false;  // whether the login was sent, which has to be the first message
   let bytes = 0, received = 0, roundTrip = 0;  // `received` counts all that arrived
   let host = { encode: 0, send: 0, kbps: 0, heldBack: false };  // what the host reports once a second
   // Video comes over the WebSocket until the host is reached over UDP, and from then on as datagrams. When it
   // changes its way it begins anew, with a piece that says how to decode: `awaited` while that is still to
   // come on the WebSocket.
-  let byUdp = false, awaited = false;
-  const joiner = pieceJoiner(piece => { byUdp = true; show(piece); }, () => me.path?.say(...joiner.status()));
+  let byUdp = false, awaited = false, viaUdp = false;  // `viaUdp`: video came over UDP once
+  const joiner = pieceJoiner(piece => { byUdp = viaUdp = true; show(piece); }, () => me.path?.say(...joiner.status()));
   // A hidden page is let run so seldom that its word would be stale: it says nothing, and the host goes back
-  // to the WebSocket until it is seen again.
-  const status = setInterval(() => document.hidden || me.path?.say(...joiner.status()), STATUS);
+  // to the WebSocket until it is seen again. So does a session that is not shown.
+  const unseen = () => document.hidden || me.hidden;
+  const status = setInterval(() => unseen() || me.path?.say(...joiner.status()), STATUS);
   // Sound over UDP: a datagram is 8, the packet's number (4 bytes), its length (2), the packet, and the packet
   // before it once more, which is played first where its own datagram got lost.
   let heard = -1;
@@ -1300,21 +1337,38 @@ function connect(me = shown) {
     sound?.play(datagram.subarray(7, 7 + length));
   }
   function show(piece) {
-    if (!live) {
-      live = true;
+    if (me.hidden) return;
+    if (!me.live) {
+      me.live = true;
       me.retryUntil = 0;
       me.ended = '';
       showProblems();
       document.body.classList.remove('waiting');
-      setConnected(true);
       // Kept in this browser so the next visit only needs a click. Anyone using this browser profile can read it.
-      try { localStorage.password = login.password.value; } catch {}
+      keptOf(me.machine).password = login.password.value;
+      keep();
+      setConnected(true);
       // A phone asks before the page reads its clipboard: not as the session starts, over the picture, but
       // when the page is come back to, as after copying in another app.
       if (!TOUCH) offerClipboard();
     }
     video.feed(piece);
   }
+  // Not shown, the session neither decodes nor plays, and ends after HIDDEN_LIFE ms. Shown again, it goes on
+  // from a piece that says how to decode, which is asked for over UDP as when one is lost; where video never
+  // came over UDP there is no asking for one, and the session begins anew.
+  me.hide = () => {
+    me.hidden = true;
+    video.close();
+    sound?.close();
+    me.ending = setTimeout(() => { me.leaving = true; end(); showMachines(); }, HIDDEN_LIFE);
+  };
+  me.resume = () => {
+    if (!viaUdp) return connect(me);
+    clearTimeout(me.ending);
+    [me.hidden, awaited, video, sound] = [false, true, player(), soundPlayer()];
+    joiner.again();
+  };
 
   // The host sends each ping back ahead of any waiting video, so the time it took is close to the network's
   // round trip. A ping also tells the host the last round trip and how much has arrived, which it sets the
@@ -1327,7 +1381,7 @@ function connect(me = shown) {
       showPointer();
       resizeWindow();
     }
-    if (greeted) send('ping', performance.now(), ...(document.hidden ? [0, 0] : [Math.round(roundTrip), received]));
+    if (greeted) send('ping', performance.now(), ...(unseen() ? [0, 0] : [Math.round(roundTrip), received]));
   }, PING);
   let reported = performance.now();
   const report = setInterval(() => {
@@ -1336,7 +1390,7 @@ function connect(me = shown) {
     reported = now;
     bytes = 0;
     const { frames, decode } = video.measure();
-    if (!live || !host.kbps) return;
+    if (!me.live || me.hidden || !host.kbps) return;
     if (frames) send('decode', Math.round(decode * 1000));  // µs: the host weighs colour detail by it too
     showStatistics(Math.round(frames * 1000 / elapsed), { encode: host.encode, send: host.send, network: roundTrip / 2, decode }, kbps, host.kbps, host.heldBack, byUdp ? 'UDP' : 'TCP');
   }, 1000);
@@ -1370,14 +1424,14 @@ function connect(me = shown) {
     },
     'file-failed'(reason) { stopTransfer(me, stopped(me, reason)); },
     clipboard(clip) {
+      if (me !== shown) return;  // the clipboard follows the machine shown
       if (typeof clip === 'string') navigator.clipboard.writeText(me.clipboard = clip).catch(() => {});
       else if (clip.type === PNG) me.incoming = { size: clip.size, pieces: [], got: 0 };
     },
     // The host's screens and the one it shows. The choice is only offered where there is one to make.
-    screens(names, showing) {
-      settings.screen.replaceChildren(...names.map(name => new Option(name)));
-      settings.screen.value = showing;
-      settings.screen.parentElement.hidden = names.length < 2;
+    screens(...screens) {
+      me.screens = screens;
+      if (me === shown) showScreens(...screens);
     },
     // Where to reach the host's UDP side, and the token that says there which session this is.
     udp(port, fingerprint, token) {
@@ -1408,7 +1462,7 @@ function connect(me = shown) {
     [POINTER](data) {
       const view = new DataView(data), [width, height, x, y] = [1, 3, 5, 7].map(at => view.getUint16(at));
       // A shape of no size: the host has no pointer for this page to draw, as it is hidden or in the picture.
-      document.body.classList.toggle('remote-cursor', !width);
+      if (me === shown) document.body.classList.toggle('remote-cursor', !width);
       if (!width) return;
       me.shape = { width, height, x, y, image: new ImageData(new Uint8ClampedArray(data.slice(9)), width, height) };
       showPointer();
@@ -1446,7 +1500,9 @@ function connect(me = shown) {
   };
   // Closing can take a while on a congested link, so a replaced session is silenced at once rather than in onclose.
   const end = me.stop = () => {
-    clearTimeout(resizing);
+    clearTimeout(me.ending);
+    me.live = false;
+    if (me === shown) clearTimeout(resizing);
     clearInterval(ping);
     clearInterval(report);
     clearInterval(status);
@@ -1467,7 +1523,9 @@ function connect(me = shown) {
   };
   ws.onclose = () => {
     if (ws !== me.socket) return;  // connect() already ended this session
+    const live = me.live;
     end();
+    if (me !== shown) return showMachines();  // taken up again once it is shown
     held.clear();
     if (live && !me.leaving) me.retryUntil = performance.now() + RETRY;
     if (!me.leaving && !undecoded && performance.now() < me.retryUntil) {
@@ -1479,7 +1537,10 @@ function connect(me = shown) {
     // A session that never came to be was refused, unless it was left while a try was still under way or the
     // host said why it has no picture to show.
     const refused = !live && !me.leaving && !me.ended;
-    if (refused) try { localStorage.removeItem('password'); } catch {}
+    if (refused) {
+      delete keptOf(me.machine).password;
+      keep();
+    }
     // What the host said is wrong with it stays under the login, all of it.
     const said = [me.ended, ...me.problems].filter(Boolean).join('\n');
     const problem = undecoded ? 'This browser cannot decode the video.' : refused ? 'Could not connect. Is the password right?' : said || 'Disconnected';
@@ -1515,7 +1576,7 @@ const releaseAll = () => held.forEach(code => key(code, false));
 
 function onKey(event) {
   const code = KEYS[event.code];
-  if (!connected() || !code) return;
+  if (!connected() || !code || event.target === $('adding')) return;
   event.preventDefault();
   if (event.repeat) return;  // the remote side generates its own repeats
   key(code, event.type === 'keydown');
@@ -1539,7 +1600,7 @@ canvas.addEventListener('onpointerrawupdate' in canvas ? 'pointerrawupdate' : 'p
   const scale = pictureScale(canvas.clientWidth, canvas.clientHeight);
   const normalise = (position, client, size) =>
     Math.round(Math.min(1, Math.max(0, (position - (client - size * scale) / 2) / (size * scale))) * POINTER_RANGE);
-  const [x, y] = [normalise(event.clientX, canvas.clientWidth, canvas.width), normalise(event.clientY, canvas.clientHeight, canvas.height)];
+  const [x, y] = [normalise(event.clientX, canvas.clientWidth, canvas.width), normalise(event.clientY - canvas.offsetTop, canvas.clientHeight, canvas.height)];
   moveTo(x, y);
 });
 canvas.onmousedown = event => {
@@ -1754,6 +1815,159 @@ keybar.onclick = event => {
   key(+button.value, down);
 };
 
+// ---- Machines ----
+
+// The window holds a session with each of the owner's machines that run a host, as this one lists them (only
+// to the owner's devices, server.rs), and with those added here by name or address: another's machine that
+// lets you in with its password. One is shown at a time, and only it streams (see `me.hide`). Where the list
+// is empty, the page is this machine's alone, as it was before there were several.
+const OPEN = document.documentElement.classList.contains('open');  // this host lets this device in as it is
+const OLDEST = '0.16.0';  // the first version that takes sessions from another machine's page
+const padded = version => version.split('.').map(part => part.padStart(6, '0')).join('.');
+const tooOld = machine => !machine.here && !!machine.version && padded(machine.version) < padded(OLDEST);
+const asks = machine => machine.added || !OPEN;  // whether it wants a password
+let machines = [shown.machine];
+
+// What this browser keeps of each machine, by its host: its settings, whether the numbers are always shown, its
+// password and, where it was added here, its name and address. What was kept before there were several is the
+// page's own host's.
+let kept = {};
+try {
+  kept = JSON.parse(localStorage.machines ?? 'null') ?? { [location.host]: {
+    settings: JSON.parse(localStorage.settings ?? '{}'), shown: localStorage.shown === 'true', password: localStorage.password,
+  } };
+  localStorage.machines = JSON.stringify(kept);
+  for (const name of ['settings', 'shown', 'password']) localStorage.removeItem(name);
+} catch {}
+const keep = () => { try { localStorage.machines = JSON.stringify(kept); } catch {} };
+const keptOf = machine => kept[new URL(machine.address).host] ??= {};
+
+// Puts the shown machine's settings, as kept, into the panel, and its password into the login.
+function loadSettings() {
+  const { settings: saved = {}, shown: always = false, password = '' } = keptOf(shown.machine);
+  settings.reset();
+  showScreens(...shown.screens ?? [saved.screen ? [saved.screen] : [], saved.screen]);  // listed once connected
+  for (const name of SAVED) {
+    if (name in saved) settings[name].value = saved[name];
+    if (settings[name].selectedIndex < 0) settings[name].selectedIndex = 0;  // a saved choice that no longer exists
+  }
+  settings.shown.checked = always;
+  // A phone is shown the host's screen as it is, which it zooms into itself, with the pointer drawn here, and
+  // its menu stays above the trackpad.
+  for (const [name, value] of TOUCH ? [['size', 'host'], ['cursor', 'no'], ['pin', 'bottom'], ['shown']] : []) {
+    if (value) settings[name].value = value;
+    settings[name].closest('label').hidden = true;
+  }
+  login.password.value = password;
+  showChoices();
+}
+// The host's screens and the one it shows. The choice is only offered where there is one to make.
+function showScreens(names, showing) {
+  settings.screen.replaceChildren(...names.map(name => new Option(name)));
+  settings.screen.value = showing;
+  settings.screen.parentElement.hidden = names.length < 2;
+}
+
+// The strip, or the list: each machine's name, its system, and its mark; one too old says so instead and is
+// not offered.
+function showMachines() {
+  const buttons = machines.map(machine => {
+    const button = document.createElement('button'), old = tooOld(machine);
+    button.type = 'button';
+    button.innerHTML = '<span class="mark" aria-hidden="true"></span><span></span><small></small>';
+    button.children[1].textContent = machine.name;
+    button.children[2].textContent = old ? 'update this machine' : machine.system ?? '';
+    button.classList.toggle('live', !!machine.session?.live);
+    button.classList.toggle('asks', asks(machine) && !keptOf(machine).password);
+    button.ariaCurrent = String(machine === shown.machine);
+    button.disabled = old;
+    button.onclick = () => showMachine(machine);
+    return button;
+  });
+  $('machines').replaceChildren(...buttons, $('add'), $('adding'));
+}
+
+// Shows a machine: its session where it goes on, else its login, which connects at once where nothing need be
+// typed. The machine left keeps its session for a while, hidden.
+function showMachine(machine) {
+  if (machine === shown.machine) return;
+  releaseAll();
+  if (shown.live) shown.hide();
+  else {
+    shown.leaving = true;
+    shown.stop?.();
+  }
+  shown = machine.session ?? newSession(machine);
+  [at, zoom] = [null, 1];
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  document.documentElement.classList.toggle('open', !asks(machine));
+  login.password.required = asks(machine);
+  $('host').textContent = machine.name;
+  loadSettings();
+  document.body.classList.remove('waiting');
+  document.body.classList.toggle('remote-cursor', settings.cursor.value === 'yes');
+  showProblems();
+  showTransfer();
+  if (TOUCH) showPanel(false);
+  if (shown.live) {
+    shown.resume();
+    setConnected(true);
+    resizeWindow();
+    if (!TOUCH) offerClipboard();
+  } else {
+    setConnected(false);
+    if (asks(machine) && !login.password.value) return login.password.focus();
+    setConnecting(true);
+    connect();
+  }
+  place();
+}
+
+// "+" takes a machine's name or address, and shows it.
+$('add').onclick = () => {
+  [$('add').hidden, $('adding').hidden] = [true, false];
+  $('adding').focus();
+};
+$('adding').onblur = () => {
+  [$('add').hidden, $('adding').hidden, $('adding').value] = [false, true, ''];
+};
+$('adding').onkeydown = event => {
+  if (event.key === 'Escape') $('adding').blur();
+  if (event.key !== 'Enter') return;
+  event.preventDefault();
+  let address;
+  try { address = new URL(/^https?:\/\//.test($('adding').value) ? $('adding').value : `https://${$('adding').value.trim()}`); }
+  catch { return; }
+  $('adding').blur();
+  let machine = machines.find(known => new URL(known.address).host === address.host);
+  if (!machine) {
+    machine = { name: address.hostname.split('.')[0], address: address.origin, added: true };
+    Object.assign(keptOf(machine), { name: machine.name, address: machine.address });
+    keep();
+    machines.push(machine);
+  }
+  showMachine(machine);
+};
+
+// The machines this host lists, and those added here. A desktop has them in a strip above the screen, a phone at
+// the top of its menu.
+fetch('/machines').then(answer => answer.json()).then(listed => {
+  if (!listed.length) return;
+  const here = listed.find(machine => machine.here) ?? {};
+  Object.assign(shown.machine, here, { address: shown.machine.address });  // reached as the page is
+  const hosts = new Set([location.host, ...listed.map(machine => new URL(machine.address).host)]);
+  const added = Object.entries(kept).filter(([host, { address }]) => address && !hosts.has(host))
+    .map(([, { name, address }]) => ({ name, address, added: true }));
+  machines = [shown.machine, ...listed.filter(machine => !machine.here), ...added];
+  if (!TOUCH) {
+    document.body.prepend($('machines'));
+    document.body.classList.add('strip');
+  }
+  $('machines').hidden = false;
+  showMachines();
+  place();
+}).catch(() => {});
+
 // ---- Controls and start-up ----
 
 // Keyboard Lock, which sends system shortcuts to the remote side, only takes effect in full screen. An iPhone
@@ -1781,10 +1995,11 @@ function showChoices() {
   document.body.classList.toggle('pinned', settings.shown.checked);
 }
 settings.onchange = event => {
-  try {
-    localStorage.settings = JSON.stringify(Object.fromEntries(SAVED.map(name => [name, settings[name].value])));
-    localStorage.shown = settings.shown.checked;
-  } catch {}
+  if (event.target === $('adding')) return;  // on a phone the machines are in the menu
+  Object.assign(keptOf(shown.machine), {
+    settings: Object.fromEntries(SAVED.map(name => [name, settings[name].value])), shown: settings.shown.checked,
+  });
+  keep();
   const { name } = event.target;
   showChoices();
   if (name === 'bitrate' || name === 'patience') send(name, +settings[name].value);  // take effect in the running stream
@@ -1798,30 +2013,14 @@ $('leave').onclick = () => {
 };
 $('fullscreen').onclick = () => document.fullscreenElement ? document.exitFullscreen() : enterFullscreen();
 
-try {
-  const saved = JSON.parse(localStorage.settings);
-  if (saved.screen) settings.screen.add(new Option(saved.screen));  // the host lists its screens once connected
-  for (const name of SAVED) {
-    if (name in saved) settings[name].value = saved[name];
-    if (settings[name].selectedIndex < 0) settings[name].selectedIndex = 0;  // a saved choice that no longer exists
-  }
-} catch {}
-try { settings.shown.checked = localStorage.shown === 'true'; } catch {}
-// A phone is shown the host's screen as it is, which it zooms into itself, with the pointer drawn here, and
-// its menu stays above the trackpad.
-for (const [name, value] of TOUCH ? [['size', 'host'], ['cursor', 'no'], ['pin', 'bottom'], ['shown']] : []) {
-  if (value) settings[name].value = value;
-  settings[name].closest('label').hidden = true;
-}
+loadSettings();
 if (!document.documentElement.requestFullscreen) login.fullscreen.closest('label').hidden = $('fullscreen').hidden = true;
-showChoices();
-try { login.password.value = localStorage.password ?? ''; } catch {}
 // Each box keeps what it was set to, and is as the page marks it until it is set.
 for (const box of [login.fullscreen, login.auto]) {
   try { box.checked = (localStorage[box.name] ?? String(box.defaultChecked)) === 'true'; } catch {}
   box.onchange = () => { try { localStorage[box.name] = box.checked; } catch {} };
 }
-login.password.required = !document.documentElement.classList.contains('open');
+login.password.required = !OPEN;
 $('host').textContent = location.hostname.replace(/\.local$/, '') || 'Remote Desktop';
 setConnected(false);
 // The host writes a newer version it knows of into the page (server.rs), so that it shows before the login.
