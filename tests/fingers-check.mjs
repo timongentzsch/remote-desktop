@@ -10,7 +10,7 @@ await withPage(process.argv[2], async ({ command, connect, evaluate }) => {
   await sleep(1500);
   await connect();
   await sleep(4000);
-  await evaluate(`window.sent = []; socket.send = data => { typeof data === 'string' && !/^\\["(ping|decode)"/.test(data) && sent.push(data); }; true`);
+  await evaluate(`window.sent = []; shown.socket.send = data => { typeof data === 'string' && !/^\\["(ping|decode)"/.test(data) && sent.push(data); }; true`);
   const pad = JSON.parse(await evaluate(`JSON.stringify((r => [r.left, r.top, r.width, r.height])($('pad').getBoundingClientRect()))`));
   const padY = pad[1] + pad[3] / 2, pictureY = 200;
   // The fingers that are down, as [x, y] or [x, y, which finger]; for touchEnd, those that lift, or none for all.
@@ -116,6 +116,6 @@ await withPage(process.argv[2], async ({ command, connect, evaluate }) => {
   await touch('touchEnd', []);
   say('picture, three fingers then two, moved a pixel: the zoom does not jump', { zoom: after }, Math.abs(after - 3.33) < .05);
   // The arrow that stands in for the host's pointer is 24 of the host's pixels high, whatever the zoom.
-  r = JSON.parse(await evaluate(`JSON.stringify([1, 4].map(times => { zoom = times; place(); return parseFloat(document.documentElement.style.getPropertyValue('--point-size')) / (canvas.getBoundingClientRect().width / sourceSize.width); }))`));
+  r = JSON.parse(await evaluate(`JSON.stringify([1, 4].map(times => { zoom = times; place(); return parseFloat(document.documentElement.style.getPropertyValue('--point-size')) / (canvas.getBoundingClientRect().width / shown.sourceSize.width); }))`));
   say('the arrow is 24 of the host\'s pixels high at every zoom', r, r.every(height => Math.abs(height - 24) < .01));
 });

@@ -58,9 +58,9 @@ async function waitForSize(evaluate, expected, checkScale = false) {
   let last;
   do {
     await sleep(100);
-    last = await evaluate(`connected() && sourceSize !== canvas &&
-      [sourceSize.width, sourceSize.height, canvas.width, canvas.height,
-      ${checkDpi ? '('+markerWidth.toString()+')()' : 'null'}, ${checkScale ? 'window.scaleReply ? windowsScale : null' : 'null'}]`);
+    last = await evaluate(`connected() && shown.sourceSize !== canvas &&
+      [shown.sourceSize.width, shown.sourceSize.height, canvas.width, canvas.height,
+      ${checkDpi ? '('+markerWidth.toString()+')()' : 'null'}, ${checkScale ? 'window.scaleReply ? shown.windowsScale : null' : 'null'}]`);
     if (!last) continue;
     const [width, height, videoWidth, videoHeight, dpi, scale] = last;
     if (width === videoWidth && height === videoHeight && (!checkDpi || dpi !== null) &&

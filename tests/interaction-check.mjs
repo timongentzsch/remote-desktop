@@ -34,7 +34,7 @@ if (result.scroll.updates < 4 || result.drag.updates < 4 || result.click.some(de
 
 // Runs inside the real browser client.
 async function measure(seconds, idleSeconds) {
-  const ws = socket, wait = ms => new Promise(done => setTimeout(done, ms));
+  const ws = shown.socket, wait = ms => new Promise(done => setTimeout(done, ms));
   const move = (x,y) => moveTo(Math.round(x * POINTER_RANGE),Math.round(y * POINTER_RANGE));
   const reset = async () => { key(KEYS.Home,true); key(KEYS.Home,false); await wait(500); };
   move(.8,.75);
@@ -111,6 +111,6 @@ async function measure(seconds, idleSeconds) {
     click.push(sample('click') === old ? null : Math.round(performance.now()-start));
     await wait(75 + i%5*3);
   }
-  if (ws !== socket || ws.readyState !== WebSocket.OPEN) throw Error('Session changed during measurement');
+  if (ws !== shown.socket || ws.readyState !== WebSocket.OPEN) throw Error('Session changed during measurement');
   return {scroll, drag, idle, click, picture: $('now-picture').textContent, rate: $('now-bitrate').textContent};
 }
