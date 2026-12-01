@@ -344,13 +344,6 @@ pub fn stop() {
     run("sudo", &["udevadm", "control", "--reload"]);
 }
 
-/// The firewall lets the tailnet in, also where an earlier version let everyone in.
-pub fn follow_certificate() {
-    if std::path::Path::new(BINARY).exists() {
-        firewall::follow_certificate();
-    }
-}
-
 /// The service runs as this user and renews the certificate itself, which Tailscale only lets its operator do.
 pub fn allow_tailscale() {
     let user = std::env::var("USER").unwrap_or_else(|_| fail("USER is not set"));

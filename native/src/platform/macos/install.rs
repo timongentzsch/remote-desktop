@@ -162,9 +162,6 @@ pub fn stop() {
     println!("macOS keeps its permissions for remote-desktop: remove them under System Settings, Privacy & Security.");
 }
 
-/// The host itself answers only the tailnet where the certificate is Tailscale's: there is no firewall to follow.
-pub fn follow_certificate() {}
-
 /// Tailscale on a Mac lets its user have certificates.
 pub fn allow_tailscale() {}
 

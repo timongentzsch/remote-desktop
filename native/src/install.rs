@@ -46,8 +46,7 @@ pub fn install(no_password: bool, chosen: Option<u16>, auto_update: bool) {
     status::show();
 }
 
-/// `remote-desktop uninstall`: undoes `install`. The password and certificate stay, so installing again keeps
-/// the address clients already trust.
+/// `remote-desktop uninstall`: undoes `install`. The password and certificate stay, for installing again.
 pub fn uninstall() {
     service::stop();
     println!(
@@ -60,7 +59,6 @@ pub fn uninstall() {
 /// name changed.
 pub fn renew_certificate() {
     use_tailscale();
-    service::follow_certificate();
     println!("The certificate changed.");
     restart();
     println!("Clients open {}", status::address());

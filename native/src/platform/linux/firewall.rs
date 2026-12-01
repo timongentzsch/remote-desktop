@@ -129,13 +129,6 @@ pub fn check_port(port: u16) {
     check_listeners(port, Firewall::active().is_some());
 }
 
-pub fn follow_certificate() {
-    if let Some(firewall) = Firewall::active() {
-        check_listeners(port(), true);
-        firewall.change(true);
-    }
-}
-
 fn check_listeners(number: u16, udp: bool) {
     // The kernel's socket tables need no extra packages or privileges. Ask ss for owners only if
     // something is listening, or if the tables are unavailable. IPv6 can be disabled in the kernel.

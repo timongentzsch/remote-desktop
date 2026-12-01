@@ -1,8 +1,8 @@
 #!/bin/sh
 # A stand-in for Tailscale's command in the install tests, whose containers are on no tailnet: the tailnet allows
 # HTTPS certificates, this machine is host.example.ts.net, its tailnet address is the container's own, and every
-# device on it is the same user's. `cert` makes a certificate for the name with openssl. The tests copy it to
-# /fake/tailscale.
+# device on it is the same user's. `cert` makes a certificate for the name with openssl, also the one for
+# localhost that the other tests serve with (desktop.sh). The install tests copy it to /fake/tailscale.
 name=host.example.ts.net
 case $1 in
     status) echo "{\"Self\": {\"DNSName\": \"$name.\", \"UserID\": 1}, \"CertDomains\": [\"$name\"]}" ;;

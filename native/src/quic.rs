@@ -21,9 +21,10 @@ use quinn_proto::{
     Connection, ConnectionHandle, DatagramEvent, Dir, EndpointConfig, Event, ServerConfig, StreamEvent,
     TransportConfig, VarInt,
 };
-use rcgen::KeyPair;
+use rcgen::{CertificateParams, KeyPair};
 use ring::rand::SecureRandom;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use time::OffsetDateTime;
 
 use crate::certificate::{self, RENEWAL};
 use crate::platform::Waker;
@@ -190,7 +191,12 @@ impl ControllerFactory for Counters {
 
 /// A certificate made for this endpoint alone, and its SHA-256 fingerprint.
 fn certificate() -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>, [u8; 32]), String> {
-    let parameters = certificate::parameters(VALID_DAYS)?;
+    // From a day ago on, so that a client whose clock is a little behind takes it too. Pinned by its fingerprint,
+    // it needs no names.
+    let mut parameters = CertificateParams::default();
+    let now = OffsetDateTime::now_utc();
+    parameters.not_before = now - time::Duration::days(1);
+    parameters.not_after = now + time::Duration::days(VALID_DAYS);
     let key = KeyPair::generate().map_err(|error| error.to_string())?;
     let certificate = parameters.self_signed(&key).map_err(|error| error.to_string())?;
     let fingerprint = ring::digest::digest(&ring::digest::SHA256, certificate.der());

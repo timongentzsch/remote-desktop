@@ -39,9 +39,17 @@ session_up() {
   sleep 2
 }
 
+# No password, and a certificate for localhost and 127.0.0.1 made as tailscale-standin makes Tailscale's: the
+# host makes none itself.
+host_ready() {
+  ./remote-desktop password --none >/dev/null
+  ./tailscale-standin cert --cert-file ~/.config/remote-desktop/certificate.pem \
+    --key-file ~/.config/remote-desktop/key.pem localhost
+}
+
 # The host without a password on 127.0.0.1:8765, logging to /tmp/host.log, and how it exited.
 host_up() {
-  ./remote-desktop password --none >/dev/null
+  host_ready
   (./remote-desktop serve 127.0.0.1:8765 >>/tmp/host.log 2>&1; echo "host exited with status $?" >>/tmp/host.log) &
   sleep 2
 }

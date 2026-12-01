@@ -57,8 +57,7 @@ pub fn wait() -> Option<Running> {
 pub fn address() -> String {
     // A browser takes HTTPS's own port as said.
     let port = if port() == PORT { String::new() } else { format!(":{}", port()) };
-    let name = certificate::tailscale_name().unwrap_or_else(|| certificate::names().remove(0));
-    format!("https://{name}{port}")
+    format!("https://{}{port}", certificate::tailscale_name().unwrap_or_default())
 }
 
 /// A line of the status: ✓ fine, ! works with a limit, ✗ in the way.

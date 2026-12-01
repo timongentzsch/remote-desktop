@@ -119,11 +119,6 @@ pub fn stop() {
     let _ = std::fs::remove_file(binary().with_extension("old")); // what an update leaves (see update.rs)
 }
 
-/// The rule lets the tailnet in, also where an earlier version let everyone in.
-pub fn follow_certificate() {
-    open_firewall();
-}
-
 /// Tailscale on Windows lets its user have certificates.
 pub fn allow_tailscale() {}
 

@@ -36,5 +36,5 @@ video)
   mpv --really-quiet --vo=wlshm --loop $place $clip >/tmp/mpv.log 2>&1 & ;;
 *) sway_up 'output * resolution 1920x1080' 'exec foot -F sh -c "ls -l /usr/bin; sleep 100000"' ;;
 esac
-./remote-desktop password --none >/dev/null
+host_ready
 exec ./remote-desktop serve 0.0.0.0:8765

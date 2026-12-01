@@ -1,4 +1,4 @@
-//! What the local Tailscale says: this machine's address on the tailnet, and whose a device on it is.
+//! What the local Tailscale says: this machine's name and address on the tailnet, and whose a device on it is.
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::process::Command;
@@ -11,12 +11,29 @@ pub fn address() -> Option<Ipv4Addr> {
     String::from_utf8_lossy(&output.stdout).trim().parse().ok()
 }
 
+/// This machine's name on its tailnet, which Tailscale's certificate is for.
+pub fn name() -> Result<String, String> {
+    certificate_name(&tailscale(&["status", "--json"])?)
+}
+
+/// The name in `tailscale status --json`, if the tailnet gives certificates for it.
+fn certificate_name(status: &Value) -> Result<String, String> {
+    let name = status["Self"]["DNSName"].as_str().unwrap_or("").trim_end_matches('.');
+    let domains = status["CertDomains"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if name.is_empty() || !domains.iter().any(|domain| domain.as_str() == Some(name)) {
+        return Err(
+            "this tailnet has no HTTPS certificates; enable them in the Tailscale admin console under DNS".into()
+        );
+    }
+    Ok(name.to_string())
+}
+
 /// Whether the device at `peer` belongs to the user this machine is logged in to Tailscale as. A tagged device
 /// belongs to no user, and an address Tailscale does not know to nobody.
 pub fn owner(peer: IpAddr) -> bool {
-    let me = tailscale(&["status", "--json"]).and_then(|status| status["Self"]["UserID"].as_u64());
+    let me = tailscale(&["status", "--json"]).ok().and_then(|status| status["Self"]["UserID"].as_u64());
     let them = tailscale(&["whois", "--json", &peer.to_canonical().to_string()]);
-    them.is_some_and(|them| same_user(me, &them))
+    them.is_ok_and(|them| same_user(me, &them))
 }
 
 fn same_user(me: Option<u64>, them: &Value) -> bool {
@@ -24,9 +41,12 @@ fn same_user(me: Option<u64>, them: &Value) -> bool {
     !tagged && me.is_some() && them["UserProfile"]["ID"].as_u64() == me
 }
 
-fn tailscale(arguments: &[&str]) -> Option<Value> {
-    let output = Command::new("tailscale").args(arguments).output().ok()?;
-    output.status.success().then(|| serde_json::from_slice(&output.stdout).ok()).flatten()
+fn tailscale(arguments: &[&str]) -> Result<Value, String> {
+    let output = Command::new("tailscale").args(arguments).output().map_err(|error| {
+        format!("the host runs on Tailscale, and its command tailscale cannot be run ({error}): https://tailscale.com/download")
+    })?;
+    let said = output.status.success().then(|| serde_json::from_slice(&output.stdout).ok()).flatten();
+    said.ok_or_else(|| "tailscale is not running or not logged in".into())
 }
 
 #[cfg(test)]
@@ -43,5 +63,13 @@ mod tests {
         assert!(!super::same_user(Some(3), &device(3, json!(["tag:server"]))));
         assert!(!super::same_user(None, &device(3, Value::Null)));
         assert!(!super::same_user(Some(3), &json!({})));
+    }
+
+    #[test]
+    fn reads_the_tailnet_name() {
+        let status = json!({"Self": {"DNSName": "desk.example.ts.net."}, "CertDomains": ["desk.example.ts.net"]});
+        assert_eq!(super::certificate_name(&status).as_deref(), Ok("desk.example.ts.net"));
+        let without_certificates = json!({"Self": {"DNSName": "desk.example.ts.net."}, "CertDomains": null});
+        assert!(super::certificate_name(&without_certificates).unwrap_err().contains("HTTPS certificates"));
     }
 }
