@@ -41,19 +41,18 @@ const LARGEST_PACKET: usize = 1 << 16;
 const SMALLEST_DATAGRAM: u16 = 1200;
 
 /// The first bytes on the stream that carries this side's HTTP/3 settings: the stream's kind (control), then a
-/// SETTINGS frame of pairs. Browsers of different ages ask for different ones before they open a session.
+/// SETTINGS frame of pairs: what a browser asks for before it opens a session. Chrome speaks WebTransport's
+/// draft 02, and the later drafts' sessions at a time are there for when it moves on.
 #[rustfmt::skip]
 const SETTINGS: &[u8] = &[
-    0x00, 0x04, 28,
+    0x00, 0x04, 18,
     0x08, 1,                                              // extended CONNECT
     0x33, 1,                                              // datagrams
-    0x80, 0xFF, 0xD2, 0x77, 1,                            // datagrams, as older drafts named it
-    0xAB, 0x60, 0x37, 0x42, 1,                            // WebTransport, as older drafts named it
-    0xAB, 0x60, 0x37, 0x43, 1,                            // sessions at a time, as older drafts named it
+    0xAB, 0x60, 0x37, 0x42, 1,                            // WebTransport, as draft 02 names it
     0xC0, 0x00, 0x00, 0x00, 0xC6, 0x71, 0x70, 0x6A, 1,    // sessions at a time
 ];
-/// The answer to a browser's request for a session: a HEADERS frame saying ":status: 200" and, for browsers
-/// that speak the protocol's older draft, that this side does too.
+/// The answer to a browser's request for a session: a HEADERS frame saying ":status: 200" and that this side
+/// speaks draft 02.
 const ACCEPTED: &[u8] = b"\x01\x29\x00\x00\xD9\x27\x15sec-webtransport-http3-draft\x07draft02";
 /// A session's datagrams begin with the number of the stream it was asked for on, divided by four. A browser
 /// asks on its first stream, so that is 0.
@@ -191,9 +190,9 @@ impl ControllerFactory for Counters {
 
 /// A certificate made for this endpoint alone, and its SHA-256 fingerprint.
 fn certificate() -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>, [u8; 32]), String> {
-    // From a day ago on, so that a client whose clock is a little behind takes it too. Pinned by its fingerprint,
-    // it needs no names.
-    let mut parameters = CertificateParams::default();
+    // From a day ago on, so that a client whose clock is a little behind takes it too. Chrome takes it by its
+    // fingerprint whatever name it has, but not one without any.
+    let mut parameters = CertificateParams::new(vec!["localhost".to_string()]).map_err(|error| error.to_string())?;
     let now = OffsetDateTime::now_utc();
     parameters.not_before = now - time::Duration::days(1);
     parameters.not_after = now + time::Duration::days(VALID_DAYS);
