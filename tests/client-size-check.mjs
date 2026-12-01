@@ -1,5 +1,4 @@
 // Resize one Client session, then check the original desktop from a fresh browser after disconnect.
-import { readFileSync } from 'node:fs';
 import { sleep, withPage } from './browser.mjs';
 
 const [address, ...args] = process.argv.slice(2);
@@ -12,8 +11,7 @@ const steps = args.map(arg => {
 });
 const checkDpi = steps.some(step => Number.isFinite(step.expected[2]));
 if (checkDpi && steps.some(step => !Number.isFinite(step.expected[2]))) throw Error('Specify Windows DPI for each step');
-const password = process.env.PASSWORD_FILE ? readFileSync(process.env.PASSWORD_FILE, 'utf8').trimEnd() : '';
-const login = (connect, size) => connect(`settings.size.value=${JSON.stringify(size)}; login.password.value=${JSON.stringify(password)}`);
+const login = (connect, size) => connect(`settings.size.value=${JSON.stringify(size)}`);
 
 const original = await withPage(address, async ({connect, evaluate}) => {
   await login(connect, 'host');
