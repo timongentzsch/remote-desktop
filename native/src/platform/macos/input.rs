@@ -19,8 +19,8 @@ type Event = *mut c_void;
 
 unsafe extern "C" {
     /// In capture.m.
-    fn ask_permissions();
-    fn may_control() -> bool;
+    safe fn ask_permissions();
+    safe fn may_control() -> bool;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -121,13 +121,13 @@ impl Input {
     /// Has macOS ask its user, once, to let the host record the screen and control the Mac. The host serves
     /// meanwhile, and its clients are told what it may not do yet (`problems`, and capture.rs for the screen).
     pub fn open() -> Self {
-        unsafe { ask_permissions() };
+        ask_permissions();
         Self { source: unsafe { CGEventSourceCreate(HID_SYSTEM_STATE) }, held: Mutex::default() }
     }
 
     /// What keeps the host from controlling the Mac, in words for the client's page.
     pub fn problems(&self) -> Vec<&'static str> {
-        if unsafe { may_control() } { Vec::new() } else { vec![NOT_CONTROLLING] }
+        if may_control() { Vec::new() } else { vec![NOT_CONTROLLING] }
     }
 
     pub fn key(&self, code: u16, down: bool) {

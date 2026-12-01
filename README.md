@@ -46,8 +46,8 @@ every character.
 **macOS** 12.3 or newer on Apple Silicon, with x264; sound needs macOS 13. The size Client uses a virtual
 display interface that is not public.
 
-**Windows** 10 and 11 on x86_64, with x264 (NVENC is built in, untried), one viewer per display. Where a
-driver draws the pointer into the picture and Windows cannot leave it out, the pointer comes with the video.
+**Windows** 10 (version 2004 or newer) and 11 on x86_64, with x264 (NVENC is built in, untried), one viewer per
+display. Windows 10 draws a yellow frame around the display while it is shared.
 Not yet: the login screen, consent prompts, and input into programs that run as administrator.
 
 **Client:** Chrome. It needs WebCodecs; Keyboard Lock, in full screen, for shortcuts such as Alt+Tab; and
@@ -214,7 +214,7 @@ The Windows binary is built on Linux too, with mingw-w64 and the target `x86_64-
         linux/                 Wayland and X11 capture, PipeWire and PulseAudio, uinput, the clipboard,
                                the login screen, install with systemd, ufw and firewalld, the virtual screen
         macos/                 ScreenCaptureKit, CGEvent input, the virtual display, install as a LaunchAgent
-        windows/               Desktop Duplication, SendInput, WASAPI, the clipboard, install from the Run key
+        windows/               Graphics Capture, SendInput, WASAPI, the clipboard, install from the Run key
     tests/                     the regression on every kind of desktop, and tools for measuring
 
 To extend it: another operating system is a module in `platform/` that provides the names `platform/mod.rs`

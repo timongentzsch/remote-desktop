@@ -8,7 +8,6 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, GetHGlobalFromStream};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, STREAM_SEEK_CUR};
-use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::core::Result;
 
 /// A bitmap's pixels: blue, green, red and alpha, a byte each, rows from the top.
@@ -115,12 +114,5 @@ fn encode_png(pixels: &Pixels) -> Result<Vec<u8>> {
     let mut written = 0;
     unsafe { stream.Seek(0, STREAM_SEEK_CUR, Some(&mut written)) }?;
     let memory = unsafe { GetHGlobalFromStream(&stream) }?;
-    let pointer = unsafe { GlobalLock(memory) }.cast::<u8>();
-    if pointer.is_null() {
-        return Err(windows::core::Error::from_thread());
-    }
-    let length = (written as usize).min(unsafe { GlobalSize(memory) });
-    let png = unsafe { std::slice::from_raw_parts(pointer, length) }.to_vec();
-    let _ = unsafe { GlobalUnlock(memory) };
-    Ok(png)
+    super::global_bytes(memory, written as usize).ok_or_else(windows::core::Error::from_thread)
 }

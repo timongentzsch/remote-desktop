@@ -6,17 +6,20 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
-pub use super::unix::{fd, hostname, serve_quietly, without_echo, write_private};
+pub use super::unix::{fd, hostname, serve_quietly, without_echo};
 use crate::screen::Screen;
 
 /// Where the password and the certificate are kept: the user's Application Support.
 pub fn data_directory() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    home.join("Library/Application Support").join(crate::NAME)
+    home().join("Library/Application Support").join(crate::NAME)
 }
 
 pub fn downloads() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Downloads")
+    home().join("Downloads")
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
 }
 
 pub mod audio;

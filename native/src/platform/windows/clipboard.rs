@@ -11,7 +11,7 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
     OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
@@ -84,15 +84,7 @@ fn read(window: HWND, png: u32) -> Option<Clip> {
 /// A copy of what the open clipboard holds in `format`, unless it is larger than an image may be.
 fn held(format: u32) -> Option<Vec<u8>> {
     let memory = HGLOBAL(unsafe { GetClipboardData(format) }.ok()?.0);
-    let size = unsafe { GlobalSize(memory) };
-    let pointer = unsafe { GlobalLock(memory) }.cast::<u8>();
-    if pointer.is_null() || size > IMAGE_LIMIT {
-        let _ = unsafe { GlobalUnlock(memory) };
-        return None;
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(pointer, size) }.to_vec();
-    let _ = unsafe { GlobalUnlock(memory) };
-    Some(bytes)
+    super::global_bytes(memory, IMAGE_LIMIT + 1).filter(|bytes| bytes.len() <= IMAGE_LIMIT)
 }
 
 /// Puts `clip` on the clipboard, owned by `window`: text, an image as PNG and as a bitmap, or files as copied.

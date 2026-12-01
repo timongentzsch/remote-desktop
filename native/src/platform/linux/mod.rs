@@ -20,7 +20,7 @@ mod typing;
 pub mod virtual_screen;
 mod xserver;
 
-pub use super::unix::{fd, hostname, serve_quietly, without_echo, write_private};
+pub use super::unix::{fd, hostname, serve_quietly, without_echo};
 pub use install::{data_directory, downloads};
 
 use std::path::PathBuf;

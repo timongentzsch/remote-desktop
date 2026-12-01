@@ -13,7 +13,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows::core::{HSTRING, Owned, PCWSTR, w};
 
-use super::{data_directory, display_mode, write_private};
+use super::{data_directory, display_mode};
+use crate::platform::write_private;
 use crate::screen::{self, Window};
 
 /// Names the display a client has and the scale step it had, for a host that ends without giving them back.
@@ -181,11 +182,6 @@ impl Drop for VirtualScreen {
     fn drop(&mut self) {
         let device = PCWSTR(self.device.as_ptr());
         let scale_owned = self.scale.as_mut().is_some_and(Scale::owned);
-        if let Some(scale) = &mut self.scale
-            && scale_owned
-        {
-            scale.restore();
-        }
         if let Some(applied) = &self.applied
             && !same_mode(applied, &self.original)
             && display_mode(device, ENUM_CURRENT_SETTINGS).is_some_and(|current| same_mode(&current, applied))
@@ -194,12 +190,12 @@ impl Drop for VirtualScreen {
             if result != DISP_CHANGE_SUCCESSFUL {
                 warn!("could not restore the display mode of {} (Windows {})", self.name, result.0);
             }
-            // A lower resolution may have hidden the original scale until the original mode returned.
-            if let Some(scale) = &mut self.scale
-                && scale_owned
-            {
-                scale.restore();
-            }
+        }
+        // After the mode: a lower resolution may hide the original scale until the original mode returns.
+        if let Some(scale) = &mut self.scale
+            && scale_owned
+        {
+            scale.restore();
         }
         let _ = std::fs::remove_file(leftover_path());
     }
