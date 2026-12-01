@@ -9,16 +9,9 @@ def test_tls():
     return context
 
 
-def video_frame(data):
-    """An FLV video tag containing a coded frame. Byte 12 is zero for decoder configuration."""
-    return len(data) >= 13 and data[0] == 9 and data[12] == 1
-
-
 class WebSocket:
-    def __init__(self, host, port, context=None, name=None):
-        self.socket = socket.create_connection((host, port))
-        if context is not None:
-            self.socket = context.wrap_socket(self.socket, server_hostname=name or host)
+    def __init__(self, host, port, context, name):
+        self.socket = context.wrap_socket(socket.create_connection((host, port)), server_hostname=name)
         key = base64.b64encode(os.urandom(16))
         self.socket.sendall(b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                             b"Sec-WebSocket-Key: " + key + b"\r\nSec-WebSocket-Version: 13\r\n\r\n")
