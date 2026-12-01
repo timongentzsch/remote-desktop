@@ -10,7 +10,7 @@ use crate::platform::clip::{IMAGE_LIMIT, TEXT_LIMIT};
 use crate::platform::inbox;
 
 unsafe extern "C" {
-    fn pasteboard_changes() -> c_long;
+    safe fn pasteboard_changes() -> c_long;
     fn pasteboard_read(out: *mut c_char, capacity: c_long, image: *mut c_int) -> c_long;
     fn pasteboard_write(bytes: *const c_char, length: c_long, image: c_int);
     fn pasteboard_read_files(out: *mut c_char, capacity: c_long) -> c_long;
@@ -20,7 +20,7 @@ unsafe extern "C" {
 /// Shares the clipboard until `shared.stop` is set.
 pub fn run(inbox: &Inbox, shared: &Shared, copied: Copied) -> Result<(), String> {
     let mut buffer = vec![0u8; IMAGE_LIMIT];
-    let changes = || unsafe { pasteboard_changes() } as i64;
+    let changes = || pasteboard_changes() as i64;
     inbox::share(inbox, shared, copied, changes, put, || read(&mut buffer));
     Ok(())
 }

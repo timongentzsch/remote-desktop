@@ -111,12 +111,26 @@ pub fn run_main(serve: impl FnOnce() + Send + 'static) -> ! {
 // Where the password and certificate are kept, where uploaded files go (`downloads()`), the machine's name,
 // typing the password unseen, and a host that runs without a terminal saying what it says somewhere it is kept
 // (`serve_quietly()`).
-pub use os::{data_directory, downloads, hostname, serve_quietly, without_echo, write_private};
+pub use os::{data_directory, downloads, hostname, serve_quietly, without_echo};
+
+/// Writes a file only its owner can read, creating the directory it lives in. On Windows it inherits the
+/// access of the user's own directory it is in.
+pub fn write_private(path: &std::path::Path, contents: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::fs::create_dir_all(path.parent().unwrap())
+        .and_then(|()| options.open(path))
+        .and_then(|mut file| file.write_all(contents))
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
 
 /// Whether the host may record the screen, which only macOS asks its user for.
 pub fn may_record() -> bool {
     #[cfg(target_os = "macos")]
-    return os::capture::may_record_now();
+    return os::capture::may_record();
     #[cfg(not(target_os = "macos"))]
     true
 }

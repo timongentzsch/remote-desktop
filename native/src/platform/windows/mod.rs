@@ -7,7 +7,7 @@ use std::fs::File;
 use std::os::windows::io::IntoRawHandle;
 use std::path::PathBuf;
 
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{HANDLE, HGLOBAL};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE,
@@ -17,6 +17,7 @@ use windows::Win32::System::Console::{
     CONSOLE_MODE, ENABLE_ECHO_INPUT, FreeConsole, GetConsoleMode, GetConsoleProcessList, GetStdHandle,
     STD_ERROR_HANDLE, STD_INPUT_HANDLE, SetConsoleMode, SetStdHandle,
 };
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::core::PCWSTR;
 
 use crate::screen::Screen;
@@ -50,11 +51,16 @@ pub fn downloads() -> PathBuf {
     }
 }
 
-/// Writes a file in the user's own directory, whose access it inherits, creating the directory.
-pub fn write_private(path: &std::path::Path, contents: &[u8]) -> Result<(), String> {
-    std::fs::create_dir_all(path.parent().unwrap())
-        .and_then(|()| std::fs::write(path, contents))
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))
+/// A copy of at most the first `limit` bytes of a block of global memory, or nothing if it cannot be locked.
+fn global_bytes(memory: HGLOBAL, limit: usize) -> Option<Vec<u8>> {
+    let pointer = unsafe { GlobalLock(memory) }.cast::<u8>();
+    if pointer.is_null() {
+        return None;
+    }
+    let length = limit.min(unsafe { GlobalSize(memory) });
+    let bytes = unsafe { std::slice::from_raw_parts(pointer, length) }.to_vec();
+    let _ = unsafe { GlobalUnlock(memory) };
+    Some(bytes)
 }
 
 /// The machine's name, or nothing where it has none.

@@ -11,14 +11,10 @@ use crate::stream::Stream;
 /// macOS tells a running host that it was allowed only once it starts again, which the install sees to.
 const NOT_RECORDING: &str = "macOS does not let it record the screen. At the Mac, run: remote-desktop install";
 
-/// Whether the host may record the screen. macOS answers a running host as it did when it first asked: one
-/// that was allowed meanwhile learns it when it starts again.
-pub fn may_record_now() -> bool {
-    unsafe { may_record() }
-}
-
 unsafe extern "C" {
-    fn may_record() -> bool;
+    /// Whether the host may record the screen. macOS answers a running host as it did when it first asked: one
+    /// that was allowed meanwhile learns it when it starts again.
+    pub safe fn may_record() -> bool;
     fn display_pixels(display: u32, width: *mut usize, height: *mut usize);
     fn capture_start(
         display: u32,
@@ -56,7 +52,7 @@ fn pixels(display: u32) -> (usize, usize) {
 /// Captures the chosen display at its size, until another is chosen, its size changes, or the stream is no longer
 /// wanted.
 pub fn run(stream: &mut Stream) -> Result<(), String> {
-    if !unsafe { may_record() } {
+    if !may_record() {
         return Err(NOT_RECORDING.into());
     }
     let display = super::display(stream.settings.screen.as_deref())?;

@@ -4,8 +4,11 @@
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
+use super::home;
 use crate::install::{check_tcp_port, run, run_quietly, write};
+use crate::platform::wait_for;
 use crate::status::{self, Mark};
 use crate::{NAME, fail};
 
@@ -35,10 +38,6 @@ fn agent() -> String {
 "#,
         log.display()
     )
-}
-
-fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| fail("HOME is not set"))
 }
 
 fn agent_path() -> PathBuf {
@@ -102,10 +101,7 @@ pub fn start() {
     run_quietly("launchctl", &["bootout", &service()]);
     // bootout returns while the old host still ends, and bootstrap fails with 5 until it has; launchd kills
     // it after 20 seconds.
-    let began = std::time::Instant::now();
-    while run_quietly("launchctl", &["print", &service()]) && began.elapsed().as_secs() < 25 {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    wait_for(Duration::from_secs(25), || !run_quietly("launchctl", &["print", &service()]));
     run("launchctl", &["bootstrap", &domain(), &agent_path().to_string_lossy()]);
     println!("Installed {BINARY} and started it; from now on it starts at login.");
 }
