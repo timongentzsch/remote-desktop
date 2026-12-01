@@ -108,8 +108,8 @@ graphical login: without, let the display manager log the user in and lock the s
     remote-desktop uninstall       remove what install set up
 
 A changed password or certificate is taken up at once: the host starts again, after asking where someone is
-connected. `remote-desktop serve ADDRESS` runs a host by hand on another address; without Tailscale's
-certificate, as in tests, it makes one of its own that clients have to trust.
+connected. `remote-desktop serve ADDRESS` runs a host by hand on another address, with the certificate files that
+are in the settings folder, as the tests do with one of their own.
 
 ## Updates
 
