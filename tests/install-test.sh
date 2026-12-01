@@ -1,11 +1,7 @@
 #!/bin/sh
-# install and uninstall on a system without systemd. The container runs as root and has no udev daemon, so
-# sudo, modprobe and udevadm are stand-ins that only say what they were asked to do; tailscale is tailscale-standin.
-mkdir -p /fake /etc/udev/rules.d
-printf '#!/bin/sh\nexec "$@"\n' > /fake/sudo
-for tool in modprobe udevadm; do printf '#!/bin/sh\necho "  ($(basename $0) $*)"\n' > /fake/$tool; done
-cp ./tailscale-standin /fake/tailscale
-chmod +x /fake/*; export PATH=/fake:$PATH USER=${USER:-root}
+# install and uninstall on a system without systemd, with sudo, modprobe, udevadm and tailscale from standins/.
+mkdir -p /etc/udev/rules.d
+export PATH=$PWD/standins:$PATH USER=${USER:-root}
 # The installed host answers once there is a desktop for it to show.
 . ./desktop.sh
 sway_up ''
