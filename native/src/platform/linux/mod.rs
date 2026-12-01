@@ -35,12 +35,6 @@ pub fn restore_leftovers() {
     pointer::restore_leftover();
 }
 
-/// Sets again what the host has set in a desktop that has forgotten it (see hyprland.rs).
-fn set_again() {
-    virtual_screen::set_again();
-    pointer::hide_again();
-}
-
 /// The login session's runtime directory, where Hyprland and Sway keep their sockets.
 fn runtime_directory() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from)

@@ -52,8 +52,8 @@ const LEADING: [&str; 6] = [
 const OF_THE_SESSION: &[&str] = LEADING.split_at(2).1;
 const RUNTIME: &str = LEADING[0];
 const DISPLAYS: [&str; 2] = ["WAYLAND_DISPLAY", "DISPLAY"];
-/// What the host at the login screen takes over of them.
-const DESKTOP: [&str; 5] = ["XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS"];
+/// What the host at the login screen takes over of them: all but the last, Hyprland's.
+const DESKTOP: &[&str] = LEADING.split_at(5).0;
 /// How often a desktop is looked for while its session is coming up, and how many times after a change.
 const LOOK: Duration = Duration::from_millis(500);
 const LOOKS: u32 = 30;
@@ -342,7 +342,7 @@ fn find() -> Option<Greeter> {
     let of_greeter = |name: &str, value: &str| (name, value) == GREETER;
     processes(|owner| users.contains(&owner))
         .filter_map(|(process, owner, environment)| {
-            let desktop = desktop_of(&environment, of_greeter, &DESKTOP)?;
+            let desktop = desktop_of(&environment, of_greeter, DESKTOP)?;
             Some(Greeter { process, user: owner.uid(), group: owner.gid(), desktop })
         })
         .min_by_key(|greeter| !greeter.desktop.iter().any(|(name, _)| name == DISPLAYS[0]))
@@ -397,7 +397,7 @@ mod tests {
 
     #[test]
     fn a_login_screen_is_known_by_its_class_and_its_display() {
-        let desktop_of = |environment: &[u8]| desktop_of(environment, |name, value| (name, value) == GREETER, &DESKTOP);
+        let desktop_of = |environment: &[u8]| desktop_of(environment, |name, value| (name, value) == GREETER, DESKTOP);
         let greeter = b"HOME=/var/lib/sddm\0XDG_SESSION_CLASS=greeter\0WAYLAND_DISPLAY=wayland-1\0XDG_RUNTIME_DIR=/run/user/961\0";
         let desktop = desktop_of(greeter).expect("a login screen");
         assert_eq!(desktop.len(), 2, "only what leads to the desktop is kept: {desktop:?}");

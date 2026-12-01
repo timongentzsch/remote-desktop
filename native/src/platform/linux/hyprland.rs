@@ -16,7 +16,7 @@ pub fn running() -> bool {
     std::env::var_os(SIGNATURE).is_some()
 }
 
-/// From the first call on, what the host has set in Hyprland is set again (`super::set_again`) whenever
+/// From the first call on, what the host has set in Hyprland is set again (the virtual screen and the hidden pointer) whenever
 /// Hyprland has read its configuration anew and so forgotten it.
 pub fn keep_settings() {
     static LISTENING: Once = Once::new();
@@ -37,7 +37,8 @@ fn listen() -> std::io::Result<()> {
         .join(".socket2.sock");
     for event in BufReader::new(UnixStream::connect(socket)?).lines() {
         if event?.starts_with(RELOADED) {
-            super::set_again();
+            super::virtual_screen::set_again();
+            super::pointer::hide_again();
         }
     }
     Ok(())
