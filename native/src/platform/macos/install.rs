@@ -96,6 +96,12 @@ pub fn start(_tailnet_only: bool) {
     }
     write(&agent_path(), &agent());
     run_quietly("launchctl", &["bootout", &service()]);
+    // bootout returns while the old host still ends, and bootstrap fails with 5 until it has; launchd kills
+    // it after 20 seconds.
+    let began = std::time::Instant::now();
+    while run_quietly("launchctl", &["print", &service()]) && began.elapsed().as_secs() < 25 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     run("launchctl", &["bootstrap", &domain(), &agent_path().to_string_lossy()]);
     println!("Installed {BINARY} and started it; from now on it starts at login.");
 }
