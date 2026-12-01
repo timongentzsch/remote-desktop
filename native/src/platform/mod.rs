@@ -148,6 +148,20 @@ fn wait_for(limit: std::time::Duration, mut done: impl FnMut() -> bool) -> bool 
     true
 }
 
+/// Opens `address` in the user's browser, the system's way; false where there is no desktop to open it on.
+pub fn open_in_browser(address: &str) -> bool {
+    if std::env::var_os("SSH_CONNECTION").is_some() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    let command = ("open", vec![address]);
+    #[cfg(target_os = "linux")]
+    let command = ("xdg-open", vec![address]);
+    #[cfg(windows)]
+    let command = ("cmd", vec!["/c", "start", "", address]);
+    crate::install::run_quietly(command.0, &command.1)
+}
+
 pub fn password_path() -> std::path::PathBuf {
     data_directory().join("password")
 }

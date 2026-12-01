@@ -54,6 +54,18 @@ pub fn wait() -> Option<Running> {
 }
 
 /// Where clients open the page.
+/// `remote-desktop`: opens the window at this machine's own address in the browser, where the host runs here,
+/// or says the address where no browser can be opened from here, as over ssh.
+pub fn open() {
+    if ask().is_none() || certificate::tailscale_name().is_none() {
+        crate::fail("no host runs here on Tailscale; run: remote-desktop install");
+    }
+    let address = address();
+    if !platform::open_in_browser(&address) {
+        println!("Open {address}");
+    }
+}
+
 pub fn address() -> String {
     // A browser takes HTTPS's own port as said.
     let port = if port() == PORT { String::new() } else { format!(":{}", port()) };

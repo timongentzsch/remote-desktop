@@ -69,7 +69,7 @@ On Windows, in a terminal, with the same options:
 The script says which system it found and what the install will ask for, downloads the binary and runs
 `remote-desktop install`. That asks for a password for others on your tailnet (Enter for none: only your own
 devices), on a Mac guides through
-its two permissions one at a time, and ends with the status that `remote-desktop` alone shows: installed,
+its two permissions one at a time, and ends with the status that `remote-desktop health` shows: installed,
 running, address, what the host may do, updates. Run again, it repairs what is missing.
 
 | Option | |
@@ -100,7 +100,8 @@ The login screen is shown by the system service under the same address and passw
 port to the user's host, and the page reconnects by itself. Seen working with SDDM. It needs systemd and a
 graphical login: without, let the display manager log the user in and lock the session at once.
 
-    remote-desktop                 how the host is: installed, running, address, permissions, updates
+    remote-desktop                 open the window with all your machines, at this machine's tailnet address
+    remote-desktop health          how the host is: installed, running, address, permissions, updates
     remote-desktop install         set it up on Tailscale, or repair it, guided through what the system asks to allow
     remote-desktop update          install the newest release, if it is newer
     remote-desktop password        set the password for others on the tailnet (Enter for none; --none without asking)
