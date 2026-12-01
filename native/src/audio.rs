@@ -12,6 +12,7 @@ pub const RATE: u32 = 48000;
 pub const CHANNELS: usize = 2;
 /// 20 ms, the usual Opus frame, in samples of each channel and in bytes.
 pub const FRAME_SAMPLES: usize = RATE as usize / 50;
+#[cfg(target_os = "linux")]
 pub const FRAME_BYTES: usize = FRAME_SAMPLES * CHANNELS * 2;
 const BITRATE: i32 = 96_000;
 /// The most an encoded packet of sound may take, in bytes, as Opus recommends.

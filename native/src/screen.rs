@@ -18,6 +18,7 @@ pub struct Screen {
 const SMALLEST: u32 = 320;
 const LARGEST: u32 = 7680;
 /// The largest desktop scale, that of the densest phone screens.
+#[cfg(not(windows))]
 const LARGEST_SCALE: f64 = 4.0;
 
 /// The client's window: its size in the page's units and how many pixels each of those has.
@@ -36,6 +37,7 @@ impl Window {
     }
 
     /// The screen's size in the desktop's own units, as the desktop lists it: its pixels at its scale.
+    #[cfg(target_os = "linux")]
     pub fn size(&self) -> (i32, i32) {
         let (width, height) = self.pixels();
         let unscaled = |pixels: u32| (pixels as f64 / self.scale()).round() as i32;
@@ -43,6 +45,7 @@ impl Window {
     }
 
     /// The desktop's scale for it, so that things look as large as they would on the device itself.
+    #[cfg(not(windows))]
     pub fn scale(&self) -> f64 {
         self.pixel_ratio.clamp(1.0, LARGEST_SCALE)
     }
@@ -52,6 +55,7 @@ impl Window {
 pub const POINTER_RANGE: i32 = 65535;
 
 /// The desktop's screens. None where the desktop does not say, which is treated as having the one.
+#[cfg(target_os = "linux")]
 pub fn list() -> Vec<Screen> {
     platform::screens().unwrap_or_default()
 }
@@ -147,9 +151,12 @@ mod tests {
         assert_eq!(window(1280.0, 719.5, 1.0).pixels(), (1280, 720), "rounded");
         assert_eq!(window(1001.0, 701.0, 1.0).pixels(), (1000, 700), "even");
         assert_eq!(window(100.0, 9000.0, 1.0).pixels(), (320, 7680), "within reason");
+        #[cfg(not(windows))]
         assert_eq!(window(390.0, 844.0, 3.0).scale(), 3.0);
-        assert_eq!(window(1512.0, 982.0, 2.0).size(), (1512, 982), "listed in the desktop's units");
+        #[cfg(not(windows))]
         assert_eq!(window(800.0, 600.0, 0.5).scale(), 1.0);
+        #[cfg(target_os = "linux")]
+        assert_eq!(window(1512.0, 982.0, 2.0).size(), (1512, 982), "listed in the desktop's units");
     }
 
     #[cfg(not(target_os = "macos"))]

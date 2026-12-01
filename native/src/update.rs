@@ -199,7 +199,7 @@ fn executable(_program: &std::path::Path) -> std::io::Result<()> {
 fn replace(program: &[u8], version: &str) {
     let binary = service::binary();
     let old = binary.with_extension("old");
-    let serves = || crate::install::served_manifest(crate::port()).is_some();
+    let serves = || crate::install::ask_host(crate::port(), crate::server::MANIFEST_PATH).is_some();
     let served = serves();
     service::stop_for_update();
     let put = fs::rename(&binary, &old).and_then(|()| fs::write(&binary, program)).and_then(|()| executable(&binary));

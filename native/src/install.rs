@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 
 use crate::platform::install::{self as service, BINARY};
 use crate::platform::{password_path, without_echo, write_private};
-use crate::{certificate, fail, port, port_path, server, status, update};
+use crate::{certificate, fail, port, port_path, status, update};
 
 /// How long this machine may take to say whether something listens on a port of its own.
 #[cfg(any(target_os = "macos", windows))]
@@ -154,12 +154,6 @@ pub fn ask_host(port: u16, path: &str) -> Option<Vec<u8>> {
     let patience = ["--max-time", HOST_PATIENCE];
     let reply = curl().args(["--noproxy", "*", "--insecure", "--fail"]).args(patience).arg(url).output().ok()?;
     reply.status.success().then_some(reply.stdout)
-}
-
-/// The client's manifest as what listens on `port` of this machine serves it: what tells this host from another
-/// program there.
-pub fn served_manifest(port: u16) -> Option<Vec<u8>> {
-    ask_host(port, server::MANIFEST_PATH)
 }
 
 /// Runs a command that has to succeed, or else ends with what went wrong.

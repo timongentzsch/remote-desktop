@@ -76,6 +76,7 @@ pub struct Shape {
 impl Shape {
     /// A shape from pixels as desktops hand them out: 32 bits each, alpha on top and blue at the bottom, the
     /// colours already multiplied by the alpha.
+    #[cfg_attr(target_os = "macos", allow(dead_code))] // macOS tells the client no pointer shapes yet
     pub fn from_premultiplied(width: u16, height: u16, hot: (u16, u16), argb: impl Iterator<Item = u32>) -> Self {
         let straight =
             |colour: u8, alpha: u8| (colour as u32 * 255).checked_div(alpha as u32).unwrap_or(0).min(255) as u8;
@@ -102,6 +103,7 @@ pub enum Output<'a> {
     /// The next piece of the video stream, and the frame it carries, if it carries one.
     Video(Vec<u8>, Option<Frame>),
     /// The pointer's shape, where the client draws the pointer and the desktop tells its shape.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Pointer(&'a Shape),
 }
 

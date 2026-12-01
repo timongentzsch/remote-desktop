@@ -280,6 +280,7 @@ impl Encoder {
 
     /// The buffer on the GPU a screen of `width` x `height` can be copied into, where this encoder takes its
     /// pictures that way (VA-API does).
+    #[cfg(target_os = "linux")]
     pub fn gpu_buffer(&mut self, width: usize, height: usize) -> Option<GpuBuffer> {
         let mut buffer = GpuBuffer::default();
         let make = self.ops.gpu_buffer?;
@@ -288,6 +289,7 @@ impl Encoder {
     }
 
     /// Takes the picture in that buffer as the next to encode, instead of the planes.
+    #[cfg(target_os = "linux")]
     pub fn take_gpu_picture(&mut self) -> bool {
         self.ops.take_gpu_picture.is_some_and(|take| unsafe { take(self.raw) } == 0)
     }

@@ -3,10 +3,6 @@
 //! `serve [ADDRESS]` (the host, on 0.0.0.0 and the installed port unless told otherwise) and, as root,
 //! `login-screen [ADDRESS]` (the host at the login screen whenever there is one).
 
-// macOS tells the client no pointer shapes yet, and only Linux asks the kernel about a connection's path, which
-// leaves what serves them unused elsewhere.
-#![cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
-
 /// Tells what happened on standard error, which the service's log keeps, under the program's name.
 macro_rules! warn {
     ($($message:tt)*) => {

@@ -11,7 +11,7 @@ mod encode;
 mod flv;
 mod record;
 
-pub use encode::{GpuBuffer, PROBE, probe};
+pub use encode::{PROBE, probe};
 pub use flv::resume;
 
 use crate::capture::{self, HEIGHTS, Output, Settings, Shape, Shared, Sink};
@@ -252,6 +252,7 @@ pub struct Stream {
     started: Instant,
     wrote_header: bool,
     /// The pointer's shape as the session last heard of it.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pointer: Option<Shape>,
     /// Set once the stream is over: Ok when the sink went away, Err with the reason otherwise.
     pub ended: Option<Result<(), String>>,
@@ -350,7 +351,8 @@ impl Stream {
     /// pictures that way, and which encoder it belongs to (see `gpu_picture`). None where it does not, or where
     /// the pictures carry full colour detail, which is packed in memory: the capture then hands over pictures in
     /// memory (`picture`).
-    pub fn gpu_buffer(&mut self, width: usize, height: usize) -> Option<(GpuBuffer, u64)> {
+    #[cfg(target_os = "linux")]
+    pub fn gpu_buffer(&mut self, width: usize, height: usize) -> Option<(encode::GpuBuffer, u64)> {
         if !self.ready(width, height) || self.stacked {
             return None;
         }
@@ -361,6 +363,7 @@ impl Stream {
     /// Encodes the new picture of the screen in the buffer on the GPU of encoder `opened`, made at its size
     /// there. False, with nothing encoded, where that encoder is gone or another size is due: the capture
     /// then asks for a new buffer.
+    #[cfg(target_os = "linux")]
     pub fn gpu_picture(&mut self, opened: u64) -> bool {
         let started = Instant::now();
         if opened != self.opened || self.reopen || !self.encoder.as_mut().is_some_and(Encoder::take_gpu_picture) {
@@ -593,6 +596,7 @@ impl Stream {
     }
 
     /// Passes the pointer's shape on, unless it is the one passed on last.
+    #[cfg_attr(target_os = "macos", allow(dead_code))] // macOS tells the client no pointer shapes yet
     pub fn pointer(&mut self, shape: &Shape) {
         if self.pointer.as_ref() != Some(shape) {
             self.put_out(Output::Pointer(shape));

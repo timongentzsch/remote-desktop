@@ -10,6 +10,7 @@ use std::collections::HashMap;
 /// left and right.
 pub const SHIFT: u16 = 42;
 pub const ALT_GR: u16 = 100;
+#[cfg(not(target_os = "macos"))]
 pub const MODIFIERS: [u16; 6] = [29, 97, 56, 100, 125, 126];
 /// The most characters taken from one message.
 pub const MOST: usize = 500;

@@ -15,7 +15,7 @@ use crate::screen::Layout;
 use crate::tls::Connection;
 use crate::{certificate, fail, quic, session, tailnet, update, ws};
 
-/// The client's manifest, which is also what tells this host from another program on its port (install.rs).
+/// The client's manifest, which is also what tells this host from another program on its port (update.rs).
 pub const MANIFEST_PATH: &str = "/manifest.json";
 /// Where the host says how it is (`status`).
 pub const STATUS_PATH: &str = "/status";
