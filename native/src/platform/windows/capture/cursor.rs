@@ -1,5 +1,5 @@
-//! Windows Graphics Capture leaves the pointer out of the video. Send its shape, or an empty one
-//! while it is not shown, so moving it on the client never waits for a frame.
+//! For a client that draws the pointer, the capture leaves it out of the video. Send its shape, or an empty
+//! one while it is not shown, so moving it on the client never waits for a frame.
 
 use windows::Win32::Graphics::Gdi::{
     BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, GdiFlush,
@@ -33,12 +33,6 @@ impl LocalCursor {
             stream.pointer(shape);
         }
     }
-}
-
-/// A visible system pointer with no separate DXGI pointer may be in the frame. Prefer cursor-free capture
-/// when Windows cannot report its position.
-pub(super) fn on_monitor(monitor: HMONITOR) -> bool {
-    !matches!(current(monitor), Ok(None))
 }
 
 fn current(monitor: HMONITOR) -> windows::core::Result<Option<HCURSOR>> {

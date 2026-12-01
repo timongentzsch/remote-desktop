@@ -1,7 +1,7 @@
-//! Windows: the picture through Desktop Duplication or Windows Graphics Capture
-//! (capture.rs), keys and the pointer through SendInput (input.rs), sound through WASAPI (audio.rs), the
-//! clipboard (clipboard.rs), a display's mode and scale fitted to the client's window (virtual_screen.rs), and
-//! a host started at logon from the user's Run key (install.rs).
+//! Windows: the picture through Windows Graphics Capture (capture.rs), keys and the pointer through SendInput
+//! (input.rs), sound through WASAPI (audio.rs), the clipboard (clipboard.rs), a display's mode and scale
+//! fitted to the client's window (virtual_screen.rs), and a host started at logon from the user's Run key
+//! (install.rs).
 
 use std::fs::File;
 use std::os::windows::io::IntoRawHandle;
