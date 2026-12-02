@@ -6,7 +6,7 @@ kind of desktop it supports, each in a container.
     ./images.sh        build the test images (once, and after changing one in images/)
     ./run.sh           the whole regression: checks, build, then every desktop
 
-`run.sh` needs Docker and `/dev/uinput` on the machine it runs on, and takes about half an hour. It prints
+`run.sh` needs Docker and `/dev/uinput` on the machine it runs on, and takes about 15 minutes. It prints
 each step's figures to be read; only the checks at its start pass or fail by themselves. The steps on the
 GPU's encoder run where Docker has an NVIDIA card to give. KDE's compositor needs a GPU device (`/dev/dri`).
 

@@ -12,7 +12,9 @@ class WebSocket:
     def __init__(self, host, port, context, name):
         self.socket = context.wrap_socket(socket.create_connection((host, port)), server_hostname=name)
         key = base64.b64encode(os.urandom(16))
-        self.socket.sendall(b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        # ORIGIN, where set, is the page the connection says it comes from, as a browser says it.
+        origin = ("Origin: %s\r\n" % os.environ["ORIGIN"]).encode() if os.environ.get("ORIGIN") else b""
+        self.socket.sendall(b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" + origin +
                             b"Sec-WebSocket-Key: " + key + b"\r\nSec-WebSocket-Version: 13\r\n\r\n")
         header = bytearray()
         while b"\r\n\r\n" not in header:
@@ -76,14 +78,16 @@ class WebSocket:
 password, seconds, out = sys.argv[1], float(sys.argv[2]), sys.argv[3]
 messages = [json.loads(m) for m in sys.argv[4:]]
 
-# The host's own certificate where it runs in the same container; another's (HOST) is not checked.
+# The host's own certificate where it runs in the same container; another's (HOST) is not checked. PORT and
+# ORIGIN reach an installed host by hand, e.g. HOST=main.example.ts.net PORT=443 for a session from another
+# machine's page.
 certificate = os.path.expanduser("~/.config/remote-desktop/certificate.pem")
 if os.path.exists(certificate):
     tls = ssl.create_default_context(cafile=certificate)
 else:
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     tls.check_hostname, tls.verify_mode = False, ssl.CERT_NONE
-ws = WebSocket(os.environ.get("HOST", "127.0.0.1"), 8765, tls, os.environ.get("HOST", "localhost"))
+ws = WebSocket(os.environ.get("HOST", "127.0.0.1"), int(os.environ.get("PORT", "8765")), tls, os.environ.get("HOST", "localhost"))
 print(ws.status)
 start = time.time()
 ws.send(password if password.startswith("{") else json.dumps({"password": password}))
