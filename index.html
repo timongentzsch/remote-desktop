@@ -72,12 +72,14 @@
 
 <div class="overlay">
   <form class="panel" id="settings" hidden>
+    <div class="actions">
+      <button type="button" id="upload">Upload</button>
+      <button type="button" id="fullscreen">Full screen</button>
+      <button type="button" id="leave">Disconnect</button>
+    </div>
     <p class="amiss" id="amiss" hidden></p>
     <p class="notice" id="notice"></p>
-    <div class="stats">
-      <div class="now"><output id="now-fps">–</output><output id="now-delay">–</output><output id="now-bitrate">–</output></div>
-      <small id="now-picture">–</small>
-    </div>
+    <p class="now"><output id="now-fps">–</output><output id="now-delay">–</output><output id="now-size">–</output><output id="now-way">–</output></p>
     <div class="transfer" id="transfer" hidden>
       <div class="line"><span id="transfer-name"></span><small id="transfer-count"></small></div>
       <div class="progress" role="progressbar" aria-label="Transferred" id="transfer-bar"><i></i></div>
@@ -93,6 +95,7 @@
         <span>Network <output class="network">–</output></span>
         <span>Decode <output class="decode">–</output> ms</span>
       </div>
+      <small><output id="now-bitrate">–</output> · <span id="now-picture">–</span></small>
     </div>
     <div class="priority">
       <div class="steps" role="radiogroup" aria-label="What gives way when the connection is not enough">
@@ -166,11 +169,6 @@
       <label class="setting wide" hidden>Screen
         <select name="screen"></select>
       </label>
-    </div>
-    <div class="actions">
-      <button type="button" id="upload">Upload</button>
-      <button type="button" id="fullscreen">Full screen</button>
-      <button type="button" id="leave">Disconnect</button>
     </div>
   </form>
   <div class="offer" id="offer" hidden>

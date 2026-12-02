@@ -25,7 +25,7 @@ button { cursor: pointer; }
 .host { position: relative; display: flex; align-items: center; gap: var(--edge); }
 .picker h1 { margin: 0; font-size: 16px; font-weight: 500; letter-spacing: .08em; text-transform: uppercase; }
 .field { display: grid; grid-template-columns: 1fr auto; row-gap: 8px; }
-.field label, .more, .option small, .summary, .version, .transfer small, .stats small, .says, #pick small { font-size: 12px; color: var(--muted); }
+.field label, .more, .option small, .summary, .version, .transfer small, .delay small, .says, #pick small { font-size: 12px; color: var(--muted); }
 .field label { grid-column: 1 / -1; }
 .field label, .more { letter-spacing: .08em; text-transform: uppercase; }
 .field input { min-width: 0; height: var(--field); box-sizing: border-box; padding: 0 14px; border: 1px solid var(--text); border-right: 0; background: var(--ground); font-size: 16px; letter-spacing: .2em; }
@@ -54,7 +54,7 @@ button { cursor: pointer; }
 .version a:hover { text-decoration: underline; }
 /* Before connecting, the panel has only its settings, under the login. */
 .connect .panel { flex: none; max-width: 360px; }
-.connect .panel > :is(.amiss, .notice, .stats, .delay, .actions) { display: none; }
+.connect .panel > :is(.amiss, .notice, .now, .delay, .actions) { display: none; }
 
 /* The machine's name, with its system, opens the list of the window's machines where there are others: under
    the name on the login, at the top of the menu during a session. Each machine has a mark: filled while
@@ -113,17 +113,23 @@ canvas { display: none; width: 100%; height: 100%; object-fit: contain; backgrou
 
 .panel { width: 100%; max-width: 400px; box-sizing: border-box; display: flex; flex-direction: column; border: 1px solid var(--text); background: var(--ground); }
 .panel > * { border-bottom: 1px solid var(--line); }
+.panel > :last-child { border-bottom: 0; }
 .amiss, .notice { margin: 0; padding: 8px var(--inset); }
 .amiss { white-space: pre-line; }  /* each thing the host says on a line of its own */
 .amiss::before { content: "! "; font-weight: 500; }
 .notice { display: none; background: var(--text); color: var(--ground); }
 .slow .notice { display: block; }
 /* A warning about the host colours the whole frame, the menu's edges and the pill, never a block inside it. */
-.warned :is(.panel, .pill), .warned .settings { border-color: var(--warn); }
+.warned :is(.panel, .pill), .warned .actions { border-color: var(--warn); }
 .warned .actions button + button { border-left-color: var(--warn); }
 .newer { color: var(--newer); }
 .newer::before { content: "↑ "; }
-.stats, .delay { padding: 10px var(--inset) 8px; display: flex; flex-direction: column; gap: 2px; }
+/* The numbers in one line under the actions; where the delay goes, and the rest, only while the numbers are
+   kept in view or the link is slow. */
+.now { margin: 0; height: var(--control); padding: 0 var(--inset); display: flex; align-items: center; overflow: hidden; white-space: pre; }
+.now output + output::before { content: " · "; color: var(--muted); }
+.delay { padding: 10px var(--inset) 8px; display: none; flex-direction: column; gap: 6px; }
+:is(.pinned, .slow) .delay { display: flex; }
 /* Files: what is being uploaded or downloaded, in the menu; files copied on the host, offered above the pill;
    and the frame that shows where dropped files go. */
 .transfer { padding: 10px var(--inset); display: flex; flex-direction: column; gap: 6px; }
@@ -137,8 +143,6 @@ canvas { display: none; width: 100%; height: 100%; object-fit: contain; backgrou
 .offer button { align-self: stretch; padding: 0 14px; border: 0; border-left: 1px solid var(--text); background: var(--text); color: var(--ground); font-weight: 500; }
 .drop { position: fixed; inset: var(--edge); border: 1px dashed var(--text); display: flex; align-items: flex-end; justify-content: center; padding-bottom: var(--edge); pointer-events: none; z-index: 2; }
 .drop span { padding: 6px 10px; background: var(--ground); }
-.now { display: flex; gap: 18px; font-size: 16px; font-weight: 500; white-space: nowrap; }
-.delay { gap: 6px; }
 .bar { display: flex; gap: 2px; height: 6px; }
 .bar i { flex: var(--weight, 1) 1 0; min-width: 2px; background: var(--text); transition: flex-grow .8s ease; }
 .bar i:nth-child(even) { background: var(--dim); }
@@ -158,7 +162,7 @@ canvas { display: none; width: 100%; height: 100%; object-fit: contain; backgrou
 .steps input { appearance: none; width: 12px; height: 12px; margin: 0; border: 1px solid var(--text); background: none; cursor: pointer; }
 .steps input:checked { background: var(--text); }
 /* The lines between the settings are the grid's own ground showing through its gaps. */
-.settings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: var(--line); border-bottom-color: var(--text); }
+.settings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: var(--line); }
 .setting { min-width: 0; height: var(--control); padding: 0 var(--inset); display: flex; align-items: center; gap: 8px; background: var(--ground); color: var(--muted); white-space: nowrap; }
 .setting.wide { grid-column: 1 / -1; }
 .setting input { margin-left: auto; }
@@ -214,6 +218,6 @@ canvas { display: none; width: 100%; height: 100%; object-fit: contain; backgrou
 :is(.pad, .keybar) button[aria-pressed="true"], .pad .buttons button.down { background: var(--text); color: var(--ground); font-weight: 500; }
 /* The field the phone's keyboard types into: out of sight, and large enough in type that Safari does not zoom to it. */
 .touch .typing { user-select: text; -webkit-user-select: text; display: block; position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; font-size: 16px; }
-.actions { display: flex; border-bottom: 0; }
+.actions { display: flex; border-bottom-color: var(--text); }
 .actions button { flex: 1 1 0; height: var(--control); border: 0; background: var(--ground); }
 .actions button + button { border-left: 1px solid var(--text); }

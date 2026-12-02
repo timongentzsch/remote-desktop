@@ -87,6 +87,7 @@ function showStatistics(frames, parts, received, allowed, heldBack, way) {
   $('now-fps').textContent = rate;
   $('now-delay').textContent = `${delay} ms`;
   $('now-bitrate').textContent = `${megabits(received)} Mbit/s`;
+  [$('now-size').textContent, $('now-way').textContent] = [`${canvas.width} × ${canvas.height}`, way];
   const { clientWindow, sourceSize, windowsScale } = shown, [width, height, ratio] = clientWindow ?? [];
   const requested = clientWindow &&
     (Math.abs(sourceSize.width - width * ratio) > 1 || Math.abs(sourceSize.height - height * ratio) > 1)
