@@ -201,7 +201,7 @@ function connect(me = shown) {
     'file-failed'(reason) { stopTransfer(me, stopped(me, reason)); },
     clipboard(clip) {
       if (me !== shown) return;  // the clipboard follows the machine shown
-      if (typeof clip === 'string') navigator.clipboard.writeText(me.clipboard = clip).catch(() => {});
+      if (typeof clip === 'string') navigator.clipboard.writeText(me.clipboard = clip).then(() => noteClipboard(`from ${me.machine.name}`, 'text', characters(clip)), () => {});
       else if (clip.type === PNG) me.incoming = { size: clip.size, pieces: [], got: 0 };
     },
     screens(...screens) {

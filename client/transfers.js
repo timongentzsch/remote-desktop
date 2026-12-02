@@ -10,6 +10,17 @@ const PNG = 'image/png', IMAGE_LIMIT = 16 << 20;
 // A session's `clipboard` is the text last passed, or the hash of the image; its `incoming` an image from the
 // host whose pieces are coming: its size and the pieces so far.
 let unwritten = null; // an image from the host the browser would not write without focus, written on the next
+// What passed is noted at the pill for NOTE ms, the pill shown meanwhile: which way, and how much of what.
+const NOTE = 3000;
+let noting;
+function noteClipboard(way, kind, amount) {
+  $('note').textContent = `copied ${way} · ${kind} · ${amount}`;
+  $('note').hidden = false;
+  clearTimeout(noting);
+  noting = setTimeout(() => $('note').hidden = true, NOTE);
+  peek(NOTE);
+}
+const characters = text => `${[...text].length} characters`;
 const hash = async blob => [...new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()))].join();
 async function offerClipboard() {
   const me = shown;
@@ -21,6 +32,7 @@ async function offerClipboard() {
       if (!text || text === me.clipboard || length > LONGEST_MESSAGE) return;
       me.clipboard = text;
       sendTo(me, 'clipboard', text);
+      noteClipboard(`to ${me.machine.name}`, 'text', characters(text));
     } else if (item.types.includes(PNG)) {
       const image = await item.getType(PNG), seen = await hash(image);
       if (image.size > IMAGE_LIMIT || seen === me.clipboard) return;
@@ -28,6 +40,7 @@ async function offerClipboard() {
       const bytes = new Uint8Array(await image.arrayBuffer());
       sendTo(me, 'clipboard', { type: PNG, size: bytes.length });
       for (let at = 0; at < bytes.length; at += LONGEST_MESSAGE) me.socket.send(tagged(CLIPBOARD, bytes.subarray(at, at + LONGEST_MESSAGE)));
+      noteClipboard(`to ${me.machine.name}`, 'image', sizeText(bytes.length));
     }
   } catch {}  // not permitted, or the window is not focused
 }
@@ -37,6 +50,7 @@ async function writeImage(image) {
   try {
     await navigator.clipboard.write([new ClipboardItem({ [PNG]: image })]);
     unwritten = null;
+    noteClipboard(`from ${me.machine.name}`, 'image', sizeText(image.size));
     const [item] = await navigator.clipboard.read();
     me.clipboard = await hash(await item.getType(PNG));
   } catch {

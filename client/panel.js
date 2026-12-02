@@ -13,6 +13,11 @@ addEventListener('pointermove', event => {
   showPill();
 });
 document.documentElement.addEventListener('pointerleave', () => showPill(atEdge = false));
+function peek(ms) {
+  clearTimeout(peeking);
+  peeking = setTimeout(() => showPill(peeking = 0), ms);
+  showPill();
+}
 // A press where the pill stands when shown, or between there and the edge, while it is away or on its way, is
 // the pill's: it opens the menu, and the remote side is sent nothing of it.
 function forPill({ clientX: x, clientY: y }) {
@@ -45,9 +50,7 @@ function setConnected(on, problem = '', warning = false) {
       $('pill').before(settings);
       showPanel(false);
     }
-    clearTimeout(peeking);
-    peeking = setTimeout(() => showPill(peeking = 0), PEEK);
-    showPill();
+    peek(PEEK);
   } else {
     document.body.classList.remove('slow', 'waiting');
     showPanel(false);
