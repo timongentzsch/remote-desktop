@@ -61,9 +61,28 @@ function showMachines() {
     button.ariaCurrent = String(machine === shown.machine);
     button.disabled = old || !!machine.offline;
     button.onclick = () => { pick(false); showMachine(machine); };
-    return button;
+    if (!machine.added) return button;
+    // One added here has a × beside it, which takes it off the list and forgets it.
+    const row = document.createElement('div'), remove = document.createElement('button');
+    row.className = 'row';
+    [remove.type, remove.className, remove.textContent, remove.ariaLabel] = ['button', 'remove', '×', `Remove ${machine.name}`];
+    remove.onclick = () => forget(machine);
+    row.append(button, remove);
+    return row;
   });
   $('machines').replaceChildren(...buttons, $('add'), $('adding'));
+}
+
+function forget(machine) {
+  if (machine === shown.machine) showMachine(machines[0]);
+  if (machine.session) {
+    machine.session.leaving = true;
+    machine.session.stop?.();
+  }
+  delete kept[new URL(machine.address).host];
+  keep();
+  machines = machines.filter(known => known !== machine);
+  showMachines();
 }
 
 // Shows a machine: its session where it goes on, else its login, which connects by itself only with "Connect on

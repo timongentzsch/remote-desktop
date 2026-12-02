@@ -69,7 +69,10 @@ button { cursor: pointer; }
 .machines { position: absolute; top: calc(100% + 8px); left: 0; right: 0; z-index: 5; display: flex; flex-direction: column; border: 1px solid var(--text); background: var(--ground); }
 .panel .machines { position: static; border: 0; border-top: 1px solid var(--line); }
 .machines button, .machines input { height: var(--control); box-sizing: border-box; padding: 0 var(--inset); display: flex; align-items: center; gap: 8px; border: 0; background: var(--ground); white-space: nowrap; text-align: left; }
-.machines > :is(button, input) + :is(button, input) { border-top: 1px solid var(--line); }
+.machines > * + * { border-top: 1px solid var(--line); }
+.machines .row { display: flex; }
+.row > :first-child { flex: 1 1 0; min-width: 0; }
+.machines .remove { color: var(--muted); }
 :is(.machines, .offer) small { color: var(--muted); font-size: inherit; }
 .machines small:empty { display: none; }
 .machines button:not(:disabled):hover { background: var(--line); }
