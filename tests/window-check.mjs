@@ -64,7 +64,10 @@ await withPage(address, async ({ command, connect, evaluate }) => {
   r = JSON.parse(await evaluate(`(async () => JSON.stringify([document.documentElement.dataset.viewers, (await (await fetch('/')).text()).match(/data-viewers="(\\d+)"/)[1]]))()`));
   say('the page says how many are connected: none as it opened, one now', r, r[0] === '0' && r[1] === '1');
   // Hidden after its peek, the pill leaves a line of itself at the edge; a press where it comes in opens the
-  // menu and is not sent, one elsewhere is.
+  // menu and is not sent, one elsewhere is. A Chrome without a mouse, as in a container, keeps the pill in sight
+  // as a phone does (hover: none), which is undone here.
+  await evaluate(`document.head.insertAdjacentHTML('beforeend', '<style>body .pill { translate: 0 calc(var(--away, 1) * (100% + var(--edge) - var(--sliver))); }</style>'); true`);
+  await sleep(1000);
   await evaluate(`window.sent = []; const sending = shown.socket.send.bind(shown.socket);
     shown.socket.send = data => { typeof data === 'string' && data.startsWith('["key"') && sent.push(data); sending(data); }; true`);
   const press = async ([x, y]) => {
@@ -82,7 +85,7 @@ await withPage(address, async ({ command, connect, evaluate }) => {
     pillAt[0] > 0 && pillAt[0] <= 4 && r[0] === false && r[1] === 0 && r[2] === true && r[3].join() === '["key",272,1],["key",272,0]');
   // A still screen says so; the numbers stay in one line under the actions.
   r = JSON.parse(await evaluate(`showStatistics(0, { encode: 1, send: 1, network: 1, decode: 1 }, 100, 5000, false, 'UDP');
-    JSON.stringify([$('now-fps').textContent, $('pill-text').textContent, document.querySelector('.now').textContent, settings.querySelector('.actions').nextElementSibling === $('amiss')])`));
+    JSON.stringify([$('now-fps').textContent, $('pill-text').textContent, [...document.querySelectorAll('.now output')].map(o => o.textContent).join(' · '), settings.querySelector('.actions').nextElementSibling === $('amiss')])`));
   say('a still screen: "still" in the menu and the pill instead of 0 fps', r, r[0] === 'still' && r[1].startsWith('still / 4 ms') && /^still · 4 ms · \d+ × \d+ · UDP$/.test(r[2]) && r[3]);
   // The Keys row sends this machine's combinations, each key down in turn and up the other way round.
   await evaluate(`sent.length = 0; $('combo').value = 'ControlLeft AltLeft KeyT'; $('combo').dispatchEvent(new Event('change', { bubbles: true })); true`);
