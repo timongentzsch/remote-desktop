@@ -1,5 +1,5 @@
 //! Installing on Windows: the binary in the user's programs folder, started at logon by the user's Run key, and
-//! a firewall rule that lets others reach it, which Windows asks an administrator to allow (see ../../install.rs
+//! a firewall rule that lets the tailnet reach it, which Windows asks an administrator to allow (see ../../install.rs
 //! for the rest). Nothing of it needs an administrator but the rule.
 
 use std::os::windows::process::CommandExt;
@@ -14,8 +14,6 @@ use crate::{NAME, fail};
 
 pub const BINARY: &str = r"%LOCALAPPDATA%\Programs\remote-desktop\remote-desktop.exe";
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-/// Tailscale's addresses, which a host with a certificate from Tailscale answers alone.
-const TAILNET: &str = "100.64.0.0/10,fd7a:115c:a1e0::/48";
 /// How the host is started: on its own, with no console window.
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -147,8 +145,9 @@ fn end_running(program: &Path) {
 fn open_firewall() {
     let rule = format!(
         "netsh advfirewall firewall delete rule name={NAME} & netsh advfirewall firewall add rule name={NAME} \
-         dir=in action=allow enable=yes profile=any program=\"{}\" remoteip={TAILNET}",
-        binary().display()
+         dir=in action=allow enable=yes profile=any program=\"{}\" remoteip={}",
+        binary().display(),
+        crate::platform::tailnet_ranges().join(",")
     );
     if !as_administrator(&rule) {
         println!("The firewall was left as it is: until it lets {NAME} in, only this computer can reach it.");

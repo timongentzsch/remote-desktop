@@ -55,16 +55,12 @@ impl Firewall {
         let write = || run("sudo", &["sh", "-c", "printf '%s\\n' \"$1\" > \"$2\"", "sh", &profile, path]);
         match self {
             Self::Ufw => {
-                let all = ["allow", NAME];
-                let tailnet = ["allow", "in", "on", TAILNET_INTERFACE, "to", "any", "app", NAME];
+                let rule = ["allow", "in", "on", TAILNET_INTERFACE, "to", "any", "app", NAME];
                 // ufw finds a rule to delete by the ports its profile has: the old profile has to be there still.
-                // The rule for everyone is what earlier versions made without Tailscale.
-                for rule in [&all[..], &tailnet[..]] {
-                    run_quietly("sudo", &[&["ufw", "delete"][..], rule].concat());
-                }
+                run_quietly("sudo", &[&["ufw", "delete"][..], &rule].concat());
                 if add {
                     write();
-                    run("sudo", &[&["ufw"][..], &tailnet[..]].concat());
+                    run("sudo", &[&["ufw"][..], &rule].concat());
                 }
             }
             Self::Firewalld => {
@@ -89,10 +85,8 @@ impl Firewall {
                 }
                 if add {
                     let zone_of = |query: &str| sudo_output(&["firewall-cmd", query]).filter(|zone| !zone.is_empty());
-                    let interface = format!("--get-zone-of-interface={TAILNET_INTERFACE}");
-                    let own = zone_of(&interface);
-                    let service = format!("--add-service={NAME}");
-                    if let Some(zone) = own {
+                    if let Some(zone) = zone_of(&format!("--get-zone-of-interface={TAILNET_INTERFACE}")) {
+                        let service = format!("--add-service={NAME}");
                         run("sudo", &["firewall-cmd", "--permanent", &format!("--zone={zone}"), &service]);
                     } else if let Some(zone) = zone_of("--get-default-zone") {
                         // Tailscale's interface is in no zone unless someone put it in one: the default zone
@@ -125,11 +119,8 @@ pub fn change(open: bool) {
 
 /// Before an install changes the password, certificate or old binary, check that the host can take TCP.
 /// Opening firewall rules for UDP must also leave an unrelated service's exposure alone.
-pub fn check_port(port: u16) {
-    check_listeners(port, Firewall::active().is_some());
-}
-
-fn check_listeners(number: u16, udp: bool) {
+pub fn check_port(number: u16) {
+    let udp = Firewall::active().is_some();
     // The kernel's socket tables need no extra packages or privileges. Ask ss for owners only if
     // something is listening, or if the tables are unavailable. IPv6 can be disabled in the kernel.
     let port = format!(":{number:04X}");
@@ -168,8 +159,8 @@ fn host_owns_socket(line: &str, installed: impl Fn(u32) -> bool) -> bool {
 
 /// firewalld's rules that let the tailnet's addresses, and nobody else, reach the service.
 fn tailnet_rules() -> [String; 2] {
-    let (v4, v6) = (crate::server::TAILNET_V4, crate::server::TAILNET_V6);
-    [("ipv4", format!("{}/{}", v4.0, v4.1)), ("ipv6", format!("{}/{}", v6.0, v6.1))].map(|(family, range)| {
+    let [v4, v6] = crate::platform::tailnet_ranges();
+    [("ipv4", v4), ("ipv6", v6)].map(|(family, range)| {
         format!(r#"rule family="{family}" source address="{range}" service name="{NAME}" accept"#)
     })
 }
@@ -209,5 +200,8 @@ mod tests {
         for protocol in ["tcp", "udp"] {
             assert!(xml.contains(&format!(r#"<port port="443" protocol="{protocol}"/>"#)));
         }
+        let [v4, v6] = tailnet_rules();
+        assert!(v4.contains(r#"family="ipv4" source address="100.64.0.0/10""#));
+        assert!(v6.contains(r#"family="ipv6" source address="fd7a:115c:a1e0::/48""#));
     }
 }
