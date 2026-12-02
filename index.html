@@ -66,7 +66,7 @@
      the name on the login, at the top of the menu during a session. Each machine has a mark: filled while
      connected, grey while not, a yellow frame where it wants a password; the one shown is inverted. */
   .picker { min-width: 0; }  /* on the login the list hangs from the whole header (.host) */
-  #pick { display: flex; align-items: baseline; gap: 10px; padding: 0; border: 0; background: none; font: inherit; letter-spacing: inherit; text-transform: inherit; cursor: default; }
+  #pick { display: flex; align-items: baseline; gap: 10px; padding: 0; border: 0; background: none; font: inherit; letter-spacing: inherit; text-transform: inherit; text-align: left; white-space: nowrap; cursor: default; }
   #pick small { font-size: 12px; color: var(--muted); letter-spacing: 0; text-transform: none; }
   .picks #pick { cursor: pointer; }
   .picks #pick::after { content: "\25BE"; }
@@ -78,7 +78,8 @@
   .machines > :is(button, input) + :is(button, input) { border-top: 1px solid var(--line); }
   .machines small { color: var(--muted); font-size: inherit; }
   .machines small:empty { display: none; }
-  .machines [aria-current="true"] { background: var(--text); color: var(--ground); }
+  .machines button:not(:disabled):hover { background: var(--line); }
+  .machines [aria-current="true"], .machines [aria-current="true"]:hover { background: var(--text); color: var(--ground); }
   .machines [aria-current="true"] small { color: inherit; opacity: .6; }
   .machines [aria-current="true"].live .mark { background: var(--ground); }
   .machines button:disabled { cursor: default; }
@@ -259,7 +260,7 @@
       <div class="picker" id="picker">
         <h1><button type="button" id="pick" aria-expanded="false" aria-controls="machines"><span id="host">Remote Desktop</span><small id="system"></small></button></h1>
         <nav class="machines" id="machines" aria-label="Machines" hidden>
-          <button type="button" id="add" aria-label="Add a machine" title="Add a machine by its name or address">+</button>
+          <button type="button" id="add" title="Add a machine by its name or address">+ <small>add machine</small></button>
           <input id="adding" placeholder="Name or address" aria-label="Machine to add, by name or address" autocapitalize="off" autocomplete="off" spellcheck="false" hidden>
         </nav>
       </div>
@@ -1943,6 +1944,7 @@ function pick(open) {
 }
 $('pick').onclick = () => document.body.classList.contains('picks') && pick($('machines').hidden);
 addEventListener('pointerdown', event => $('picker').contains(event.target) || pick(false));
+$('picker').onkeydown = event => event.key === 'Escape' && !$('machines').hidden && (pick(false), $('pick').focus());
 
 // "+" takes a machine's name or address, and shows it.
 $('add').onclick = () => {
@@ -2040,7 +2042,6 @@ for (const box of [login.fullscreen, login.auto]) {
   box.onchange = () => { try { localStorage[box.name] = box.checked; } catch {} };
 }
 login.password.required = !OPEN;
-$('host').textContent = location.hostname.replace(/\.local$/, '') || 'Remote Desktop';
 setConnected(false);
 // The host writes a newer version it knows of into the page (server.rs), so that it shows before the login.
 if (document.documentElement.dataset.newer) showNewer(document.documentElement.dataset.newer, document.documentElement.dataset.automatic === 'true');

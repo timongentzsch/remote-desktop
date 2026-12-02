@@ -318,8 +318,11 @@ fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
                     format!("data-newer=\"{version}\" data-automatic=\"{automatic}\" ")
                 });
                 let version = format!("data-version=\"{}\" ", crate::VERSION);
+                // and the machine's system, as Tailscale names it, beside its name from the first frame on.
+                let system = match std::env::consts::OS { "macos" => "macOS", system => system };
                 body = String::from_utf8_lossy(&body)
                     .replacen("<html ", &format!("<html {open}{version}{newer}"), 1)
+                    .replacen("<small id=\"system\"></small>", &format!("<small id=\"system\">{system}</small>"), 1)
                     .into_bytes();
             }
             ok(content_type, if content_type == FONT { FONT_KEEPING } else { "no-cache" }, &body)
