@@ -37,6 +37,26 @@ addEventListener('keydown', onKey);
 addEventListener('keyup', onKey);
 addEventListener('blur', releaseAll);
 
+// Combinations the menu sends to the machine shown, as its system has them: each key down in turn, then up the
+// other way round.
+const COMBOS = {
+  windows: { 'Ctrl+Alt+Del': 'ControlLeft AltLeft Delete', Win: 'MetaLeft', 'Alt+Tab': 'AltLeft Tab', 'Win+L': 'MetaLeft KeyL', 'Ctrl+Shift+Esc': 'ControlLeft ShiftLeft Escape', Print: 'PrintScreen' },
+  macOS: { 'Cmd+Space': 'MetaLeft Space', 'Cmd+Tab': 'MetaLeft Tab', 'Cmd+Q': 'MetaLeft KeyQ', 'Ctrl+Cmd+Q (lock)': 'ControlLeft MetaLeft KeyQ', 'Cmd+Shift+3': 'MetaLeft ShiftLeft Digit3', 'Cmd+Shift+4': 'MetaLeft ShiftLeft Digit4' },
+  linux: { Super: 'MetaLeft', 'Alt+Tab': 'AltLeft Tab', 'Ctrl+Alt+T': 'ControlLeft AltLeft KeyT', 'Super+L': 'MetaLeft KeyL', Print: 'PrintScreen' },
+};
+function showCombos(system) {
+  const combos = Object.entries(COMBOS[system] ?? {});
+  $('combo').replaceChildren(new Option('Send a combination', ''), ...combos.map(([name, codes]) => new Option(name, codes)));
+  $('combo').parentElement.hidden = !combos.length;
+}
+$('combo').onchange = () => {
+  const codes = $('combo').value.split(' ').map(code => KEYS[code]);
+  codes.forEach(code => key(code, true));
+  codes.reverse().forEach(code => key(code, false));
+  $('combo').value = '';
+  $('combo').blur();
+};
+
 // A move goes over the WebSocket and, where there is one, over UDP as well, with its count: the host takes
 // whichever arrives first, so a lost packet on either way holds the pointer up on neither.
 function moveTo(x, y) {

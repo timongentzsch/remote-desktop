@@ -54,7 +54,7 @@ button { cursor: pointer; }
 .version a:hover { text-decoration: underline; }
 /* Before connecting, the panel has only its settings, under the login. */
 .connect .panel { flex: none; max-width: 360px; }
-.connect .panel > :is(.amiss, .notice, .now, .delay, .actions) { display: none; }
+.connect .panel > :is(.amiss, .notice, .now, .combo, .delay, .actions) { display: none; }
 
 /* The machine's name, with its system, opens the list of the window's machines where there are others: under
    the name on the login, at the top of the menu during a session. Each machine has a mark: filled while

@@ -52,7 +52,7 @@ function showChoices() {
   document.body.classList.toggle('pinned', settings.shown.checked);
 }
 settings.onchange = event => {
-  if (event.target === $('adding')) return;  // during a session the list is in the menu
+  if (!event.target.name) return;  // the list's field (in the menu during a session) and the keys are no settings
   Object.assign(keptOf(shown.machine), {
     settings: Object.fromEntries(SAVED.map(name => [name, settings[name].value])), shown: settings.shown.checked,
   });

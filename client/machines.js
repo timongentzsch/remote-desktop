@@ -36,6 +36,7 @@ function loadSettings() {
     settings[name].closest('label').hidden = true;
   }
   login.password.value = password;
+  showCombos($('system').textContent);
   showChoices();
 }
 // The host's screens and the one it shows. The choice is only offered where there is one to make.
