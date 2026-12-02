@@ -55,7 +55,7 @@ function showMachines() {
     button.innerHTML = '<span class="mark" aria-hidden="true"></span><span></span><small></small><small class="state"></small>';
     button.children[1].textContent = machine.name;
     button.children[2].textContent = old ? 'update this machine' : machine.system ?? '';
-    button.children[3].textContent = machine.offline ? 'offline' : machine.viewers ? 'in use' : '';
+    button.children[3].textContent = machine.offline ? 'offline' : machine.viewers && !machine.here ? 'in use' : '';  // here: you are on it
     button.classList.toggle('live', !!machine.session?.live);
     button.classList.toggle('asks', asks(machine) && !keptOf(machine).password);
     button.classList.toggle('offline', !!machine.offline);
