@@ -81,8 +81,10 @@ function showStatistics(frames, parts, received, allowed, heldBack, way) {
   const delay = Math.round(Object.values(parts).reduce((sum, part) => sum + part));
   const slow = heldBack && allowed < SLOW_RATE;
   const megabits = kbps => (kbps / 1000).toFixed(1);
+  // No frame in the last second: the host sends none while its screen stays as it is.
+  const rate = frames ? `${frames} fps` : 'still';
   document.body.classList.toggle('slow', slow);
-  $('now-fps').textContent = `${frames} fps`;
+  $('now-fps').textContent = rate;
   $('now-delay').textContent = `${delay} ms`;
   $('now-bitrate').textContent = `${megabits(received)} Mbit/s`;
   const { clientWindow, sourceSize, windowsScale } = shown, [width, height, ratio] = clientWindow ?? [];
@@ -97,7 +99,7 @@ function showStatistics(frames, parts, received, allowed, heldBack, way) {
   // A phone's pill is short enough to leave the trackpad's buttons beside it free; in the trackpad's column it
   // says only what the menu below it does not: no way, a state without its numbers, a transfer alone.
   const side = document.body.classList.contains('side');
-  const numbers = [`${frames} fps`, `${delay} ms`, ...(TOUCH ? [] : [`${megabits(received)} Mbit/s`]), ...(side ? [] : [way])];
+  const numbers = [rate, `${delay} ms`, ...(TOUCH ? [] : [`${megabits(received)} Mbit/s`]), ...(side ? [] : [way])];
   const said = shown.problems.length ? ['View only', ...(side ? [] : TOUCH ? numbers.slice(0, 1) : numbers)] : numbers;
   const transferring = transferWords();
   $('pill-text').textContent = slow ? `Slow link${side ? '' : ` / ${megabits(allowed)} Mbit/s`}` : (side && transferring ? [transferring] : [...said, transferring].filter(Boolean)).join(' / ');
