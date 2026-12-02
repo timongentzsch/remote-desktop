@@ -56,6 +56,7 @@ echo "== X11: pointer shapes";          run rd-test-x11 ./pointer-test.sh x11 | 
 # The clients so far speak TCP only. These watch through the real client in a browser, where video takes UDP.
 echo "== browser: video over UDP, 2% of the packets lost";  ./loss-test.sh bbr 30 2 15
 echo "== browser: UDP cut off and back";                    ./udp-test.sh 6 12 | awk 'NR % 3 == 0' | cut -c1-110
+echo "== browser: several machines in one window";          ./window-test.sh | cut -c1-110
 if [ -n "$gpu" ]; then
   echo "== GPU, sway: bursts";               run $gpu rd-test-sway ./motion-test.sh sway 3000 10 "" 0.7 | grep "$keep"
   echo "== GPU, sway: motion, sharp colour"; run $gpu rd-test-sway ./motion-test.sh sway 3000 8 '"chroma":"444",' | grep "$keep"

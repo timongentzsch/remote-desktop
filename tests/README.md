@@ -27,6 +27,7 @@ Beside the regression there are tools for looking at one thing closely. They sta
     udp-test.sh       the video's way back to TCP when UDP is cut off, and to UDP when it returns
     page-check.mjs    drives the client page in headless Chrome and prints what it shows
     fingers-check.mjs the page as a phone has it: each gesture on the picture and the trackpad, and what is sent
+    window-test.sh    window-check.mjs against a container host, as run.sh's step
     window-check.mjs  the window with several machines against one host, /machines stood in for: the list
                       (in use, offline, used last, × for an added one), switching, a hidden session ending,
                       "+", a machine too old for the window, the login's Settings line, the hidden pill's line
