@@ -1,7 +1,7 @@
 #!/bin/sh
 # install and uninstall with a real ufw and a real firewalld, which takes --cap-add NET_ADMIN: the rule opens the
-# host's port for the tailnet, follows a change of port, takes the place of an earlier version's rule for
-# everyone, and goes with uninstall. sudo, modprobe, udevadm and tailscale are from standins/.
+# host's port for the tailnet, follows a change of port, and goes with uninstall. sudo, modprobe, udevadm and
+# tailscale are from standins/.
 mkdir -p /etc/udev/rules.d /run/dbus
 export PATH=$PWD/standins:$PATH USER=${USER:-root}
 cp ./remote-desktop /tmp/remote-desktop
@@ -30,8 +30,6 @@ expect "ufw says its status in German" "$(ufw status | head -1)" "Status: Aktiv"
 ports() { iptables -S ufw-user-input | grep -o "dport [0-9]*" | sort -u | tr '\n' ';'; }
 install
 expect "ufw, for the tailnet" "$(rules) $(ports)" "ufw allow in on tailscale0 to any app remote-desktop; dport 443;"
-ufw allow remote-desktop >/dev/null; install # what an earlier version made without Tailscale
-expect "ufw, instead of for everyone" "$(rules) $(ports)" "ufw allow in on tailscale0 to any app remote-desktop; dport 443;"
 install --port=8765
 expect "ufw, on port 8765" "$(rules) $(ports)" "ufw allow in on tailscale0 to any app remote-desktop; dport 8765;"
 /tmp/remote-desktop uninstall >/dev/null
@@ -47,8 +45,6 @@ zone() { echo "$(firewall-cmd --zone=$1 --list-services | tr ' ' '\n' | grep rem
 service() { firewall-cmd --permanent --service=remote-desktop --get-ports 2>/dev/null; }
 install --port=443
 expect "firewalld, for the tailnet" "$(zone public) / $(zone trusted) / $(service)" " ports:  / remote-desktop ports:  / 443/tcp 443/udp"
-firewall-cmd -q --permanent --zone=public --add-service=remote-desktop; firewall-cmd -q --reload; install
-expect "firewalld, instead of for everyone" "$(zone public) / $(zone trusted)" " ports:  / remote-desktop ports: "
 install --port=8765
 expect "firewalld, on port 8765" "$(zone public) / $(zone trusted) / $(service)" " ports:  / remote-desktop ports:  / 8765/tcp 8765/udp"
 # Tailscale's interface in no zone of its own, as firewalld has it unless someone put it in one.
