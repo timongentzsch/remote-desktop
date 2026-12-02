@@ -24,7 +24,7 @@ function forPill({ clientX: x, clientY: y }) {
   const pill = $('pill'), overlay = pill.parentElement.getBoundingClientRect();
   const [left, top] = [overlay.left + pill.offsetLeft, overlay.top + pill.offsetTop];  // without its translate
   const inside = document.body.dataset.pin.startsWith('top') ? y <= top + pill.offsetHeight : y >= top;
-  return Math.round(pill.getBoundingClientRect().top) !== top && inside && x >= left && x <= left + pill.offsetWidth;
+  return Math.abs(pill.getBoundingClientRect().top - top) > 1 && inside && x >= left && x <= left + pill.offsetWidth;
 }
 
 // While the session shown is taken up again, for how long that has been tried, with a way to stop.

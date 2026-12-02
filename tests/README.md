@@ -27,8 +27,10 @@ Beside the regression there are tools for looking at one thing closely. They sta
     udp-test.sh       the video's way back to TCP when UDP is cut off, and to UDP when it returns
     page-check.mjs    drives the client page in headless Chrome and prints what it shows
     fingers-check.mjs the page as a phone has it: each gesture on the picture and the trackpad, and what is sent
-    window-check.mjs  the window with several machines against one host, /machines stood in for: the strip,
-                      switching, a hidden session ending, "+", and a machine too old for the window
+    window-check.mjs  the window with several machines against one host, /machines stood in for: the list
+                      (in use, offline, used last, × for an added one), switching, a hidden session ending,
+                      "+", a machine too old for the window, the login's Settings line, the hidden pill's line
+                      and press, "still", Keys, the clipboard's note, and reconnecting with Cancel
     decoder-check.mjs the page in a browser that does not decode what the host sends, or has no WebGL 2 to
                       unstack full colour detail with: it asks for less, or says it cannot
     clipboard-check.mjs images through the page's clipboard, both ways, against any host
