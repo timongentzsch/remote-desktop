@@ -3,7 +3,7 @@
 # list both, show the first by default, the second when asked by name, and the first for a name no screen has.
 # Argument: sway, mutter, kwin or x11.
 . ./desktop.sh
-terminal='printf "\033[41m  red  \033[42m green \033[44m blue  \033[0m\n"; ls -la /usr/bin | head -30; sleep 1000'
+text='printf "\033[41m  red  \033[42m green \033[44m blue  \033[0m\n"; ls -la /usr/bin | head -30; sleep 1000'
 session() {  # the settings to log in with; prints what the host listed and the size of the picture it sent
   python3 wsclient.py "{\"password\":\"\",$1\"bitrate\":8000}" 3 /tmp/out.flv | grep "^screens"
   ffprobe -v error -select_streams v -show_entries stream=width,height -of csv=p=0 /tmp/out.flv | sed "s/^/  picture: /"
@@ -11,7 +11,7 @@ session() {  # the settings to log in with; prints what the host listed and the 
 }
 case $1 in
 sway)
-  sway_up 'output HEADLESS-1 resolution 1920x1080 position 0 0' "exec foot -F sh -c '$terminal'"
+  sway_up 'output HEADLESS-1 resolution 1920x1080 position 0 0' "exec foot -F sh -c '$text'"
   swaymsg create_output >/dev/null && swaymsg output HEADLESS-2 resolution 1280x720 position 1920 0 >/dev/null
   sleep 1 ;;
 mutter|kwin)
@@ -21,8 +21,7 @@ mutter|kwin)
   else
     wayland_up kwin --output-count 2
   fi
-  foot -F sh -c "$terminal" >/tmp/foot.log 2>&1 &
-  sleep 2 ;;
+  terminal "$text" ;;
 x11)
   # A real X server on a dummy display: unlike Xvfb it takes monitors that are parts of its one screen. The
   # display itself stays listed as a monitor too, so there are three: all of it, the left part and the right.
@@ -30,7 +29,7 @@ x11)
   sleep 3
   xrandr --setmonitor left 1920/508x1080/286+0+0 none && xrandr --setmonitor right 1280/339x720/190+1920+0 none
   xsetroot -solid "#203040" -cursor_name left_ptr
-  xterm -geometry 120x40+100+100 -e sh -c "$terminal" &
+  xterm -geometry 120x40+100+100 -e sh -c "$text" &
   sleep 1
   xdotool mousemove 2000 300 ;;
 esac

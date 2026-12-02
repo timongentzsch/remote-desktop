@@ -176,7 +176,7 @@ mod tests {
         assert!(!Login::read(&serde_json::json!({"size": "host"})).settings.auto_size);
         assert!(!Login::read(&serde_json::json!({"size": "client"})).settings.auto_size);
         assert!(Login::read(&serde_json::json!({"size": "auto"})).settings.auto_size);
-        assert!(Login::read(&serde_json::json!({"size": "720"})).settings.auto_size, "an old choice means Auto");
+        assert!(Login::read(&serde_json::json!({"size": "720"})).settings.auto_size, "anything else means Auto");
         assert_eq!(Login::read(&serde_json::json!({"display": 2532})).settings.longest, Some(2532));
         assert_eq!(Login::read(&serde_json::json!({"display": 2532, "size": "host"})).settings.longest, None);
         assert_eq!(defaults.settings.longest, None);

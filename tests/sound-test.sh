@@ -2,9 +2,8 @@
 # Starts the desktop and audio server, plays a tone into a null sink and records what a client receives.
 . ./desktop.sh
 session_up "$@"
-pipewire-pulse >/tmp/pulse.log 2>&1 & sleep 1
-pactl load-module module-null-sink sink_name=test >/dev/null
-pactl set-default-sink test; pactl info | grep -E "Server Name|Default Sink"
+sound_up
+pactl info | grep -E "Server Name|Default Sink"
 sway_up
 host_up
 sox -n -r 48000 -c 2 /tmp/tone.wav synth 8 sine 440 sine 880 vol 0.5

@@ -89,13 +89,30 @@ fn listens_on(pid: u32, port: u16) -> bool {
     })
 }
 
-/// Copies this binary into place (through sudo), unless it is the one there, and starts the host as the user's
-/// LaunchAgent.
+/// Copies this binary into place (through sudo), signed with this Mac's own identity, unless the one there is it
+/// and signed so, and starts the host as the user's LaunchAgent.
 pub fn start() {
     let this = std::env::current_exe().unwrap_or_else(|error| fail(&format!("cannot locate this program: {error}")));
-    if this != std::path::Path::new(BINARY) {
+    let identity =
+        identity().or_else(|| make_identity().map_err(|error| warn!("{error}")).ok().and_then(|()| identity()));
+    let signed = identity.as_deref().is_some_and(|identity| signed_by(std::path::Path::new(BINARY), identity));
+    if this != std::path::Path::new(BINARY) || (identity.is_some() && !signed) {
+        let copy = std::env::temp_dir().join(format!("{NAME}-{}", std::process::id()));
+        std::fs::copy(&this, &copy).unwrap_or_else(|error| fail(&format!("cannot copy this program: {error}")));
+        if let Some(identity) = &identity {
+            println!(
+                "Signing it as this Mac's own, which keeps its permissions from version to version: the keychain asks to allow that."
+            );
+            if !run_quietly("codesign", &["--force", "--sign", identity, "--identifier", NAME, &copy.to_string_lossy()])
+            {
+                warn!(
+                    "not signed (the keychain was not allowed): macOS asks for the permissions again with this version"
+                );
+            }
+        }
         run("sudo", &["mkdir", "-p", "/usr/local/bin"]);
-        run("sudo", &["install", "-m755", &this.to_string_lossy(), BINARY]);
+        run("sudo", &["install", "-m755", &copy.to_string_lossy(), BINARY]);
+        let _ = std::fs::remove_file(&copy);
     }
     write(&agent_path(), &agent());
     run_quietly("launchctl", &["bootout", &service()]);
@@ -104,6 +121,92 @@ pub fn start() {
     wait_for(Duration::from_secs(25), || !run_quietly("launchctl", &["print", &service()]));
     run("launchctl", &["bootstrap", &domain(), &agent_path().to_string_lossy()]);
     println!("Installed {BINARY} and started it; from now on it starts at login.");
+}
+
+/// The name of the code-signing identity each Mac makes for itself (see `make_identity`).
+const IDENTITY: &str = "remote-desktop on this Mac";
+
+/// macOS keeps a permission for the signature it was given to. An ad-hoc signature names one build only, so
+/// each new version had to be allowed again; one identity of this Mac's names every version signed with it.
+/// Its key stays in the login keychain, which asks before each use, so that no other program can sign itself
+/// with it and take the host's permissions. Returns the identity's SHA-1, as `codesign` takes it.
+fn identity() -> Option<String> {
+    let listed = Command::new("security").args(["find-identity", "-p", "codesigning"]).output().ok()?;
+    String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .find(|line| line.contains(&format!("\"{IDENTITY}\"")))
+        .and_then(|line| line.split_whitespace().nth(1))
+        .filter(|hash| hash.len() == 40)
+        .map(str::to_owned)
+}
+
+/// Makes the identity: a key and a certificate for code signing, made with the system's own openssl (LibreSSL,
+/// whose PKCS#12 the keychain reads), put into the login keychain without letting any program use the key
+/// unasked.
+fn make_identity() -> Result<(), String> {
+    let folder = std::env::temp_dir().join(format!("{NAME}-identity-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    let file = |name: &str| folder.join(name).to_string_lossy().into_owned();
+    let subject = format!("/CN={IDENTITY}");
+    let made = run_quietly(
+        "/usr/bin/openssl",
+        &[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "3650",
+            "-subj",
+            &subject,
+            "-addext",
+            "keyUsage=critical,digitalSignature",
+            "-addext",
+            "extendedKeyUsage=critical,codeSigning",
+            "-keyout",
+            &file("key.pem"),
+            "-out",
+            &file("cert.pem"),
+        ],
+    ) && run_quietly(
+        "/usr/bin/openssl",
+        &[
+            "pkcs12",
+            "-export",
+            "-inkey",
+            &file("key.pem"),
+            "-in",
+            &file("cert.pem"),
+            "-out",
+            &file("id.p12"),
+            "-passout",
+            "pass:remote-desktop",
+        ],
+    ) && run_quietly(
+        "security",
+        &[
+            "import",
+            &file("id.p12"),
+            "-k",
+            &home().join("Library/Keychains/login.keychain-db").to_string_lossy(),
+            "-P",
+            "remote-desktop",
+        ],
+    );
+    let _ = std::fs::remove_dir_all(&folder);
+    if made {
+        Ok(())
+    } else {
+        Err("could not make this Mac's signing identity: macOS asks for the permissions again with each version".into())
+    }
+}
+
+/// Whether `binary` is signed with the identity whose SHA-1 is `identity`.
+fn signed_by(binary: &std::path::Path, identity: &str) -> bool {
+    let Ok(said) = Command::new("codesign").args(["-d", "-r-"]).arg(binary).output() else { return false };
+    let leaf = format!("certificate leaf = H\"{}\"", identity.to_ascii_lowercase());
+    String::from_utf8_lossy(&said.stdout).contains(&leaf) || String::from_utf8_lossy(&said.stderr).contains(&leaf)
 }
 
 /// The two permissions macOS has its user give at the Mac, one after the other, each checked with the running
@@ -139,7 +242,12 @@ pub fn guide() {
                 break;
             }
             run_quietly("open", &[&format!("x-apple.systempreferences:com.apple.preference.security?{pane}")]);
+            // An entry an earlier version left is tied to that version's signature: macOS refuses this one by it
+            // without asking, until the entry is gone (tccutil cannot name a program that is not an app).
             println!("  Not yet. System Settings is open there: switch on remote-desktop, then press Enter.");
+            println!(
+                "  Already on? An entry from an earlier version no longer fits: remove it with -, then add or switch on remote-desktop again."
+            );
         }
         status::line(Mark::Fine, label, "allowed");
     }

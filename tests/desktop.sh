@@ -22,6 +22,12 @@ wayland_up() {
   export WAYLAND_DISPLAY=wayland-0
 }
 
+# A terminal on the Wayland desktop that is up, running the given shell command.
+terminal() {
+  foot -F sh -c "$1" >/tmp/foot.log 2>&1 &
+  sleep 2
+}
+
 # An X server on display :1 with one screen of the given size, by default 1920x1080.
 xvfb_up() {
   Xvfb :1 -screen 0 ${1:-1920x1080}x24 >/tmp/x.log 2>&1 &
@@ -37,6 +43,13 @@ session_up() {
   fi
   pipewire >/tmp/pipewire.log 2>&1 & sleep 1; wireplumber >/tmp/wireplumber.log 2>&1 &
   sleep 2
+}
+
+# PulseAudio's interface to that PipeWire, with a sink that plays nowhere as the default one: what is played
+# goes there, and the host records it.
+sound_up() {
+  pipewire-pulse >/tmp/pulse.log 2>&1 & sleep 1
+  pactl load-module module-null-sink sink_name=test >/dev/null; pactl set-default-sink test
 }
 
 # No password, and a certificate for localhost and 127.0.0.1 made as standins/tailscale makes Tailscale's: the

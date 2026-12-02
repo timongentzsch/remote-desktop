@@ -6,7 +6,7 @@ kind of desktop it supports, each in a container.
     ./images.sh        build the test images (once, and after changing one in images/)
     ./run.sh           the whole regression: checks, build, then every desktop
 
-`run.sh` needs Docker and `/dev/uinput` on the machine it runs on, and takes about half an hour. It prints
+`run.sh` needs Docker and `/dev/uinput` on the machine it runs on, and takes about 15 minutes. It prints
 each step's figures to be read; only the checks at its start pass or fail by themselves. The steps on the
 GPU's encoder run where Docker has an NVIDIA card to give. KDE's compositor needs a GPU device (`/dev/dri`).
 
@@ -14,7 +14,7 @@ Each step is a script that runs inside one of the images, with this directory mo
 
     *-test.sh, x11-*.sh, two-viewers.sh       start a headless desktop and the host, connect a client, report
     desktop.sh                                what they share: starting each kind of desktop and the host
-    wsclient.py, websocket_client.py          that client: logs in, records the stream, prints what it was told
+    wsclient.py                               that client: logs in, records the stream, prints what it was told
     opus2ogg.py, pitch.py, mutter-pointer.py  helpers of single tests
     xorg-two.conf                             an X server with room for two monitors
     standins/                                 sudo, modprobe, udevadm and tailscale for the install tests
@@ -27,6 +27,11 @@ Beside the regression there are tools for looking at one thing closely. They sta
     udp-test.sh       the video's way back to TCP when UDP is cut off, and to UDP when it returns
     page-check.mjs    drives the client page in headless Chrome and prints what it shows
     fingers-check.mjs the page as a phone has it: each gesture on the picture and the trackpad, and what is sent
+    window-test.sh    window-check.mjs against a container host, as run.sh's step
+    window-check.mjs  the window with several machines against one host, /machines stood in for: the list
+                      (in use, offline, used last, × for an added one), switching, a hidden session ending,
+                      "+", a machine too old for the window, the login's Settings line, the hidden pill's line
+                      and press, "still", Keys, the clipboard's note, and reconnecting with Cancel
     decoder-check.mjs the page in a browser that does not decode what the host sends, or has no WebGL 2 to
                       unstack full colour detail with: it asks for less, or says it cannot
     clipboard-check.mjs images through the page's clipboard, both ways, against any host

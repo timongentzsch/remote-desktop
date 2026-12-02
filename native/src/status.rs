@@ -1,4 +1,4 @@
-//! `remote-desktop` in a terminal: how the host is installed, whether it runs, who can reach it, what it may do
+//! `remote-desktop health`: how the host is installed, whether it runs, who can reach it, what it may do
 //! and whether a newer version is out, a line each, and what to do next. What only the running host knows it
 //! is asked for (server.rs, `/status`): a command typed in a terminal has the terminal's permissions, not the
 //! host's.
@@ -53,6 +53,18 @@ pub fn wait() -> Option<Running> {
     }
 }
 
+/// `remote-desktop`: opens the window at this machine's own address in the browser, where the host runs here,
+/// or says the address where no browser can be opened from here, as over ssh.
+pub fn open() {
+    if ask().is_none() || certificate::tailscale_name().is_none() {
+        crate::fail("no host runs here on Tailscale; run: remote-desktop install");
+    }
+    let address = address();
+    if !platform::open_in_browser(&address) {
+        println!("Open {address}");
+    }
+}
+
 /// Where clients open the page.
 pub fn address() -> String {
     // A browser takes HTTPS's own port as said.
@@ -78,7 +90,7 @@ pub fn line(mark: Mark, label: &str, text: &str) {
     println!("  {sign} {label:<12} {text}");
 }
 
-/// `remote-desktop`: the status, and what to do next.
+/// `remote-desktop health`: the status, and what to do next.
 pub fn show() {
     let installed = binary().exists();
     let running = ask();
@@ -99,8 +111,7 @@ pub fn show() {
     lines.push(match (certificate::tailscale_name().is_some(), open) {
         (true, true) => (Mark::Fine, "Address", format!("{}, your own devices on the tailnet", address())),
         (true, false) => (Mark::Fine, "Address", format!("{}, your own devices, others with the password", address())),
-        // An earlier version's host with a certificate of its own, which an update leaves as it was.
-        (false, _) => (Mark::InTheWay, "Address", "not on Tailscale yet; run: remote-desktop install".into()),
+        (false, _) => (Mark::InTheWay, "Address", "none".into()),
     });
     if let Some(running) = &running {
         lines.push(if running.records {
@@ -118,7 +129,7 @@ pub fn show() {
             Some((version, false)) => (Mark::Limited, "Updates", format!("{version} is out")),
         });
     }
-    println!("remote-desktop on {}\n", platform::hostname().split('.').next().unwrap_or_default());
+    println!("remote-desktop on {}\n", server::machine_name().split('.').next().unwrap_or_default());
     for (mark, label, text) in &lines {
         line(*mark, label, text);
     }

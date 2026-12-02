@@ -12,11 +12,14 @@ use rustls::ServerConfig;
 
 use crate::platform::{self, Input};
 use crate::screen::Layout;
+use crate::tailnet::{self, Origin};
 use crate::tls::Connection;
-use crate::{certificate, fail, quic, session, tailnet, update, ws};
+use crate::{certificate, fail, quic, session, update, ws};
 
 /// The client's manifest, which is also what tells this host from another program on its port (update.rs).
 pub const MANIFEST_PATH: &str = "/manifest.json";
+/// Where the host lists the owner's machines that run a host.
+const MACHINES_PATH: &str = "/machines";
 /// Where the host says how it is (`status`).
 pub const STATUS_PATH: &str = "/status";
 const MANIFEST: &[u8] = include_bytes!("../../manifest.json");
@@ -24,8 +27,18 @@ const MANIFEST: &[u8] = include_bytes!("../../manifest.json");
 /// tab and an installed app say which machine they are.
 const APP: &str = "Remote Desktop";
 /// The client, compiled into the binary: path, content type, body.
-const PAGES: [(&str, &str, &[u8]); 6] = [
+const PAGES: [(&str, &str, &[u8]); 15] = [
     ("/", "text/html", include_bytes!("../../index.html")),
+    ("/client/style.css", "text/css", include_bytes!("../../client/style.css")),
+    // Its scripts, in the order the page runs them.
+    ("/client/session.js", SCRIPT, include_bytes!("../../client/session.js")),
+    ("/client/media.js", SCRIPT, include_bytes!("../../client/media.js")),
+    ("/client/datagrams.js", SCRIPT, include_bytes!("../../client/datagrams.js")),
+    ("/client/panel.js", SCRIPT, include_bytes!("../../client/panel.js")),
+    ("/client/transfers.js", SCRIPT, include_bytes!("../../client/transfers.js")),
+    ("/client/input.js", SCRIPT, include_bytes!("../../client/input.js")),
+    ("/client/machines.js", SCRIPT, include_bytes!("../../client/machines.js")),
+    ("/client/start.js", SCRIPT, include_bytes!("../../client/start.js")),
     (MANIFEST_PATH, "application/manifest+json", MANIFEST),
     ("/icon.svg", "image/svg+xml", include_bytes!("../../icon.svg")),
     // What a phone's home screen shows, which takes no SVG.
@@ -33,6 +46,7 @@ const PAGES: [(&str, &str, &[u8]); 6] = [
     ("/JetBrainsMono-Regular.woff2", FONT, include_bytes!("../../fonts/JetBrainsMono-Regular.woff2")),
     ("/JetBrainsMono-Medium.woff2", FONT, include_bytes!("../../fonts/JetBrainsMono-Medium.woff2")),
 ];
+const SCRIPT: &str = "text/javascript";
 /// The typeface does not change from one build to the next as the page does, so a browser may keep it a week.
 const FONT: &str = "font/woff2";
 const FONT_KEEPING: &str = "max-age=604800";
@@ -41,9 +55,14 @@ pub fn served(path: &str) -> Option<(&'static str, Vec<u8>)> {
     let (_, content_type, body) = PAGES.iter().find(|page| page.0 == path)?;
     let mut body = body.to_vec();
     if path == "/" || path == MANIFEST_PATH {
-        body = String::from_utf8_lossy(&body).replace(APP, &app_name(&platform::hostname())).into_bytes();
+        body = String::from_utf8_lossy(&body).replace(APP, &app_name(&machine_name())).into_bytes();
     }
     Some((content_type, body))
+}
+
+/// The machine's name as its tailnet knows it, which the window's list of machines uses too, or else its own.
+pub fn machine_name() -> String {
+    certificate::tailscale_name().unwrap_or_else(platform::hostname)
 }
 
 /// The app's name on a machine called `hostname`: the name's first part, without what would have to be
@@ -275,17 +294,30 @@ fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
         })
     };
     if let (true, Some(key)) = (path == "/ws", header("sec-websocket-key")) {
-        // Browsers let any page open a WebSocket to any server and say in Origin which page is asking. Only
-        // this server's own page may: another site must not reach the desktop through a visitor's browser.
+        // Browsers let any page open a WebSocket to any server and say in Origin which page is asking. This
+        // server's own page may, and on the tailnet so may the page of another machine on it, whose window opens
+        // sessions to several; another site must not reach the desktop through a visitor's browser. Only a page
+        // from one of the owner's machines lets the owner in without the password.
         let own = format!("https://{}", header("host").unwrap_or(""));
-        if header("origin").is_some_and(|origin| origin != own) {
+        let from = match header("origin") {
+            None => Origin::Owners, // not a browser
+            Some(origin) if origin == own => Origin::Owners,
+            Some(_) if !host.tailnet_only => Origin::Elsewhere,
+            Some(origin) => tailnet::origin(origin),
+        };
+        if from == Origin::Elsewhere {
             return connection.write(&empty_response("403 Forbidden"));
         }
         let accept = ws::accept_key(key);
         connection.write(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes())?;
         let _viewer = host.viewers.clone();
-        session::run(&connection, host, owner());
+        session::run(&connection, host, from == Origin::Owners && owner());
         return Ok(());
+    }
+    // The owner's machines that run a host, for the owner's window (see tailnet::machines), and for nobody else.
+    if path == MACHINES_PATH {
+        let list = if owner() { tailnet::machines(crate::port()) } else { serde_json::json!([]) };
+        return connection.write(&ok("application/json", "no-cache", list.to_string().as_bytes()));
     }
     // How the host is, for `remote-desktop` on this machine (see status.rs), and for nobody else.
     if path == STATUS_PATH && from_here {
@@ -295,15 +327,22 @@ fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
         Some((content_type, mut body)) => {
             if path == "/" {
                 // The page hides its password field when none is needed, and says before the login which version
-                // runs and whether a newer one is out.
+                // runs, whether a newer one is out, and how many are connected (which the window's list says too,
+                // see tailnet::stamp).
                 let needless = owner() || (host.password.is_empty() && !host.tailnet_only);
                 let open = if needless { "class=\"open\" " } else { "" };
                 let newer = host.newer.lock().unwrap().clone().map_or(String::new(), |(version, automatic)| {
                     format!("data-newer=\"{version}\" data-automatic=\"{automatic}\" ")
                 });
-                let version = format!("data-version=\"{}\" ", crate::VERSION);
+                let version = format!("data-version=\"{}\" data-viewers=\"{}\" ", crate::VERSION, viewers(host));
+                // and the machine's system, as Tailscale names it, beside its name from the first frame on.
+                let system = match std::env::consts::OS {
+                    "macos" => "macOS",
+                    system => system,
+                };
                 body = String::from_utf8_lossy(&body)
                     .replacen("<html ", &format!("<html {open}{version}{newer}"), 1)
+                    .replacen("<small id=\"system\"></small>", &format!("<small id=\"system\">{system}</small>"), 1)
                     .into_bytes();
             }
             ok(content_type, if content_type == FONT { FONT_KEEPING } else { "no-cache" }, &body)
@@ -319,11 +358,16 @@ fn status(host: &Host) -> serde_json::Value {
     serde_json::json!({
         "version": crate::VERSION,
         "seconds": host.started.elapsed().as_secs(),
-        "viewers": Arc::strong_count(&host.viewers) - 1,
+        "viewers": viewers(host),
         "records": platform::may_record(),
         "problems": host.input.problems(),
         "newer": *host.newer.lock().unwrap(),
     })
+}
+
+/// How many are connected, or are logging in.
+fn viewers(host: &Host) -> usize {
+    Arc::strong_count(&host.viewers) - 1
 }
 
 fn ok(content_type: &str, keeping: &str, body: &[u8]) -> Vec<u8> {
@@ -350,11 +394,21 @@ mod tests {
         assert_eq!(app_name("a\"<b>&c"), "abc");
         assert_eq!(app_name(""), "Remote Desktop");
         // Both files name the app, which is where the machine's name goes.
-        let name = app_name(&crate::platform::hostname());
+        let name = app_name(&super::machine_name());
         let manifest: serde_json::Value = serde_json::from_slice(&served("/manifest.json").unwrap().1).unwrap();
         assert_eq!(manifest["name"], name);
         let page = String::from_utf8(served("/").unwrap().1).unwrap();
         assert!(page.contains(&format!("<title>{name}</title>")));
+    }
+
+    #[test]
+    fn what_the_page_loads_is_served() {
+        let page = String::from_utf8(served("/").unwrap().1).unwrap();
+        let loaded: Vec<_> = page.split('"').filter(|part| part.starts_with("client/")).collect();
+        assert_eq!(loaded.len(), super::PAGES.iter().filter(|page| page.0.starts_with("/client/")).count());
+        for path in loaded {
+            assert!(served(&format!("/{path}")).is_some(), "{path}");
+        }
     }
 
     #[test]

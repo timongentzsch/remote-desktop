@@ -69,7 +69,7 @@ On Windows, in a terminal, with the same options:
 The script says which system it found and what the install will ask for, downloads the binary and runs
 `remote-desktop install`. That asks for a password for others on your tailnet (Enter for none: only your own
 devices), on a Mac guides through
-its two permissions one at a time, and ends with the status that `remote-desktop` alone shows: installed,
+its two permissions one at a time, and ends with the status that `remote-desktop health` shows: installed,
 running, address, what the host may do, updates. Run again, it repairs what is missing.
 
 | Option | |
@@ -100,7 +100,8 @@ The login screen is shown by the system service under the same address and passw
 port to the user's host, and the page reconnects by itself. Seen working with SDDM. It needs systemd and a
 graphical login: without, let the display manager log the user in and lock the session at once.
 
-    remote-desktop                 how the host is: installed, running, address, permissions, updates
+    remote-desktop                 open the window with all your machines, at this machine's tailnet address
+    remote-desktop health          how the host is: installed, running, address, permissions, updates
     remote-desktop install         set it up on Tailscale, or repair it, guided through what the system asks to allow
     remote-desktop update          install the newest release, if it is newer
     remote-desktop password        set the password for others on the tailnet (Enter for none; --none without asking)
@@ -129,9 +130,6 @@ itself, while nobody is connected:
 If the host served before the binary changed and does not within 30 seconds after, the old binary is put back
 and that version is not tried again. Deleting the `update` file among the settings switches this off.
 
-Versions 0.11.0 and 0.11.1 take a newer version whose page has changed for one that does not serve, and put
-themselves back: install over those by hand, as at first.
-
 ## Certificates
 
 The host always serves HTTPS: browsers decode video and capture the keyboard on secure pages only.
@@ -144,10 +142,6 @@ Tailscale's addresses only (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`); what a subn
 count. Your own devices, those of the Tailscale user the host's machine is logged in as, need no password.
 Everyone else needs the password, and a host without one lets only your devices in. Tagged devices are
 nobody's.
-
-Versions up to 0.14 could also install with a certificate of their own, for everyone who reached the port.
-Such a host keeps working after an update, and its status says so; `remote-desktop install` moves it onto
-Tailscale and closes the port to everyone else.
 
 There is no relay and no router traversal. Where Tailscale relays two devices instead of connecting them
 directly, that shows as delay: `tailscale ping <machine>` says which it is.
@@ -194,7 +188,9 @@ The Windows binary is built on Linux too, with mingw-w64 and the target `x86_64-
 ## Layout
 
     install.sh                 the one-line install: fetches the binary, runs `remote-desktop install`
-    index.html                 the client: page, styles and script in one file
+    index.html                 the client: the page
+    client/                    its styles, and its scripts by concern: the session, video and sound, the
+                               datagrams, the menu, transfers, input, the machines, and start-up last
     manifest.json, icon.*      what a phone's home screen shows of it
     fonts/                     its typeface, JetBrains Mono, which the host serves along
     native/src/                what is the same on every operating system:

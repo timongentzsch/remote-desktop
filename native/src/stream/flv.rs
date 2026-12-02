@@ -1,4 +1,4 @@
-//! FLV, the container the video reaches the page in (index.html reads it): a header, then one tag for each
+//! FLV, the container the video reaches the page in (client/media.js reads it): a header, then one tag for each
 //! decoder configuration and each frame. Over UDP a tag of another type may come between them (see `resume`).
 
 use super::encode::Codec;

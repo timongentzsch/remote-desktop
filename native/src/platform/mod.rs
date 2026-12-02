@@ -148,6 +148,27 @@ fn wait_for(limit: std::time::Duration, mut done: impl FnMut() -> bool) -> bool 
     true
 }
 
+/// Opens `address` in the user's browser, the system's way; false where there is no desktop to open it on.
+pub fn open_in_browser(address: &str) -> bool {
+    if std::env::var_os("SSH_CONNECTION").is_some() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    let command = ("open", vec![address]);
+    #[cfg(target_os = "linux")]
+    let command = ("xdg-open", vec![address]);
+    #[cfg(windows)]
+    let command = ("cmd", vec!["/c", "start", "", address]);
+    crate::install::run_quietly(command.0, &command.1)
+}
+
+/// Tailscale's addresses (see `server::on_tailnet`), as firewalls take them.
+#[cfg(any(target_os = "linux", windows))]
+fn tailnet_ranges() -> [String; 2] {
+    use crate::server::{TAILNET_V4 as V4, TAILNET_V6 as V6};
+    [format!("{}/{}", V4.0, V4.1), format!("{}/{}", V6.0, V6.1)]
+}
+
 pub fn password_path() -> std::path::PathBuf {
     data_directory().join("password")
 }

@@ -19,7 +19,7 @@ const HOST_PATIENCE: &str = "3";
 /// there is one (none, by default), leaves the host running as a service, on `chosen` where a port is given and
 /// else on the one it had, guides through what the system has the user allow, and ends with the status. With
 /// `auto_update`, newer versions install themselves from then on, where they can (see update.rs). Run again, it
-/// repairs, and moves a host of an earlier version with a certificate of its own onto Tailscale.
+/// repairs.
 pub fn install(no_password: bool, chosen: Option<u16>, auto_update: bool) {
     service::check_port(chosen.unwrap_or_else(port));
     use_tailscale();

@@ -1,6 +1,6 @@
 //! Decoder configuration records, which tell a decoder how to decode the stream before its first frame: avcC
 //! for H.264 and hvcC for HEVC (ISO/IEC 14496-15). The page hands them to its decoder as they are, and reads
-//! the codec's string for it from them (index.html).
+//! the codec's string for it from them (client/media.js).
 
 /// HEVC's NAL unit types of the parameter sets, as nal.h has them.
 const HEVC_VPS: u8 = 32;

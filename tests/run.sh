@@ -5,8 +5,7 @@
 # NVIDIA card to give.
 cd "$(dirname "$0")"
 docker info 2>/dev/null | grep -q "Runtimes:.*nvidia" && gpu="--gpus all -e NVIDIA_DRIVER_CAPABILITIES=all"
-# The runtime folder is mounted afresh: the images as built on 2026-11-25 lack the one their Dockerfiles make.
-run() { timeout 200 docker run --rm --cap-add SYS_NICE --device /dev/uinput --tmpfs /run/user/0:mode=0700 -v "$PWD":/test "$@" 2>&1; }
+run() { timeout 200 docker run --rm --cap-add SYS_NICE --device /dev/uinput -v "$PWD":/test "$@" 2>&1; }
 keep="frames (\|used\|encoding\|ended\|refused\|could not\|,yuv\|first video\|clipboard text\|clipboard image\|images expected\|uploaded\|downloaded\|offered\|saved:\|files expected\|sound packets\|after [0-9]* sessions\|host exited\|pasted\|sizes seen\|pointer\|shapes\|dB\|Hz\|left:\|right:"
 screens="^screens\|picture\|asked\|no screen\|pointer\|first frame"
 sized="before\|during\|after\|left\|picture"
@@ -57,6 +56,7 @@ echo "== X11: pointer shapes";          run rd-test-x11 ./pointer-test.sh x11 | 
 # The clients so far speak TCP only. These watch through the real client in a browser, where video takes UDP.
 echo "== browser: video over UDP, 2% of the packets lost";  ./loss-test.sh bbr 30 2 15
 echo "== browser: UDP cut off and back";                    ./udp-test.sh 6 12 | awk 'NR % 3 == 0' | cut -c1-110
+echo "== browser: several machines in one window";          ./window-test.sh | cut -c1-110
 if [ -n "$gpu" ]; then
   echo "== GPU, sway: bursts";               run $gpu rd-test-sway ./motion-test.sh sway 3000 10 "" 0.7 | grep "$keep"
   echo "== GPU, sway: motion, sharp colour"; run $gpu rd-test-sway ./motion-test.sh sway 3000 8 '"chroma":"444",' | grep "$keep"

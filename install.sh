@@ -10,7 +10,7 @@
 #     --auto-update   newer versions install themselves
 #
 # REMOTE_DESKTOP_RELEASE names where the binaries are, for another version than the latest, such as
-# https://github.com/timongentzsch/remote-desktop/releases/download/v0.3.0.
+# https://github.com/timongentzsch/remote-desktop/releases/download/v0.15.1.
 set -eu
 
 release=${REMOTE_DESKTOP_RELEASE:-https://github.com/timongentzsch/remote-desktop/releases/latest/download}

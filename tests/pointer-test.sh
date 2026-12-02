@@ -24,8 +24,7 @@ x11)
 mutter)
   session_up "$@"
   wayland_up mutter --virtual-monitor 1280x720
-  foot -F sh -c "ls -la /usr/bin | head -20; sleep 1000" >/tmp/foot.log 2>&1 &
-  sleep 2
+  terminal "ls -la /usr/bin | head -20; sleep 1000"
   host_up
   # A headless Mutter has no pointer until something moves one, which mutter-pointer.py does all the while.
   python3 mutter-pointer.py 20 &
