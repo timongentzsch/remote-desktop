@@ -32,6 +32,7 @@ login.onsubmit = event => {
   $('summary').textContent = '';
   connect();
 };
+$('more').onclick = () => $('more').ariaExpanded = String($('more').ariaExpanded !== 'true');
 settings.onsubmit = event => event.preventDefault();
 // What the choice between response and quality means, in words, and where the menu stands and whether it stays.
 function showChoices() {
