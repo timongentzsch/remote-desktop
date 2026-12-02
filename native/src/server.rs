@@ -61,7 +61,7 @@ pub fn served(path: &str) -> Option<(&'static str, Vec<u8>)> {
 }
 
 /// The machine's name as its tailnet knows it, which the window's list of machines uses too, or else its own.
-fn machine_name() -> String {
+pub fn machine_name() -> String {
     certificate::tailscale_name().unwrap_or_else(platform::hostname)
 }
 

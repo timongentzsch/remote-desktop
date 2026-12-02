@@ -130,7 +130,7 @@ pub fn show() {
             Some((version, false)) => (Mark::Limited, "Updates", format!("{version} is out")),
         });
     }
-    println!("remote-desktop on {}\n", platform::hostname().split('.').next().unwrap_or_default());
+    println!("remote-desktop on {}\n", server::machine_name().split('.').next().unwrap_or_default());
     for (mark, label, text) in &lines {
         line(*mark, label, text);
     }
