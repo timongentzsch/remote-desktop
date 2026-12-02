@@ -13,8 +13,7 @@ case $1 in
 sway) sway_up 'output * resolution 1920x1080' "exec foot -F sh -c '$text'" ;;
 mutter|kwin)
   session_up "$@"; wayland_up $1
-  foot -F sh -c "$text" >/tmp/foot.log 2>&1 &
-  sleep 2 ;;
+  terminal "$text" ;;
 x11)
   xvfb_up
   xsetroot -solid "#203040"
