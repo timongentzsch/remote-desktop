@@ -1983,7 +1983,7 @@ fetch('/machines').then(answer => answer.json()).then(listed => {
     .map(([, { name, address }]) => ({ name, address, added: true }));
   machines = [shown.machine, ...listed.filter(machine => !machine.here), ...added];
   document.body.classList.add('picks');
-  $('system').textContent = shown.machine.system ?? '';
+  [$('host').textContent, $('system').textContent] = [shown.machine.name, shown.machine.system ?? ''];
   if (document.body.classList.contains('connected')) settings.prepend($('picker'));
   showMachines();
   place();

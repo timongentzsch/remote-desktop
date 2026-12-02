@@ -44,9 +44,14 @@ pub fn served(path: &str) -> Option<(&'static str, Vec<u8>)> {
     let (_, content_type, body) = PAGES.iter().find(|page| page.0 == path)?;
     let mut body = body.to_vec();
     if path == "/" || path == MANIFEST_PATH {
-        body = String::from_utf8_lossy(&body).replace(APP, &app_name(&platform::hostname())).into_bytes();
+        body = String::from_utf8_lossy(&body).replace(APP, &app_name(&machine_name())).into_bytes();
     }
     Some((content_type, body))
+}
+
+/// The machine's name as its tailnet knows it, which the window's list of machines uses too, or else its own.
+fn machine_name() -> String {
+    certificate::tailscale_name().unwrap_or_else(platform::hostname)
 }
 
 /// The app's name on a machine called `hostname`: the name's first part, without what would have to be
@@ -369,7 +374,7 @@ mod tests {
         assert_eq!(app_name("a\"<b>&c"), "abc");
         assert_eq!(app_name(""), "Remote Desktop");
         // Both files name the app, which is where the machine's name goes.
-        let name = app_name(&crate::platform::hostname());
+        let name = app_name(&super::machine_name());
         let manifest: serde_json::Value = serde_json::from_slice(&served("/manifest.json").unwrap().1).unwrap();
         assert_eq!(manifest["name"], name);
         let page = String::from_utf8(served("/").unwrap().1).unwrap();
