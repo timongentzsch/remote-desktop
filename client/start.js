@@ -1,14 +1,24 @@
 // The page's controls and its start-up: it runs last, once every other script has defined what it uses.
 
-// The machines this host lists, and those added here, in the list the name opens.
+// The machines this host lists, those added here, and those it listed before but not now, in the list the name
+// opens, the one used last first after this one. How many are connected to this machine is said by its page,
+// which it served before this page connected.
 fetch('/machines').then(answer => answer.json()).then(listed => {
   if (!listed.length) return;
   const here = listed.find(machine => machine.here) ?? {};
-  Object.assign(shown.machine, here, { address: shown.machine.address });  // reached as the page is
+  Object.assign(shown.machine, here, { address: shown.machine.address, viewers: +(document.documentElement.dataset.viewers ?? 0) });  // reached as the page is
+  const others = listed.filter(machine => !machine.here);
+  for (const { name, address, system } of others) keptOf({ address }).listed = { name, system };
+  keep();
   const hosts = new Set([location.host, ...listed.map(machine => new URL(machine.address).host)]);
-  const added = Object.entries(kept).filter(([host, { address }]) => address && !hosts.has(host))
+  const absent = Object.entries(kept).filter(([host]) => !hosts.has(host));
+  const added = absent.filter(([, { address, listed: before }]) => address && !before)
     .map(([, { name, address }]) => ({ name, address, added: true }));
-  machines = [shown.machine, ...listed.filter(machine => !machine.here), ...added];
+  const offline = absent.filter(([, { listed: before }]) => before)
+    .map(([host, { listed: before }]) => ({ ...before, address: `https://${host}`, offline: true }));
+  const rest = [...others, ...added, ...offline], used = machine => keptOf(machine).used ?? 0, last = Math.max(...rest.map(used));
+  rest.sort((a, b) => (used(b) === last) - (used(a) === last));
+  machines = [shown.machine, ...rest];
   document.body.classList.add('picks');
   [$('host').textContent, $('system').textContent] = [shown.machine.name, shown.machine.system ?? ''];
   if (connected()) settings.prepend($('picker'));

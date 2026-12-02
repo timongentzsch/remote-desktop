@@ -121,7 +121,7 @@ function connect(me = shown) {
       showProblems();
       document.body.classList.remove('waiting');
       // Kept in this browser so the next visit only needs a click. Anyone using this browser profile can read it.
-      keptOf(me.machine).password = login.password.value;
+      Object.assign(keptOf(me.machine), { password: login.password.value, used: Date.now() });
       keep();
       setConnected(true);
       // A phone asks before the page reads its clipboard: not as the session starts, over the picture, but

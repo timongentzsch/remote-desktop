@@ -12,7 +12,8 @@ const asks = machine => machine.added || !OPEN;  // whether it wants a password
 let machines = [shown.machine];
 
 // What this browser keeps of each machine, by its host: its settings, whether the numbers are always shown, its
-// password and, where it was added here, its name and address.
+// password, when a session with it last began (`used`), where it was added here its name and address, and where
+// this host listed it its name and system (`listed`), so that it is listed as offline while it is not.
 let kept = {};
 try { kept = JSON.parse(localStorage.machines ?? '{}'); } catch {}
 const keep = () => { try { localStorage.machines = JSON.stringify(kept); } catch {} };
@@ -44,18 +45,21 @@ function showScreens(names, showing) {
   settings.screen.parentElement.hidden = names.length < 2;
 }
 
-// The list: each machine's name, its system, and its mark; one too old says so instead and is not offered.
+// The list: each machine's name, its system, and its mark, and at the right whether somebody else is connected
+// to it; one too old says so instead and is not offered, nor is one offline.
 function showMachines() {
   const buttons = machines.map(machine => {
     const button = document.createElement('button'), old = tooOld(machine);
     button.type = 'button';
-    button.innerHTML = '<span class="mark" aria-hidden="true"></span><span></span><small></small>';
+    button.innerHTML = '<span class="mark" aria-hidden="true"></span><span></span><small></small><small class="state"></small>';
     button.children[1].textContent = machine.name;
     button.children[2].textContent = old ? 'update this machine' : machine.system ?? '';
+    button.children[3].textContent = machine.offline ? 'offline' : machine.viewers ? 'in use' : '';
     button.classList.toggle('live', !!machine.session?.live);
     button.classList.toggle('asks', asks(machine) && !keptOf(machine).password);
+    button.classList.toggle('offline', !!machine.offline);
     button.ariaCurrent = String(machine === shown.machine);
-    button.disabled = old;
+    button.disabled = old || !!machine.offline;
     button.onclick = () => { pick(false); showMachine(machine); };
     return button;
   });

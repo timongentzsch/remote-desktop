@@ -77,7 +77,9 @@ button { cursor: pointer; }
 .machines [aria-current="true"] small { color: inherit; opacity: .6; }
 .machines [aria-current="true"].live .mark { background: var(--ground); }
 .machines button:disabled { cursor: default; }
-.machines button:disabled small { color: var(--warn); }
+.machines button:disabled:not(.offline) small { color: var(--warn); }
+.machines .offline { color: var(--dim); }
+.machines .state { margin-left: auto; color: var(--dim); }
 .mark { width: 8px; height: 8px; box-sizing: border-box; background: var(--dim); }
 .live .mark { background: var(--text); }
 .asks .mark { border: 1px solid var(--warn); background: none; }

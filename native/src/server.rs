@@ -327,13 +327,14 @@ fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
         Some((content_type, mut body)) => {
             if path == "/" {
                 // The page hides its password field when none is needed, and says before the login which version
-                // runs and whether a newer one is out.
+                // runs, whether a newer one is out, and how many are connected (which the window's list says too,
+                // see tailnet::stamp).
                 let needless = owner() || (host.password.is_empty() && !host.tailnet_only);
                 let open = if needless { "class=\"open\" " } else { "" };
                 let newer = host.newer.lock().unwrap().clone().map_or(String::new(), |(version, automatic)| {
                     format!("data-newer=\"{version}\" data-automatic=\"{automatic}\" ")
                 });
-                let version = format!("data-version=\"{}\" ", crate::VERSION);
+                let version = format!("data-version=\"{}\" data-viewers=\"{}\" ", crate::VERSION, viewers(host));
                 // and the machine's system, as Tailscale names it, beside its name from the first frame on.
                 let system = match std::env::consts::OS {
                     "macos" => "macOS",
@@ -357,11 +358,16 @@ fn status(host: &Host) -> serde_json::Value {
     serde_json::json!({
         "version": crate::VERSION,
         "seconds": host.started.elapsed().as_secs(),
-        "viewers": Arc::strong_count(&host.viewers) - 1,
+        "viewers": viewers(host),
         "records": platform::may_record(),
         "problems": host.input.problems(),
         "newer": *host.newer.lock().unwrap(),
     })
+}
+
+/// How many are connected, or are logging in.
+fn viewers(host: &Host) -> usize {
+    Arc::strong_count(&host.viewers) - 1
 }
 
 fn ok(content_type: &str, keeping: &str, body: &[u8]) -> Vec<u8> {

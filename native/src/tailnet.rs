@@ -77,8 +77,8 @@ fn origin_in(status: &Value, origin: &str) -> Origin {
     }
 }
 
-/// The owner's machines that run a host, this one first: name, address, system and version, as the window lists
-/// them. Asked of the tailnet at most every `FRESH`; each machine is asked for its page, all at once.
+/// The owner's machines that run a host, this one first: name, address, system, version and, for the others, how
+/// many are connected to them, as the window lists them. Asked of the tailnet at most every `FRESH`; each machine is asked for its page, all at once.
 pub fn machines(port: u16) -> Value {
     static KNOWN: Mutex<Option<(Instant, Value)>> = Mutex::new(None);
     if let Some((at, list)) = &*KNOWN.lock().unwrap()
@@ -104,23 +104,26 @@ fn hosts_in(status: &Value, port: u16) -> Value {
         let asked: Vec<_> = candidates
             .iter()
             .map(|peer| {
-                scope.spawn(move || version_of(dns_name(peer), port).map(|version| entry(peer, &version, port, false)))
+                scope.spawn(move || {
+                    stamp_of(dns_name(peer), port).map(|(version, viewers)| entry(peer, &version, viewers, port, false))
+                })
             })
             .collect();
         asked.into_iter().filter_map(|answer| answer.join().ok().flatten()).collect()
     });
-    let mut list = vec![entry(&status["Self"], crate::VERSION, port, true)];
+    let mut list = vec![entry(&status["Self"], crate::VERSION, None, port, true)];
     list.extend(found);
     Value::Array(list)
 }
 
-fn entry(node: &Value, version: &str, port: u16, here: bool) -> Value {
+fn entry(node: &Value, version: &str, viewers: Option<usize>, port: u16, here: bool) -> Value {
     let name = dns_name(node);
     json!({
         "name": name.split('.').next().unwrap_or(name),
         "address": address_of(name, port),
         "system": node["OS"],
         "version": version,
+        "viewers": viewers,
         "here": here,
     })
 }
@@ -133,8 +136,8 @@ fn address_of(name: &str, port: u16) -> String {
     if port == crate::PORT { format!("https://{name}") } else { format!("https://{name}:{port}") }
 }
 
-/// The version a machine's host stamps on its page, where it serves one on this machine's port or the usual one.
-fn version_of(name: &str, port: u16) -> Option<String> {
+/// What a machine's host stamps on its page (`stamp`), where it serves one on this machine's port or the usual one.
+fn stamp_of(name: &str, port: u16) -> Option<(String, Option<usize>)> {
     let mut ports = vec![port];
     if port != crate::PORT {
         ports.push(crate::PORT);
@@ -145,10 +148,15 @@ fn version_of(name: &str, port: u16) -> Option<String> {
             .arg(address_of(name, port))
             .output()
             .ok()?;
-        let page = String::from_utf8_lossy(&page.stdout);
-        let version = page.split("data-version=\"").nth(1)?.split('"').next()?;
-        Some(version.to_owned())
+        stamp(&String::from_utf8_lossy(&page.stdout))
     })
+}
+
+/// The version a host's page says it runs, and how many are connected to it, which older hosts do not say.
+fn stamp(page: &str) -> Option<(String, Option<usize>)> {
+    let attribute = |name: &str| page.split(&format!("{name}=\"")).nth(1)?.split('"').next();
+    let viewers = attribute("data-viewers").and_then(|viewers| viewers.parse().ok());
+    Some((attribute("data-version")?.to_owned(), viewers))
 }
 
 fn tagged(node: &Value) -> bool {
@@ -201,6 +209,14 @@ mod tests {
         assert!(!super::same_user(Some(3), &device(3, json!(["tag:server"]))));
         assert!(!super::same_user(None, &device(3, Value::Null)));
         assert!(!super::same_user(Some(3), &json!({})));
+    }
+
+    #[test]
+    fn reads_what_a_page_is_stamped_with() {
+        let page = r#"<html data-version="0.17.0" data-viewers="2" lang="en">"#;
+        assert_eq!(super::stamp(page), Some(("0.17.0".into(), Some(2))));
+        assert_eq!(super::stamp(r#"<html data-version="0.16.0" lang="en">"#), Some(("0.16.0".into(), None)));
+        assert_eq!(super::stamp("<html>"), None);
     }
 
     #[test]
