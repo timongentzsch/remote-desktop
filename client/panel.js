@@ -7,12 +7,20 @@ let atEdge = false, peeking = 0;
 const showPill = () => document.body.classList.toggle('pill-shown', atEdge || !!peeking);
 addEventListener('pointermove', event => {
   if (event.buttons) return;  // a drag in the remote picture is not a request for the pill
-  const box = $('pill').getBoundingClientRect();  // beyond the window's edge while hidden
+  const box = $('pill').getBoundingClientRect();  // all but a line of it beyond the window's edge while hidden
   const near = document.body.dataset.pin.startsWith('top') ? event.clientY < Math.max(box.bottom, 0) + EDGE : event.clientY > Math.min(box.top, innerHeight) - EDGE;
   atEdge = event.clientX > box.left - EDGE && event.clientX < box.right + EDGE && near;
   showPill();
 });
 document.documentElement.addEventListener('pointerleave', () => showPill(atEdge = false));
+// A press where the pill stands when shown, or between there and the edge, while it is away or on its way, is
+// the pill's: it opens the menu, and the remote side is sent nothing of it.
+function forPill({ clientX: x, clientY: y }) {
+  const pill = $('pill'), overlay = pill.parentElement.getBoundingClientRect();
+  const [left, top] = [overlay.left + pill.offsetLeft, overlay.top + pill.offsetTop];  // without its translate
+  const inside = document.body.dataset.pin.startsWith('top') ? y <= top + pill.offsetHeight : y >= top;
+  return Math.round(pill.getBoundingClientRect().top) !== top && inside && x >= left && x <= left + pill.offsetWidth;
+}
 
 function showPanel(open) {
   settings.hidden = !open;

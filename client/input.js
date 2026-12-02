@@ -54,6 +54,7 @@ canvas.addEventListener('onpointerrawupdate' in canvas ? 'pointerrawupdate' : 'p
   moveTo(x, y);
 });
 canvas.onmousedown = event => {
+  if (forPill(event)) return showPanel(true);
   showPanel(false);  // working in the remote picture again puts the panel away
   key(BUTTONS[event.button], true);
 };
