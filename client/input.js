@@ -122,11 +122,11 @@ function fingerMove(event) {
     touch.strayed += Math.hypot(now.x - was.x, now.y - was.y);
     if (touch.strayed < SLOP) return;
     const step = SPEED / (canvas.getBoundingClientRect().width / canvas.width);
-    at = {
-      x: Math.min(Math.max(at.x + (now.x - was.x) * step, 0), canvas.width - 1),
-      y: Math.min(Math.max(at.y + (now.y - was.y) * step, 0), canvas.height - 1),
+    pointerAt = {
+      x: Math.min(Math.max(pointerAt.x + (now.x - was.x) * step, 0), canvas.width - 1),
+      y: Math.min(Math.max(pointerAt.y + (now.y - was.y) * step, 0), canvas.height - 1),
     };
-    moveTo(Math.round(at.x / canvas.width * POINTER_RANGE), Math.round(at.y / canvas.height * POINTER_RANGE));
+    moveTo(Math.round(pointerAt.x / canvas.width * POINTER_RANGE), Math.round(pointerAt.y / canvas.height * POINTER_RANGE));
     place(false);  // Only the position changed. Reuse the pointer image at its current scale.
   } else if (fingers.size === 2) {
     const two = apart(), from = touch.two, spread = two.distance / from.distance;

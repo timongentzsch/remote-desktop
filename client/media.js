@@ -117,9 +117,9 @@ function videoPlayer(failed) {
   const submitted = [];  // when each frame still inside the decoder was handed to it
   const draw = (picture, width, height) => {
     if (canvas.width !== width || canvas.height !== height) {
-      if (at) {
-        at.x *= width / canvas.width;
-        at.y *= height / canvas.height;
+      if (pointerAt) {
+        pointerAt.x *= width / canvas.width;
+        pointerAt.y *= height / canvas.height;
       }
       canvas.width = width;
       canvas.height = height;
@@ -222,8 +222,8 @@ function showPointer() {
   canvas.style.setProperty('--pointer', `image-set(url(${sized.toDataURL()}) ${sharpness}x) ${tip.join(' ')}, default`);
 }
 
-// On a phone the picture is placed so that the remote pointer, `at` in the picture's pixels, is in the middle of
-// what is seen of it: the part of the window that the phone's keyboard, the key bar and the trackpad leave. The
+// On a phone the picture is placed so that the remote pointer, `pointerAt` in the picture's pixels, is in the middle
+// of what is seen of it: the part of the window that the phone's keyboard, the key bar and the trackpad leave. The
 // trackpad is below the picture, or beside it in a window wider than tall: a column of what the picture leaves of
 // the width at the window's full height, at least SIDE_LEAST px wide. Where the phone's keyboard leaves less than
 // CRAMPED px above the key bar, there is no trackpad. At `zoom` 1 the whole picture fits there, in the middle of
@@ -231,7 +231,7 @@ function showPointer() {
 // middle instead, so that nothing beside it is seen.
 const ARROW = 24;  // a desktop pointer's height in its pixels
 const SIDE_LEAST = 260, CRAMPED = 120;
-let at = null, zoom = 1;
+let pointerAt = null, zoom = 1;
 function place(resizePointer = true) {
   if (TOUCH) {
     const seen = visualViewport, root = document.documentElement.style, keybar = $('keybar').offsetHeight;
@@ -244,19 +244,19 @@ function place(resizePointer = true) {
     const width = side ? innerWidth - column : innerWidth;
     const under = side || cramped ? keybar : $('pad').offsetHeight + keybar, height = Math.max(seen.height - under, 1);
     const scale = pictureScale(width, height) * zoom;
-    at ??= { x: canvas.width / 2, y: canvas.height / 2 };  // until it is moved: the middle
+    pointerAt ??= { x: canvas.width / 2, y: canvas.height / 2 };  // until it is moved: the middle
     // Where the picture begins along one side of the window, of which `room` is seen from `start` on.
     const begin = (start, room, at, size) =>
       size <= room ? start + (room - size) / 2 : Math.min(start, Math.max(start + room - size, start + room / 2 - at));
-    const x = begin(0, width, at.x * scale, canvas.width * scale);
-    const y = begin(seen.offsetTop, height, at.y * scale, canvas.height * scale);
+    const x = begin(0, width, pointerAt.x * scale, canvas.width * scale);
+    const y = begin(seen.offsetTop, height, pointerAt.y * scale, canvas.height * scale);
     canvas.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
     // What the menu leaves free: below the pill in the trackpad's top row; in the column, the pill's row and the
     // key bar.
     const row = $('keys').offsetHeight + 2 * parseFloat(getComputedStyle($('pad')).paddingTop);
     root.setProperty('--pad', `${side ? keybar + row : under}px`);
-    root.setProperty('--point-x', `${x + at.x * scale}px`);
-    root.setProperty('--point-y', `${y + at.y * scale}px`);
+    root.setProperty('--point-x', `${x + pointerAt.x * scale}px`);
+    root.setProperty('--point-y', `${y + pointerAt.y * scale}px`);
     // The arrow that stands in for a pointer whose shape the host does not tell is part of the picture: as
     // large as a desktop's is in the host's pixels, shown as large as those are here.
     root.setProperty('--point-size', `${ARROW * pictureScale(width, height, shown.sourceSize) * zoom}px`);
@@ -275,6 +275,7 @@ visualViewport.addEventListener('scroll', place);
 // cannot fall behind the picture after a stall.
 const CUSHION = 0.05, MAX_AHEAD = 0.15, PACKET_MICROS = 20000;
 let speaker, playAt = 0;
+const wakeSpeaker = () => speaker.resume();
 
 // Decodes and plays sound packets; null when sound is switched off or the browser cannot decode it.
 function soundPlayer() {
@@ -283,7 +284,7 @@ function soundPlayer() {
   // page connected by itself, the first click or key is.
   speaker ??= new AudioContext({ sampleRate: SOUND_RATE, latencyHint: 'interactive' });
   speaker.resume();
-  if (speaker.state !== 'running') for (const act of ['pointerdown', 'keydown']) addEventListener(act, () => speaker.resume(), { once: true });
+  if (speaker.state !== 'running') for (const act of ['pointerdown', 'keydown']) addEventListener(act, wakeSpeaker, { once: true });
   let packets = 0;
   const decoder = new AudioDecoder({
     output(data) {

@@ -104,7 +104,7 @@ function pieceJoiner(use, ask) {
   return {
     take(datagram) {
       const view = new DataView(datagram.buffer, datagram.byteOffset);
-      const number = view.getUint32(1), length = view.getUint32(4) & 0xFFFFFF, base = view.getUint16(8);
+      const number = view.getUint32(1), length = view.getUint32(4) & 0xFFFFFF, before = view.getUint16(8);
       const k = datagram[10], index = datagram[12], size = datagram.length - HEAD;
       newest = Math.max(newest, number);
       if (number < from || number < (missing !== NOTHING ? missing : due ?? 0)) return;
@@ -113,13 +113,13 @@ function pieceJoiner(use, ask) {
       if (!piece) open.set(number, piece = { blocks: new Map(), shards: 0, data: new Uint8Array(Math.max(1, Math.ceil(length / size)) * size) });
       if (due !== null && missing === NOTHING && number > due && !timer) timer = setTimeout(lose, GRACE);
       if (piece.bytes) return;
-      let block = piece.blocks.get(base);
-      if (!block) piece.blocks.set(base, block = { shards: [], have: 0 });
+      let block = piece.blocks.get(before);
+      if (!block) piece.blocks.set(before, block = { shards: [], have: 0 });
       if (!block.shards || block.shards[index]) return;
       block.shards[index] = datagram.subarray(HEAD);
       if (++block.have < k) return;
       rebuild(block.shards, k);
-      for (let shard = 0; shard < k; shard++) piece.data.set(block.shards[shard], (base + shard) * size);
+      for (let shard = 0; shard < k; shard++) piece.data.set(block.shards[shard], (before + shard) * size);
       block.shards = null;  // whole
       piece.shards += k;
       if (piece.shards * size < length) return;
@@ -155,6 +155,7 @@ function datagramPath(host, port, fingerprint, token, take, failed) {
   if (!window.WebTransport) return null;
   const bytes = hex => Uint8Array.from(hex.match(/../g), pair => parseInt(pair, 16));
   let transport, writer, closed = false, timer = 0;
+  const who = bytes(token);
   (async () => {
     try {
       const pinned = { serverCertificateHashes: [{ algorithm: 'sha-256', value: bytes(fingerprint) }] };
@@ -175,7 +176,7 @@ function datagramPath(host, port, fingerprint, token, take, failed) {
   // `fill` writes the rest.
   const write = (kind, fill) => {
     const message = new Uint8Array(DATAGRAM_LENGTH);
-    message.set(bytes(token));
+    message.set(who);
     message[TOKEN_LENGTH] = kind;
     fill(new DataView(message.buffer, TOKEN_LENGTH + 1));
     writer?.write(message).catch(() => {});

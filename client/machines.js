@@ -82,7 +82,7 @@ function showMachine(machine) {
   }
   shown = machine.session ?? newSession(machine);
   $('system').textContent = machine.system ?? '';
-  [at, zoom] = [null, 1];
+  [pointerAt, zoom] = [null, 1];
   context.fillRect(0, 0, canvas.width, canvas.height);
   document.documentElement.classList.toggle('open', !asks(machine));
   login.password.required = asks(machine);

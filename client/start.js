@@ -11,7 +11,7 @@ fetch('/machines').then(answer => answer.json()).then(listed => {
   machines = [shown.machine, ...listed.filter(machine => !machine.here), ...added];
   document.body.classList.add('picks');
   [$('host').textContent, $('system').textContent] = [shown.machine.name, shown.machine.system ?? ''];
-  if (document.body.classList.contains('connected')) settings.prepend($('picker'));
+  if (connected()) settings.prepend($('picker'));
   showMachines();
   place();
 }).catch(() => {});
@@ -54,7 +54,7 @@ settings.onchange = event => {
 $('pill').onclick = () => showPanel(settings.hidden);
 $('leave').onclick = () => {
   shown.leaving = true;
-  shown.socket?.close();
+  shown.stop?.();  // silenced at once, as a replaced session is (see `end`), not once the socket has closed
   setConnected(false, 'Disconnected');  // also when no session is up, between tries
 };
 $('fullscreen').onclick = () => document.fullscreenElement ? document.exitFullscreen() : enterFullscreen();

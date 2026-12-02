@@ -75,7 +75,7 @@ addEventListener('resize', resizeWindow);
 // Opens a session's connection with the current settings, replacing any existing one.
 function connect(me = shown) {
   me.stop?.();
-  at = null;
+  pointerAt = null;
   me.sourceSize = canvas;
   me.clientWindow = null;
   me.windowsScale = undefined;
