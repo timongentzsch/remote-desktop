@@ -3,7 +3,7 @@
 // The window holds a session with each of the owner's machines that run a host, as this one lists them (only
 // to the owner's devices, server.rs), and with those added here by name or address: another's machine that
 // lets you in with its password. One is shown at a time, and only it streams (see `me.hide`). Where the list
-// is empty, the page is this machine's alone, as it was before there were several.
+// is empty, the page is this machine's alone.
 const OPEN = document.documentElement.classList.contains('open');  // this host lets this device in as it is
 const OLDEST = '0.16.0';  // the first version that takes sessions from another machine's page
 const padded = version => version.split('.').map(part => part.padStart(6, '0')).join('.');
@@ -12,16 +12,9 @@ const asks = machine => machine.added || !OPEN;  // whether it wants a password
 let machines = [shown.machine];
 
 // What this browser keeps of each machine, by its host: its settings, whether the numbers are always shown, its
-// password and, where it was added here, its name and address. What was kept before there were several is the
-// page's own host's.
+// password and, where it was added here, its name and address.
 let kept = {};
-try {
-  kept = JSON.parse(localStorage.machines ?? 'null') ?? { [location.host]: {
-    settings: JSON.parse(localStorage.settings ?? '{}'), shown: localStorage.shown === 'true', password: localStorage.password,
-  } };
-  localStorage.machines = JSON.stringify(kept);
-  for (const name of ['settings', 'shown', 'password']) localStorage.removeItem(name);
-} catch {}
+try { kept = JSON.parse(localStorage.machines ?? '{}'); } catch {}
 const keep = () => { try { localStorage.machines = JSON.stringify(kept); } catch {} };
 const keptOf = machine => kept[new URL(machine.address).host] ??= {};
 
