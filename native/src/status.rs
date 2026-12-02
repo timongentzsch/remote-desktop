@@ -1,4 +1,4 @@
-//! `remote-desktop` in a terminal: how the host is installed, whether it runs, who can reach it, what it may do
+//! `remote-desktop health`: how the host is installed, whether it runs, who can reach it, what it may do
 //! and whether a newer version is out, a line each, and what to do next. What only the running host knows it
 //! is asked for (server.rs, `/status`): a command typed in a terminal has the terminal's permissions, not the
 //! host's.
@@ -53,7 +53,6 @@ pub fn wait() -> Option<Running> {
     }
 }
 
-/// Where clients open the page.
 /// `remote-desktop`: opens the window at this machine's own address in the browser, where the host runs here,
 /// or says the address where no browser can be opened from here, as over ssh.
 pub fn open() {
@@ -66,6 +65,7 @@ pub fn open() {
     }
 }
 
+/// Where clients open the page.
 pub fn address() -> String {
     // A browser takes HTTPS's own port as said.
     let port = if port() == PORT { String::new() } else { format!(":{}", port()) };
@@ -90,7 +90,7 @@ pub fn line(mark: Mark, label: &str, text: &str) {
     println!("  {sign} {label:<12} {text}");
 }
 
-/// `remote-desktop`: the status, and what to do next.
+/// `remote-desktop health`: the status, and what to do next.
 pub fn show() {
     let installed = binary().exists();
     let running = ask();
