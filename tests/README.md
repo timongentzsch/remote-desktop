@@ -14,7 +14,7 @@ Each step is a script that runs inside one of the images, with this directory mo
 
     *-test.sh, x11-*.sh, two-viewers.sh       start a headless desktop and the host, connect a client, report
     desktop.sh                                what they share: starting each kind of desktop and the host
-    wsclient.py, websocket_client.py          that client: logs in, records the stream, prints what it was told
+    wsclient.py                               that client: logs in, records the stream, prints what it was told
     opus2ogg.py, pitch.py, mutter-pointer.py  helpers of single tests
     xorg-two.conf                             an X server with room for two monitors
     standins/                                 sudo, modprobe, udevadm and tailscale for the install tests
