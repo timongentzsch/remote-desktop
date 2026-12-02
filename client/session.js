@@ -76,11 +76,7 @@ addEventListener('resize', resizeWindow);
 function connect(me = shown) {
   me.stop?.();
   pointerAt = null;
-  me.sourceSize = canvas;
-  me.clientWindow = null;
-  me.windowsScale = undefined;
-  me.screens = null;
-  [me.leaving, me.live, me.hidden] = [false, false, false];
+  Object.assign(me, { sourceSize: canvas, clientWindow: null, windowsScale: undefined, screens: null, leaving: false, live: false, hidden: false });
   document.body.classList.toggle('remote-cursor', settings.cursor.value === 'yes');
   const ws = me.socket = new WebSocket(new URL('/ws', me.machine.address.replace(/^http/, 'ws')));
   const send = (...message) => sendTo(me, ...message);
@@ -208,7 +204,6 @@ function connect(me = shown) {
       if (typeof clip === 'string') navigator.clipboard.writeText(me.clipboard = clip).catch(() => {});
       else if (clip.type === PNG) me.incoming = { size: clip.size, pieces: [], got: 0 };
     },
-    // The host's screens and the one it shows. The choice is only offered where there is one to make.
     screens(...screens) {
       me.screens = screens;
       if (me === shown) showScreens(...screens);

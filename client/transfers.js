@@ -76,7 +76,6 @@ function beginTransfer(me, down, files) {
   return me.transfer;
 }
 
-// Shows the shown session's transfer and offer.
 function showTransfer() {
   const { transfer, offer, finished, machine } = shown;
   document.body.classList.toggle('transferring', Boolean(transfer || finished));

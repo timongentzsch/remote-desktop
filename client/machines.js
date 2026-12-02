@@ -30,7 +30,7 @@ function loadSettings() {
   settings.shown.checked = always;
   // A phone is shown the host's screen as it is, which it zooms into itself, with the pointer drawn here, and
   // its menu stays above the trackpad.
-  for (const [name, value] of TOUCH ? [['size', 'host'], ['cursor', 'no'], ['pin', 'bottom'], ['shown']] : []) {
+  if (TOUCH) for (const [name, value] of [['size', 'host'], ['cursor', 'no'], ['pin', 'bottom'], ['shown']]) {
     if (value) settings[name].value = value;
     settings[name].closest('label').hidden = true;
   }
