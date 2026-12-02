@@ -2,6 +2,7 @@
 // the machine "other.test" is the same host reached under another name (its WebSocket and WebTransport are sent
 // to the page's host), so that two sessions run side by side. Arguments: the page's address, and the seconds a
 // hidden session lives (60).
+import { writeFileSync } from 'node:fs';
 import { sleep, withPage } from './browser.mjs';
 const [address, life = '60'] = process.argv.slice(2);
 const host = new URL(address).host;
@@ -19,6 +20,9 @@ const standIn = `
   window.WebSocket = class extends Socket { constructor(url, ...rest) { super(mapped(url), ...rest); opened.push(String(url)); } };
   const Transport = window.WebTransport;
   if (Transport) window.WebTransport = class extends Transport { constructor(url, ...rest) { super(mapped(url), ...rest); } };`;
+// With SHOTS naming a folder, what the page shows at a few steps is saved there as PNG.
+const shoot = async (command, name) => process.env.SHOTS &&
+  writeFileSync(`${process.env.SHOTS}/${name}.png`, Buffer.from((await command('Page.captureScreenshot', {})).data, 'base64'));
 const say = (what, result, good) => { console.log(good ? 'ok  ' : 'FAIL', what, JSON.stringify(result)); if (!good) process.exitCode = 1; };
 
 await withPage(address, async ({ command, connect, evaluate }) => {
@@ -26,13 +30,16 @@ await withPage(address, async ({ command, connect, evaluate }) => {
   await command('Page.addScriptToEvaluateOnNewDocument', { source: standIn });
   await command('Page.reload', {});
   await sleep(1500);
-  const strip = () => evaluate(`JSON.stringify([document.body.classList.contains('strip'), $('machines').parentElement === document.body,
+  const listed = () => evaluate(`JSON.stringify([document.body.classList.contains('picks'), $('machines').parentElement === $('picker'),
     ...[...$('machines').querySelectorAll('button:not(#add)')].map(b => [b.textContent, b.className, b.ariaCurrent, b.disabled])])`).then(JSON.parse);
-  let r = await strip();
-  say('the strip: this machine first, then the others with their systems; the old one says so and is not offered', r,
+  let r = await listed();
+  say('the list: this machine first, then the others with their systems; the old one says so and is not offered', r,
     r[0] && r[1] && r[2][0] === 'rd-rate-hostlinux' && r[3][0] === 'othermacOS' && r[4][0] === 'oldupdate this machine' && r[4][3] === true && r[2][2] === 'true');
-  r = await evaluate(`JSON.stringify([getComputedStyle(document.querySelector('.connect')).top, getComputedStyle($('machines')).height])`);
-  say('the login sits below the strip', r, JSON.parse(r)[0] === '33px');
+  r = JSON.parse(await evaluate(`const seen = [$('pick').textContent, $('machines').hidden, !!$('picker').closest('.connect')];
+    $('pick').click(); seen.push($('machines').hidden); JSON.stringify(seen)`));
+  await shoot(command, 'login-list');
+  r.push(await evaluate(`$('pick').click(); $('machines').hidden`));
+  say('on the login, the name with its system opens the list under it, and closes it', r, r[0] === 'rd-rate-hostlinux' && r[1] && r[2] && !r[3] && r[4]);
   await connect();
   await sleep(5000);
   const state = () => evaluate(`JSON.stringify({ shown: shown.machine.name, connected: connected(), pill: $('pill-text').textContent.split(' / ').slice(0, 1).concat($('pill-text').textContent.includes('UDP') ? 'UDP' : 'TCP').join(' '), opened: opened.length,
@@ -43,6 +50,12 @@ await withPage(address, async ({ command, connect, evaluate }) => {
     context.drawImage = (...a) => { count++; draw(...a); }; await new Promise(done => setTimeout(done, 2000)); context.drawImage = draw; return count; })()`);
   r = await state();
   say('this machine connected, over UDP', r, r.connected && r.pill.endsWith('UDP') && r.opened === 1);
+  if (process.env.SHOTS) {
+    await evaluate(`$('pill').click(); $('pick').click(); true`);
+    await sleep(300);
+    await shoot(command, 'desktop-menu');
+    await evaluate(`pick(false); $('pill').click(); true`);
+  }
   const click = name => evaluate(`[...$('machines').querySelectorAll('button')].find(b => b.textContent.startsWith('${name}')).click(); true`);
   await click('other');
   await sleep(1000);
@@ -97,11 +110,11 @@ await withPage(address, async ({ command, connect, evaluate }) => {
   say('a setting changed for "other" stays its own', r, r[0] === '60' && r[1] === '30');
   await command('Page.reload', {});
   await sleep(2000);
-  r = (await strip()).slice(2).map(b => b[0] + ':' + b[1]);
+  r = (await listed()).slice(2).map(b => b[0] + ':' + b[1]);
   say('after a reload the added machine is still there', r, r.join() === 'rd-rate-hostlinux:,othermacOS:,oldupdate this machine:,third:asks');
 });
 
-// A phone: no strip; the machines head the menu.
+// A phone, during a session: the name heads the menu and opens the list there.
 await withPage(address, async ({ command, connect, evaluate }) => {
   await command('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
   await command('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
@@ -111,8 +124,9 @@ await withPage(address, async ({ command, connect, evaluate }) => {
   await sleep(1500);
   await connect();
   await sleep(4000);
-  const r = JSON.parse(await evaluate(`$('pill').click(); JSON.stringify([document.body.classList.contains('strip'), $('machines').parentElement === settings, settings.firstElementChild === $('machines'), $('machines').hidden, [...$('machines').children].filter(c => !c.hidden).map(c => c.textContent.trim()), connected()])`));
-  say('phone: no strip, the machines head the menu', r, !r[0] && r[1] && r[2] && !r[3] && r[4].length === 4 && r[5]);
+  const r = JSON.parse(await evaluate(`$('pill').click(); $('pick').click(); JSON.stringify([settings.firstElementChild === $('picker'), $('machines').hidden, [...$('machines').children].filter(c => !c.hidden).map(c => c.textContent.trim()), connected()])`));
+  await shoot(command, 'phone-menu');
+  say('phone: the name heads the menu and opens the list there', r, r[0] && !r[1] && r[2].length === 4 && r[3]);
 });
 
 // A browser without WebTransport: video takes the WebSocket, where no frame can be asked for; shown again, the

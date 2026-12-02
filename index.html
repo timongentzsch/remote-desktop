@@ -32,10 +32,10 @@
   :is(.option, .steps, .setting) input:focus-visible { outline-offset: 2px; }
 
   /* Connect screen */
-  .connect { position: fixed; inset: var(--strip, 0px) 0 0; box-sizing: border-box; padding: 24px; display: flex; flex-direction: column; align-items: center; justify-content: safe center; gap: 32px; overflow-y: auto; }
+  .connect { position: fixed; inset: 0; box-sizing: border-box; padding: 24px; display: flex; flex-direction: column; align-items: center; justify-content: safe center; gap: 32px; overflow-y: auto; }
   .card { width: 100%; max-width: 360px; display: flex; flex-direction: column; gap: 32px; }
-  .host { display: flex; align-items: center; gap: var(--edge); }
-  .host h1 { margin: 0; font-size: 16px; font-weight: 500; letter-spacing: .08em; text-transform: uppercase; }
+  .host { position: relative; display: flex; align-items: center; gap: var(--edge); }
+  .picker h1 { margin: 0; font-size: 16px; font-weight: 500; letter-spacing: .08em; text-transform: uppercase; }
   .field { display: grid; grid-template-columns: 1fr auto; row-gap: 8px; }
   .field label, .option small, .summary, .version, .transfer small, .stats small, .says { font-size: 12px; color: var(--muted); }
   .field label { grid-column: 1 / -1; letter-spacing: .08em; text-transform: uppercase; }
@@ -62,18 +62,25 @@
   .connect .panel { flex: none; max-width: 360px; }
   .connect .panel > :is(.amiss, .notice, .stats, .delay, .actions) { display: none; }
 
-  /* The machines of the window: a strip above the screen, on a phone a list at the top of the menu. Each has a
-     mark: filled while connected, grey while not, a yellow frame where it wants a password. */
-  .strip { --strip: calc(var(--control) + 1px); }
-  .machines { display: flex; overflow-x: auto; background: var(--ground); }
-  body > .machines { border-bottom: 1px solid var(--line); }
-  .panel .machines { flex-direction: column; }
-  .machines button, .machines input { flex: none; height: var(--control); box-sizing: border-box; padding: 0 var(--inset); display: flex; align-items: center; gap: 8px; border: 0; border-right: 1px solid var(--line); background: var(--ground); white-space: nowrap; }
-  .panel .machines :is(button, input) { border-right: 0; }
-  .panel .machines > * + * { border-top: 1px solid var(--line); }
+  /* The machine's name, with its system, opens the list of the window's machines where there are others: under
+     the name on the login, at the top of the menu during a session. Each machine has a mark: filled while
+     connected, grey while not, a yellow frame where it wants a password; the one shown is inverted. */
+  .picker { min-width: 0; }  /* on the login the list hangs from the whole header (.host) */
+  #pick { display: flex; align-items: baseline; gap: 10px; padding: 0; border: 0; background: none; font: inherit; letter-spacing: inherit; text-transform: inherit; cursor: default; }
+  #pick small { font-size: 12px; color: var(--muted); letter-spacing: 0; text-transform: none; }
+  .picks #pick { cursor: pointer; }
+  .picks #pick::after { content: "\25BE"; }
+  .panel .picker { border-bottom: 1px solid var(--line); }
+  .panel #pick { width: 100%; height: var(--control); padding: 0 var(--inset); align-items: center; }
+  .machines { position: absolute; top: calc(100% + 8px); left: 0; right: 0; z-index: 5; display: flex; flex-direction: column; border: 1px solid var(--text); background: var(--ground); }
+  .panel .machines { position: static; border: 0; border-top: 1px solid var(--line); }
+  .machines button, .machines input { height: var(--control); box-sizing: border-box; padding: 0 var(--inset); display: flex; align-items: center; gap: 8px; border: 0; background: var(--ground); white-space: nowrap; text-align: left; }
+  .machines > :is(button, input) + :is(button, input) { border-top: 1px solid var(--line); }
   .machines small { color: var(--muted); font-size: inherit; }
   .machines small:empty { display: none; }
-  .machines [aria-current="true"] { box-shadow: inset 0 -2px var(--text); }
+  .machines [aria-current="true"] { background: var(--text); color: var(--ground); }
+  .machines [aria-current="true"] small { color: inherit; opacity: .6; }
+  .machines [aria-current="true"].live .mark { background: var(--ground); }
   .machines button:disabled { cursor: default; }
   .machines button:disabled small { color: var(--warn); }
   .mark { width: 8px; height: 8px; box-sizing: border-box; background: var(--dim); }
@@ -81,12 +88,12 @@
   .asks .mark { border: 1px solid var(--warn); background: none; }
 
   /* Session */
-  canvas { display: none; width: 100%; height: calc(100% - var(--strip, 0px)); object-fit: contain; background: var(--ground); cursor: var(--pointer, default); }
+  canvas { display: none; width: 100%; height: 100%; object-fit: contain; background: var(--ground); cursor: var(--pointer, default); }
   .overlay { display: none; position: fixed; left: 0; right: 0; bottom: var(--edge); box-sizing: border-box; padding: 0 var(--edge); flex-direction: column; align-items: center; gap: 8px; pointer-events: none; }
   .overlay > * { pointer-events: auto; }
   /* The pill and its panel stand where the Menu setting puts them: at the middle of the bottom edge or in a
      corner, the panel on the pill's inner side. */
-  [data-pin^="top"] .overlay { top: calc(var(--strip, 0px) + var(--edge)); bottom: auto; flex-direction: column-reverse; }
+  [data-pin^="top"] .overlay { top: var(--edge); bottom: auto; flex-direction: column-reverse; }
   [data-pin$="left"] .overlay { align-items: flex-start; }
   [data-pin$="right"] .overlay { align-items: flex-end; }
   [data-pin^="top"] { --away: -1; }
@@ -249,7 +256,13 @@
   <form class="card" id="login">
     <div class="host">
       <svg aria-hidden="true" width="32" height="32" viewBox="0 0 32 32"><rect x="1" y="1" width="30" height="30" fill="none" stroke="currentColor" stroke-width="2"/><rect x="10" y="10" width="12" height="12" fill="currentColor"/></svg>
-      <h1 id="host">Remote Desktop</h1>
+      <div class="picker" id="picker">
+        <h1><button type="button" id="pick" aria-expanded="false" aria-controls="machines"><span id="host">Remote Desktop</span><small id="system"></small></button></h1>
+        <nav class="machines" id="machines" aria-label="Machines" hidden>
+          <button type="button" id="add" aria-label="Add a machine" title="Add a machine by its name or address">+</button>
+          <input id="adding" placeholder="Name or address" aria-label="Machine to add, by name or address" autocapitalize="off" autocomplete="off" spellcheck="false" hidden>
+        </nav>
+      </div>
     </div>
     <div class="field">
       <label for="password">Password</label>
@@ -271,10 +284,6 @@
 
 <div class="overlay">
   <form class="panel" id="settings" hidden>
-    <nav class="machines" id="machines" aria-label="Machines" hidden>
-      <button type="button" id="add" aria-label="Add a machine" title="Add a machine by its name or address">+</button>
-      <input id="adding" placeholder="Name or address" aria-label="Machine to add, by name or address" autocapitalize="off" autocomplete="off" spellcheck="false" hidden>
-    </nav>
     <p class="amiss" id="amiss" hidden></p>
     <p class="notice" id="notice"></p>
     <div class="stats">
@@ -886,6 +895,7 @@ function setConnected(on, problem = '', warning = false) {
   setConnecting(false);
   if (on) {
     if (settings.closest('.connect')) {  // from the login; a reconnect leaves the panel as it is
+      if (document.body.classList.contains('picks')) settings.prepend($('picker'));
       $('pill').before(settings);
       showPanel(false);
     }
@@ -896,6 +906,7 @@ function setConnected(on, problem = '', warning = false) {
     document.body.classList.remove('slow', 'waiting');
     showPanel(false);
     login.after(settings);
+    login.querySelector('.host').append($('picker'));
     settings.hidden = false;
   }
   $('summary').textContent = problem;
@@ -1279,7 +1290,7 @@ visualViewport.addEventListener('scroll', place);
 // many device pixels each has (a session's `clientWindow`). It is told at login, and again once a resize has
 // settled. A Windows host says the scale it set (`windowsScale`).
 const WINDOW_SETTLE = 300;
-const windowSize = () => [innerWidth, innerHeight - (TOUCH ? 0 : $('machines').offsetHeight), devicePixelRatio];
+const windowSize = () => [innerWidth, innerHeight, devicePixelRatio];
 let resizing;
 function resizeWindow() {
   const me = shown;
@@ -1868,8 +1879,7 @@ function showScreens(names, showing) {
   settings.screen.parentElement.hidden = names.length < 2;
 }
 
-// The strip, or the list: each machine's name, its system, and its mark; one too old says so instead and is
-// not offered.
+// The list: each machine's name, its system, and its mark; one too old says so instead and is not offered.
 function showMachines() {
   const buttons = machines.map(machine => {
     const button = document.createElement('button'), old = tooOld(machine);
@@ -1881,7 +1891,7 @@ function showMachines() {
     button.classList.toggle('asks', asks(machine) && !keptOf(machine).password);
     button.ariaCurrent = String(machine === shown.machine);
     button.disabled = old;
-    button.onclick = () => showMachine(machine);
+    button.onclick = () => { pick(false); showMachine(machine); };
     return button;
   });
   $('machines').replaceChildren(...buttons, $('add'), $('adding'));
@@ -1899,6 +1909,7 @@ function showMachine(machine) {
     shown.stop?.();
   }
   shown = machine.session ?? newSession(machine);
+  $('system').textContent = machine.system ?? '';
   [at, zoom] = [null, 1];
   context.fillRect(0, 0, canvas.width, canvas.height);
   document.documentElement.classList.toggle('open', !asks(machine));
@@ -1925,6 +1936,14 @@ function showMachine(machine) {
   place();
 }
 
+// The name opens and closes the list, where there are other machines.
+function pick(open) {
+  $('machines').hidden = !open;
+  $('pick').ariaExpanded = String(open);
+}
+$('pick').onclick = () => document.body.classList.contains('picks') && pick($('machines').hidden);
+addEventListener('pointerdown', event => $('picker').contains(event.target) || pick(false));
+
 // "+" takes a machine's name or address, and shows it.
 $('add').onclick = () => {
   [$('add').hidden, $('adding').hidden] = [true, false];
@@ -1941,6 +1960,7 @@ $('adding').onkeydown = event => {
   try { address = new URL(/^https?:\/\//.test($('adding').value) ? $('adding').value : `https://${$('adding').value.trim()}`); }
   catch { return; }
   $('adding').blur();
+  pick(false);
   let machine = machines.find(known => new URL(known.address).host === address.host);
   if (!machine) {
     machine = { name: address.hostname.split('.')[0], address: address.origin, added: true };
@@ -1951,8 +1971,7 @@ $('adding').onkeydown = event => {
   showMachine(machine);
 };
 
-// The machines this host lists, and those added here. A desktop has them in a strip above the screen, a phone at
-// the top of its menu.
+// The machines this host lists, and those added here, in the list the name opens.
 fetch('/machines').then(answer => answer.json()).then(listed => {
   if (!listed.length) return;
   const here = listed.find(machine => machine.here) ?? {};
@@ -1961,11 +1980,9 @@ fetch('/machines').then(answer => answer.json()).then(listed => {
   const added = Object.entries(kept).filter(([host, { address }]) => address && !hosts.has(host))
     .map(([, { name, address }]) => ({ name, address, added: true }));
   machines = [shown.machine, ...listed.filter(machine => !machine.here), ...added];
-  if (!TOUCH) {
-    document.body.prepend($('machines'));
-    document.body.classList.add('strip');
-  }
-  $('machines').hidden = false;
+  document.body.classList.add('picks');
+  $('system').textContent = shown.machine.system ?? '';
+  if (document.body.classList.contains('connected')) settings.prepend($('picker'));
   showMachines();
   place();
 }).catch(() => {});
@@ -1997,7 +2014,7 @@ function showChoices() {
   document.body.classList.toggle('pinned', settings.shown.checked);
 }
 settings.onchange = event => {
-  if (event.target === $('adding')) return;  // on a phone the machines are in the menu
+  if (event.target === $('adding')) return;  // during a session the list is in the menu
   Object.assign(keptOf(shown.machine), {
     settings: Object.fromEntries(SAVED.map(name => [name, settings[name].value])), shown: settings.shown.checked,
   });
