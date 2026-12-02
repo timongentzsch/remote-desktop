@@ -6,8 +6,7 @@ sway) session_up "$@"; sway_up ;;
 kwin) session_up "$@"; wayland_up kwin ;;
 mutter)
   session_up "$@"; wayland_up mutter
-  foot -F sh -c "while :; do date; sleep 0.5; done" >/tmp/foot.log 2>&1 &
-  sleep 1 ;;
+  terminal "while :; do date; sleep 0.5; done" ;;
 x11)
   xvfb_up
   xterm -geometry 120x40+100+100 -e sh -c 'ls -la /usr/bin | head -30; sleep 100' 2>/dev/null &

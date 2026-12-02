@@ -13,8 +13,7 @@ print(', '.join(f\"{o['name']} {o['rect']['width']}x{o['rect']['height']}\" for 
 kwin|mutter)
   session_up "$@"
   wayland_up $1
-  foot -F sh -c "ls -la /usr/bin; sleep 1000" >/tmp/foot.log 2>&1 &
-  sleep 2
+  terminal "ls -la /usr/bin; sleep 1000"
   if [ $1 = mutter ]; then
     state() {
       busctl --user --json=short call org.gnome.Mutter.DisplayConfig /org/gnome/Mutter/DisplayConfig \

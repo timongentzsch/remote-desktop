@@ -29,8 +29,7 @@ video)
     ffmpeg -v error -y -f lavfi -i "mandelbrot=size=$size" -f lavfi -i "sine=frequency=440:sample_rate=48000" -t 20 \
       -c:v libx264 -preset ultrafast -crf 14 -pix_fmt yuv420p -c:a libopus -ac 2 $clip
   fi
-  pipewire-pulse >/tmp/pulse.log 2>&1 & sleep 1
-  pactl load-module module-null-sink sink_name=test >/dev/null; pactl set-default-sink test
+  sound_up
   sway_up 'output * resolution 1920x1080' 'for_window [app_id="mpv"] floating enable' 'exec foot sh -c "ls -la /usr/bin; sleep 100000"'
   [ "$2" = full ] && place=--fs || place=--geometry=1280x720
   mpv --really-quiet --vo=wlshm --loop $place $clip >/tmp/mpv.log 2>&1 & ;;
