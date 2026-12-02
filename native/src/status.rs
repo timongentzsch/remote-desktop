@@ -111,8 +111,7 @@ pub fn show() {
     lines.push(match (certificate::tailscale_name().is_some(), open) {
         (true, true) => (Mark::Fine, "Address", format!("{}, your own devices on the tailnet", address())),
         (true, false) => (Mark::Fine, "Address", format!("{}, your own devices, others with the password", address())),
-        // An earlier version's host with a certificate of its own, which an update leaves as it was.
-        (false, _) => (Mark::InTheWay, "Address", "not on Tailscale yet; run: remote-desktop install".into()),
+        (false, _) => (Mark::InTheWay, "Address", "none".into()),
     });
     if let Some(running) = &running {
         lines.push(if running.records {

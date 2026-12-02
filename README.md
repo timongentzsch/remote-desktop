@@ -130,9 +130,6 @@ itself, while nobody is connected:
 If the host served before the binary changed and does not within 30 seconds after, the old binary is put back
 and that version is not tried again. Deleting the `update` file among the settings switches this off.
 
-Versions 0.11.0 and 0.11.1 take a newer version whose page has changed for one that does not serve, and put
-themselves back: install over those by hand, as at first.
-
 ## Certificates
 
 The host always serves HTTPS: browsers decode video and capture the keyboard on secure pages only.
@@ -145,10 +142,6 @@ Tailscale's addresses only (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`); what a subn
 count. Your own devices, those of the Tailscale user the host's machine is logged in as, need no password.
 Everyone else needs the password, and a host without one lets only your devices in. Tagged devices are
 nobody's.
-
-Versions up to 0.14 could also install with a certificate of their own, for everyone who reached the port.
-Such a host keeps working after an update, and its status says so; `remote-desktop install` moves it onto
-Tailscale and closes the port to everyone else.
 
 There is no relay and no router traversal. Where Tailscale relays two devices instead of connecting them
 directly, that shows as delay: `tailscale ping <machine>` says which it is.

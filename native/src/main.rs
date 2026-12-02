@@ -80,7 +80,7 @@ fn main() {
             let given = |option: &str| options.iter().any(|given| given == option);
             let port = options.iter().find_map(|option| option.strip_prefix("--port="));
             let port = port.map(|port| port.parse().ok().filter(|&port| port != 0).unwrap_or_else(|| fail(HELP)));
-            let known = |option: &String| ["--tailscale", "--no-password", "--auto-update"].contains(&option.as_str());
+            let known = |option: &String| ["--no-password", "--auto-update"].contains(&option.as_str());
             if options.iter().any(|option| !known(option) && !option.starts_with("--port=")) {
                 fail(HELP);
             }
@@ -90,9 +90,7 @@ fn main() {
         (Some("update"), None) => update::update(),
         (Some("password"), None) => install::set_password(false),
         (Some("password"), Some(option)) if option == "--none" => install::set_password(true),
-        // --tailscale is what earlier versions needed, and is still taken.
         (Some("certificate"), None) => install::renew_certificate(),
-        (Some("certificate"), Some(option)) if option == "--tailscale" => install::renew_certificate(),
         // Not for users: what makes the virtual display on macOS (see platform/macos/virtual_screen.rs).
         #[cfg(target_os = "macos")]
         (Some(platform::virtual_screen::HELPER), Some(width)) => {
