@@ -162,8 +162,8 @@ await withPage(address, async ({ command, connect, evaluate }) => {
   r = JSON.parse(await evaluate(`JSON.stringify([settings.fps.value, JSON.parse(localStorage.machines)['other.test:8765'].settings.fps])`));
   say('a setting changed for "other" stays its own', r, r[0] === '60' && r[1] === '30');
   // A machine listed before but not now, and "third" used last.
-  await evaluate(`const kept = JSON.parse(localStorage.machines); kept['gone.test'] = { listed: { name: 'gone', system: 'windows' } };
-    kept['third.test:9999'].used = Date.now(); localStorage.machines = JSON.stringify(kept); true`);
+  await evaluate(`const stored = JSON.parse(localStorage.machines); stored['gone.test'] = { listed: { name: 'gone', system: 'windows' } };
+    stored['third.test:9999'].used = Date.now(); localStorage.machines = JSON.stringify(stored); true`);
   await command('Page.reload', {});
   await sleep(2000);
   r = (await listed()).slice(2).map(b => b[0].replace(/^(rd-rate-hostlinux)in use$/, '$1') + ':' + b[1] + (b[3] ? ':disabled' : ''));
