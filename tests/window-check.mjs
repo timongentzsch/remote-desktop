@@ -45,9 +45,13 @@ await withPage(address, async ({ command, connect, evaluate }) => {
   say('this machine connected, over UDP', r, r.connected && r.pill.endsWith('UDP') && r.opened === 1);
   const click = name => evaluate(`[...$('machines').querySelectorAll('button')].find(b => b.textContent.startsWith('${name}')).click(); true`);
   await click('other');
+  await sleep(1000);
+  r = await state();
+  say('"other" shown without "Connect on open": its login, not connected, this machine hidden and open', r, r.shown === 'other' && !r.connected && r.opened === 1 && JSON.stringify(r.sessions[0]) === '["rd-rate-host",true,true,1]');
+  await connect();
   await sleep(4000);
   r = await state();
-  say('"other" shown: it connected, this machine hidden with its connection open', r, r.shown === 'other' && r.connected && r.opened === 2 && JSON.stringify(r.sessions[0]) === '["rd-rate-host",true,true,1]' && r.marks[0] === 'live' && r.marks[1] === 'live');
+  say('"other" after Connect: it connected, this machine hidden with its connection open', r, r.shown === 'other' && r.connected && r.opened === 2 && JSON.stringify(r.sessions[0]) === '["rd-rate-host",true,true,1]' && r.marks[0] === 'live' && r.marks[1] === 'live');
   r = [await drawn(), (await state()).pill];
   say('"other" streams', r, r[0] > 30);
   await sleep(3000);
@@ -70,10 +74,11 @@ await withPage(address, async ({ command, connect, evaluate }) => {
   await sleep((+life + 5) * 1000);
   r = await state();
   say('"other", hidden for longer than that, has ended and is marked so', r, JSON.stringify(r.sessions[1]) === '["other",false,true,3]' && r.marks[1] === '' && r.connected);
+  await evaluate(`login.auto.checked = true; true`);
   await click('other');
   await sleep(4000);
   r = [await drawn(), await state()];
-  say('"other" shown again: a new connection, and it streams', r, r[0] > 30 && r[1].opened === 3 && r[1].connected);
+  say('"other" shown again with "Connect on open": it connects by itself, and streams', r, r[0] > 30 && r[1].opened === 3 && r[1].connected);
   // "+" adds a machine by its name: it asks for a password, which is kept with it.
   await evaluate(`$('add').click(); $('adding').value = 'third.test:9999'; $('adding').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); true`);
   await sleep(500);
@@ -117,6 +122,7 @@ await withPage(address, async ({ command, connect, evaluate }) => {
   await command('Page.addScriptToEvaluateOnNewDocument', { source: standIn + 'window.WebTransport = undefined;' });
   await command('Page.reload', {});
   await sleep(1500);
+  await evaluate(`login.auto.checked = true; true`);  // a machine shown connects by itself, as the steps want
   await connect();
   await sleep(4000);
   const click = name => evaluate(`[...$('machines').querySelectorAll('button')].find(b => b.textContent.startsWith('${name}')).click(); true`);

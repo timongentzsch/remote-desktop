@@ -1887,8 +1887,9 @@ function showMachines() {
   $('machines').replaceChildren(...buttons, $('add'), $('adding'));
 }
 
-// Shows a machine: its session where it goes on, else its login, which connects at once where nothing need be
-// typed. The machine left keeps its session for a while, hidden.
+// Shows a machine: its session where it goes on, else its login, which connects by itself only with "Connect on
+// open", as when the page opens, and where nothing need be typed. The machine left keeps its session for a while,
+// hidden.
 function showMachine(machine) {
   if (machine === shown.machine) return;
   releaseAll();
@@ -1916,6 +1917,7 @@ function showMachine(machine) {
     if (!TOUCH) offerClipboard();
   } else {
     setConnected(false);
+    if (!login.auto.checked) return;
     if (asks(machine) && !login.password.value) return login.password.focus();
     setConnecting(true);
     connect();
