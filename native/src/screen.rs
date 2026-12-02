@@ -51,7 +51,7 @@ impl Window {
     }
 }
 
-/// The range pointer positions are told in, along each side: the client's (index.html) and the input device's.
+/// The range pointer positions are told in, along each side: the client's (client/session.js) and the input device's.
 pub const POINTER_RANGE: i32 = 65535;
 
 /// The desktop's screens. None where the desktop does not say, which is treated as having the one.

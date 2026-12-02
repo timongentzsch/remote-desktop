@@ -63,7 +63,7 @@ const WRAPPING: u64 = 30;
 /// A client's datagrams begin with the token and a byte that says what follows. How it is doing: the number
 /// of the last piece of video it could use, and that of the first it is missing (`NOTHING` if none). Or where
 /// the pointer goes: the count of this move, then x and y.
-/// index.html makes them alike.
+/// client/datagrams.js makes them alike.
 const TOKEN: usize = 16;
 const TOLD: usize = 8;
 const STATUS: u8 = 0;

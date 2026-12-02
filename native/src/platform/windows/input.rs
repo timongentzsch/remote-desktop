@@ -29,7 +29,7 @@ use crate::typing;
 /// Windows 11: a click on another program's window is not passed on either while that one is in front.
 const ADMINISTRATOR_IN_FRONT: &str = "The window in front runs as administrator. While it is in front, Windows passes on no keys or clicks from the host.";
 
-/// The evdev codes of the pointer's buttons, left, right, middle, back and forward, as index.html sends them,
+/// The evdev codes of the pointer's buttons, left, right, middle, back and forward, as client/input.js sends them,
 /// and what Windows calls each going down and up, with the extra buttons' numbers.
 const BTN_LEFT: u16 = 0x110;
 const BUTTONS: [(MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS, i32); 5] = [

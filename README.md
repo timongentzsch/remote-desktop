@@ -195,7 +195,9 @@ The Windows binary is built on Linux too, with mingw-w64 and the target `x86_64-
 ## Layout
 
     install.sh                 the one-line install: fetches the binary, runs `remote-desktop install`
-    index.html                 the client: page, styles and script in one file
+    index.html                 the client: the page
+    client/                    its styles, and its scripts by concern: the session, video and sound, the
+                               datagrams, the menu, transfers, input, the machines, and start-up last
     manifest.json, icon.*      what a phone's home screen shows of it
     fonts/                     its typeface, JetBrains Mono, which the host serves along
     native/src/                what is the same on every operating system:

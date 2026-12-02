@@ -4,7 +4,7 @@
 //! through here. The matrix and range (BT.709, full) are the ones the encoders announce in the stream.
 //!
 //! Every encoder takes 4:2:0, which keeps one colour sample of four. Full colour detail is packed into a 4:2:0
-//! picture of twice the height, and the page unpacks it (index.html): the top half is the ordinary picture, its
+//! picture of twice the height, and the page unpacks it (client/media.js): the top half is the ordinary picture, its
 //! colour taken at even positions; the bottom half's brightness plane holds the colour at the other positions
 //! of a row pair's first row and of its second row's even ones, in four tiles (U then V from top to bottom,
 //! odd columns of even rows left, even columns of odd rows right), and its colour planes hold the colour at
@@ -166,7 +166,7 @@ mod tests {
         }
     }
 
-    /// The page's unpacking (index.html), done here: each of the four positions of a 2x2 block gets its own
+    /// The page's unpacking (client/media.js), done here: each of the four positions of a 2x2 block gets its own
     /// colour back from the stacked picture.
     fn unstack(y: &[u8], u: &[u8], v: &[u8], (width, height): (usize, usize)) -> (Vec<u8>, Vec<u8>) {
         let (half_width, half_height) = (width / 2, height / 2);

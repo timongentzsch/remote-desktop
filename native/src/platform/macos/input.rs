@@ -51,7 +51,7 @@ const CLICK_STATE: u32 = 1;
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 /// Each button's events: (down, up, dragged), as CGEventType numbers them for the left, right and other buttons.
 const BUTTON_EVENTS: [(u32, u32, u32); 3] = [(1, 2, 6), (3, 4, 7), (25, 26, 27)];
-/// The evdev codes of the pointer's buttons, left, right, middle and on, as index.html sends them.
+/// The evdev codes of the pointer's buttons, left, right, middle and on, as client/input.js sends them.
 const BTN_LEFT: u16 = 0x110;
 const BUTTONS: u16 = 5;
 

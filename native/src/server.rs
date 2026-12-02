@@ -27,8 +27,18 @@ const MANIFEST: &[u8] = include_bytes!("../../manifest.json");
 /// tab and an installed app say which machine they are.
 const APP: &str = "Remote Desktop";
 /// The client, compiled into the binary: path, content type, body.
-const PAGES: [(&str, &str, &[u8]); 6] = [
+const PAGES: [(&str, &str, &[u8]); 15] = [
     ("/", "text/html", include_bytes!("../../index.html")),
+    ("/client/style.css", "text/css", include_bytes!("../../client/style.css")),
+    // Its scripts, in the order the page runs them.
+    ("/client/session.js", SCRIPT, include_bytes!("../../client/session.js")),
+    ("/client/media.js", SCRIPT, include_bytes!("../../client/media.js")),
+    ("/client/datagrams.js", SCRIPT, include_bytes!("../../client/datagrams.js")),
+    ("/client/panel.js", SCRIPT, include_bytes!("../../client/panel.js")),
+    ("/client/transfers.js", SCRIPT, include_bytes!("../../client/transfers.js")),
+    ("/client/input.js", SCRIPT, include_bytes!("../../client/input.js")),
+    ("/client/machines.js", SCRIPT, include_bytes!("../../client/machines.js")),
+    ("/client/start.js", SCRIPT, include_bytes!("../../client/start.js")),
     (MANIFEST_PATH, "application/manifest+json", MANIFEST),
     ("/icon.svg", "image/svg+xml", include_bytes!("../../icon.svg")),
     // What a phone's home screen shows, which takes no SVG.
@@ -36,6 +46,7 @@ const PAGES: [(&str, &str, &[u8]); 6] = [
     ("/JetBrainsMono-Regular.woff2", FONT, include_bytes!("../../fonts/JetBrainsMono-Regular.woff2")),
     ("/JetBrainsMono-Medium.woff2", FONT, include_bytes!("../../fonts/JetBrainsMono-Medium.woff2")),
 ];
+const SCRIPT: &str = "text/javascript";
 /// The typeface does not change from one build to the next as the page does, so a browser may keep it a week.
 const FONT: &str = "font/woff2";
 const FONT_KEEPING: &str = "max-age=604800";
@@ -324,7 +335,10 @@ fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
                 });
                 let version = format!("data-version=\"{}\" ", crate::VERSION);
                 // and the machine's system, as Tailscale names it, beside its name from the first frame on.
-                let system = match std::env::consts::OS { "macos" => "macOS", system => system };
+                let system = match std::env::consts::OS {
+                    "macos" => "macOS",
+                    system => system,
+                };
                 body = String::from_utf8_lossy(&body)
                     .replacen("<html ", &format!("<html {open}{version}{newer}"), 1)
                     .replacen("<small id=\"system\"></small>", &format!("<small id=\"system\">{system}</small>"), 1)
@@ -379,6 +393,16 @@ mod tests {
         assert_eq!(manifest["name"], name);
         let page = String::from_utf8(served("/").unwrap().1).unwrap();
         assert!(page.contains(&format!("<title>{name}</title>")));
+    }
+
+    #[test]
+    fn what_the_page_loads_is_served() {
+        let page = String::from_utf8(served("/").unwrap().1).unwrap();
+        let loaded: Vec<_> = page.split('"').filter(|part| part.starts_with("client/")).collect();
+        assert_eq!(loaded.len(), super::PAGES.iter().filter(|page| page.0.starts_with("/client/")).count());
+        for path in loaded {
+            assert!(served(&format!("/{path}")).is_some(), "{path}");
+        }
     }
 
     #[test]

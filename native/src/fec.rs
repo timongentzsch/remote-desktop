@@ -1,6 +1,6 @@
 //! Cuts a piece of the video stream into datagrams and adds spare ones, so that the piece arrives whole although
 //! some of its datagrams get lost ("forward error correction"). The client rebuilds what is missing from the
-//! spares (see index.html), which costs no round trip.
+//! spares (see client/datagrams.js), which costs no round trip.
 //!
 //! A piece is cut into shards of equal length, in blocks of at most `BLOCK`. A block of k shards gets m spares,
 //! and any k of those k + m datagrams give the block back (a Reed-Solomon code): spare j is the sum over the

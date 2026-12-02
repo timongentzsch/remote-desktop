@@ -7,7 +7,7 @@ use unsafe_libopus::{
 };
 
 /// The sound as it is recorded: samples a second, and channels, interleaved as 16-bit integers. The client
-/// (index.html) plays it at the same.
+/// (client/media.js) plays it at the same.
 pub const RATE: u32 = 48000;
 pub const CHANNELS: usize = 2;
 /// 20 ms, the usual Opus frame, in samples of each channel and in bytes.
