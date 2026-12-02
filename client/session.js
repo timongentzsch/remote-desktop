@@ -306,6 +306,7 @@ function connect(me = shown) {
     if (!me.leaving && !undecoded && performance.now() < me.retryUntil) {
       $('pill-text').textContent = 'Reconnecting';
       document.body.classList.add('waiting');
+      showRetrying(me.retryUntil - RETRY);
       return setTimeout(() => ws === me.socket && !me.leaving && connect(me), RECONNECT);
     }
     me.retryUntil = 0;

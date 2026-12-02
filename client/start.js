@@ -68,6 +68,7 @@ $('leave').onclick = () => {
   shown.stop?.();  // silenced at once, as a replaced session is (see `end`), not once the socket has closed
   setConnected(false, 'Disconnected');  // also when no session is up, between tries
 };
+$('give-up').onclick = () => $('leave').click();
 $('fullscreen').onclick = () => document.fullscreenElement ? document.exitFullscreen() : enterFullscreen();
 
 loadSettings();

@@ -27,6 +27,17 @@ function forPill({ clientX: x, clientY: y }) {
   return Math.round(pill.getBoundingClientRect().top) !== top && inside && x >= left && x <= left + pill.offsetWidth;
 }
 
+// While the session shown is taken up again, for how long that has been tried, with a way to stop.
+let retrying;
+function showRetrying(since) {
+  clearInterval(retrying);
+  const say = () => document.body.classList.contains('waiting')
+    ? $('retrying').textContent = `Trying for ${Math.round((performance.now() - since) / 1000)} s`
+    : clearInterval(retrying);
+  say();
+  retrying = setInterval(say, 1000);
+}
+
 function showPanel(open) {
   settings.hidden = !open;
   document.body.classList.toggle('panel-open', open);
