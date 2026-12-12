@@ -86,7 +86,7 @@ The session menu shows the active mode. Changing the setting reconnects.
 
 On a phone, hold the left button and slide a second finger on the trackpad to drag. The local
 pointer moves immediately during normal use. During a drag it follows the video with the zoomed view.
-If the picture stalls, the pointer can move ahead until new frames arrive.
+If the picture stalls, the pointer can move ahead. It realigns when the host echoes a tracked move.
 
 On Hyprland, Local hides the pointer on the host. The first viewer sets the mode until everyone
 disconnects. If hiding fails, the host uses Streamed.
@@ -122,7 +122,8 @@ is a target. Capture, encoding, the network and the browser's refresh rate all a
 - **Text looks soft.** Try **Full** colour detail or move toward **Quality**. Both can cost bandwidth.
 - **The picture stalls.** Check the transport in the session statistics. WebTransport uses UDP with
   recovery packets. If UDP is unavailable, video uses the WebSocket over TCP, where a lost packet can
-  hold up later frames. Check that the chosen port allows both transports.
+  hold up later frames. Check that the chosen port allows both transports. If you have to use TCP,
+  try lowering the bitrate ceiling.
 
 Video uses H.264 or HEVC when supported. Linux can use NVENC or VA-API, with x264 as the software
 fallback. NVENC is limited to one hardware session and is unverified on Windows. Audio uses Opus.

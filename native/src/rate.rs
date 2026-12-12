@@ -29,6 +29,9 @@ pub const HIGHEST: u32 = 30000;
 /// Where a session starts, before the link has shown what it carries. A first picture of this rate arrives
 /// quickly on a slow link too.
 const START: u32 = 4000;
+/// Allow less initial video on TCP paths with a long feedback delay.
+const LONG_RTT: Duration = Duration::from_millis(150);
+const DISTANT_START: u32 = START / 2;
 /// How long the start rate stands before the first probe, so that padding does not hold up the first picture.
 const FIRST_REST: Duration = Duration::from_secs(1);
 
@@ -54,9 +57,11 @@ const SHARE: f64 = 0.85;
 /// most of its frames coarser than they should be: at a very low rate an encoder may not even use what it has.
 /// Only then is the link probed.
 const USED: f64 = 0.7;
-/// A probe offers this many times the current rate, or the rate before lag where that is more,
+/// A probe offers this many times the current rate, or the rate before lag where that is more.
 const STEP: f64 = 2.0;
-/// for this long plus eight round trips on TCP, where an idle connection needs to pick up speed again.
+/// When quality is poor but the encoder leaves bandwidth unused, try a smaller increase first.
+const QUALITY_STEP: f64 = 1.25;
+/// A probe runs for this long plus eight round trips on TCP, where an idle connection needs to pick up speed again.
 const PROBE_TIME: Duration = Duration::from_millis(600);
 const PROBE_LIMIT: Duration = Duration::from_secs(3);
 // QUIC reports delivery directly. Keep each half long enough for a rate sample without
@@ -143,7 +148,7 @@ pub struct Controller {
     ceiling: u32,
     limited: bool,
     /// Whether the video could do with more, going by the last window judged (see `USED`).
-    wanting: bool,
+    growth: Option<f64>,
     window: Window,
     probe: Option<Probe>,
     /// No probe starts before this.
@@ -246,7 +251,7 @@ impl Controller {
             kbps: start(ceiling),
             ceiling,
             limited: false,
-            wanting: false,
+            growth: None,
             window: Window::new(now, written, None),
             probe: None,
             resting_until: now + FIRST_REST,
@@ -258,9 +263,26 @@ impl Controller {
         }
     }
 
+    /// A proxy can drain the socket while the browser falls behind. Allow one round trip,
+    /// one reporting interval and the selected delay budget. Keep controls flowing.
+    pub fn tcp_room(&self, written: u64, received: Option<Mark>, patience: Duration) -> bool {
+        let (Some((at, bytes)), Some(rtt)) = (received, self.fastest.get()) else { return true };
+        let rate = self.probe.as_ref().map_or(self.kbps, |probe| probe.kbps);
+        let budget = bytes_per_second(rate) as f64 * (rtt + REPORT + patience).as_secs_f64();
+        at.elapsed() >= STALE || written.saturating_sub(bytes) <= budget as u64 + UNDER_WAY
+    }
+
     /// Takes the connection's state and decides. The writer calls this after everything it sends and at least
     /// a few times a second.
     pub fn step(&mut self, reading: &Reading) -> Verdict {
+        // A distant TCP relay can absorb the initial burst before the browser reports a queue.
+        // Start it conservatively, then probe as usual. UDP has its own delivery feedback.
+        if self.fastest.get().is_none()
+            && reading.lost.is_none()
+            && reading.round_trip.is_some_and(|rtt| rtt > LONG_RTT)
+        {
+            self.kbps = self.kbps.min(DISTANT_START);
+        }
         self.fastest.note(reading.now, reading.round_trip);
         if !reading.held_up.is_zero() && self.window.held_up.is_zero() {
             // Frames begin to wait: what the link takes is told from here on, not from a still screen before.
@@ -345,7 +367,13 @@ impl Controller {
             return;
         }
         let window = std::mem::replace(&mut self.window, Window::from(reading));
-        self.wanting = written >= USED * self.kbps as f64 || window.coarse * 2 > window.frames;
+        self.growth = if written >= USED * self.kbps as f64 {
+            Some(STEP)
+        } else if window.coarse * 2 > window.frames {
+            Some(QUALITY_STEP)
+        } else {
+            None
+        };
         // Without frames the round trip says nothing about what the video does to the link.
         let late = window.frames > 0 && rose(reading.round_trip, self.fastest.get(), LATE_LIMIT);
         let dropping = window.frames > 0 && reading.lost.is_some_and(|lost| lost > HEAVY_LOSS);
@@ -380,7 +408,7 @@ impl Controller {
         if self.probe.take().is_some() {
             self.window = Window::from(reading); // ignore the interrupted probe's padding
         }
-        self.wanting = false;
+        self.growth = None;
     }
 
     /// Let repairs clear before probing. A fixed long pause after every gap can starve
@@ -396,12 +424,13 @@ impl Controller {
     fn begin_probe(&mut self, reading: &Reading) -> Option<Probe> {
         let arrived = reading.received.filter(|(at, _)| reading.now.saturating_duration_since(*at) < STALE)?;
         let queueing = rose(reading.round_trip, self.fastest.get(), QUEUE_LIMIT);
-        if self.kbps >= reading.ceiling || !self.wanting || reading.now < self.resting_until || queueing {
+        if self.kbps >= reading.ceiling || reading.now < self.resting_until || queueing {
             return None;
         }
-        self.wanting = false; // what the probe leads to has to prove too little in its turn before the next
+        let growth = self.growth.take()?;
         self.window = Window::from(reading); // from here it shows what the probe does
-        let step = (self.kbps as f64 * STEP) as u32;
+        let factor = if self.before.is_none() { growth } else { STEP };
+        let step = (self.kbps as f64 * factor) as u32;
         // TCP limits writes itself. On UDP, approach the previous rate in steps.
         // A single jump can otherwise swamp a newly slow path.
         let target = match self.before {
@@ -470,7 +499,13 @@ impl Controller {
         self.before = self.before.filter(|&previous| reached < previous);
         if !kept_pace {
             self.settled_at = reading.now + SETTLING;
-            self.rest(reading.now, REST, !gained);
+            // A capacity collapse can leave us several steps below a known rate. Retry the
+            // first failed recovery sooner, retaining exponential backoff on repeated failures.
+            let recovering = reading.lost.is_some() && self.before.is_some_and(|prev| prev > probe.kbps);
+            if recovering && self.patience == REST {
+                self.patience = RETRY;
+            }
+            self.rest(reading.now, if recovering { RETRY } else { REST }, !gained);
         }
         if gained {
             (self.patience, self.raised) = (REST, Some(reading.now));
@@ -512,6 +547,31 @@ mod tests {
         }
     }
     const PATIENCE: Duration = Duration::from_millis(75);
+
+    #[test]
+    fn tcp_limits_unacknowledged_video_until_the_browser_catches_up() {
+        let now = Instant::now();
+        let mut c = Controller::new(now, HIGHEST, 0);
+        let written = bytes_per_second(START);
+        let room = |c: &Controller, report| c.tcp_room(written, report, PATIENCE);
+        assert!(room(&c, None));
+        c.step(&reading(now));
+        assert!(!room(&c, Some((now, 1))));
+        assert!(room(&c, Some((now, written))));
+        assert!(room(&c, Some((now - STALE, 1))));
+        assert!(room(&c, Some((now, written + 1))));
+    }
+
+    #[test]
+    fn a_coarse_stream_probes_less_when_it_leaves_rate_unused() {
+        let start = Instant::now();
+        let at = start + FIRST_REST;
+        for (written, target) in [(1, 5000), (bytes_per_second(START), 8000)] {
+            let mut c = Controller::new(start, HIGHEST, 0);
+            c.step(&Reading { written, coarse: 1, received: Some((at, written)), lost: Some(0.0), ..reading(at) });
+            assert_eq!(c.probe.unwrap().kbps, target);
+        }
+    }
 
     #[test]
     fn only_a_confirmed_capacity_drop_interrupts_settling() {
@@ -870,6 +930,19 @@ mod tests {
             kbps = verdict.kbps;
         }
         assert!((1500..=1800).contains(&kbps), "left at {kbps}");
+    }
+
+    #[test]
+    fn only_a_distant_tcp_start_is_limited() {
+        let now = Instant::now();
+        for (lost, first, expected) in
+            [(None, LONG_RTT, START), (Some(0.0), WINDOW, START), (None, WINDOW, DISTANT_START)]
+        {
+            let mut c = Controller::new(now, HIGHEST, 0);
+            let verdict = c.step(&Reading { lost, round_trip: Some(first), ..reading(now) });
+            assert_eq!(verdict.kbps, expected);
+            assert!(!verdict.held_back);
+        }
     }
 
     #[test]

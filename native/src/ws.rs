@@ -65,6 +65,16 @@ pub fn pieces(tag: u8, bytes: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
     bytes.chunks(PIECE).map(move |chunk| frame(BINARY, &[&[tag], chunk].concat()))
 }
 
+/// The browser counts payload bytes, excluding the unmasked server frame header.
+/// A pending TLS reply wakes the writer with an empty buffer.
+pub fn payload_len(frame: &[u8]) -> u64 {
+    frame.len().saturating_sub(match frame.get(1) {
+        Some(126) => 4,
+        Some(127) => 10,
+        _ => 2,
+    }) as u64
+}
+
 /// One message for the client, as the bytes to send.
 pub fn frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(payload.len() + 10);
@@ -107,6 +117,10 @@ mod tests {
     #[test]
     fn writes_each_length_form() {
         let frame = |length: usize| frame(BINARY, &vec![7; length]);
+        assert_eq!(payload_len(&[]), 0);
+        for length in [0, 125, 126, 65535, 65536] {
+            assert_eq!(payload_len(&frame(length)), length as u64);
+        }
         assert_eq!(frame(5)[..2], [0x82, 5]);
         assert_eq!(frame(300)[..4], [0x82, 126, 1, 44]);
         assert_eq!(frame(70000)[..10], [0x82, 127, 0, 0, 0, 0, 0, 1, 0x11, 0x70]);

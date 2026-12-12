@@ -94,6 +94,16 @@ stream.restart(5);
 feed([...a, ...b, ...c]);
 assert.equal(seen.length, 1);
 stream.close();
+// A delayed original can still complete the sequence after we have reported a gap.
+const late = [];
+let asked = 0;
+const waiting = pieceJoiner(bytes => late.push([...bytes]), () => asked++);
+for (const p of [config[0], ...B]) waiting.take(Uint8Array.from(p));
+await new Promise(resolve => setTimeout(resolve, 30));
+assert.equal(asked, 1);
+for (const p of [...A, ...A]) waiting.take(Uint8Array.from(p));
+assert.deepEqual(late, fixturesById.slice(0, 3).map(([data]) => data));
+waiting.close();
 // Both browser APIs must set the receive queue and carry status. A late read after close is stale.
 for (const modern of [true, false]) {
   const sent = [], received = [];

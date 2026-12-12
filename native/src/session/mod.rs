@@ -436,7 +436,8 @@ fn send(
     loop {
         // On either way the video begins anew: what the other carried last may never have arrived. A page in
         // sight says how much arrived in each ping, a hidden one does not.
-        let in_sight = told.received.lock().unwrap().is_some_and(|(at, _)| at.elapsed() < IN_SIGHT);
+        let report = *told.received.lock().unwrap();
+        let in_sight = report.is_some_and(|(at, _)| at.elapsed() < IN_SIGHT);
         let up = datagrams.as_ref().is_some_and(|datagrams| datagrams.link.is_up(in_sight));
         let switched = up != by_udp;
         if switched {
@@ -445,8 +446,12 @@ fn send(
                 datagrams.begin(Instant::now());
                 // The client is told when video is back on the connection, and where over UDP it would go on.
                 let back = json!(["path", datagrams.pieces]);
-                if !by_udp && connection.write(&ws::json(&back)).is_err() {
-                    break;
+                if !by_udp {
+                    let message = ws::json(&back);
+                    if connection.write(&message).is_err() {
+                        break;
+                    }
+                    written += ws::payload_len(&message);
                 }
             }
             shared.fresh.store(true, Ordering::Relaxed);
@@ -454,7 +459,10 @@ fn send(
         // Let capture skip frames while the network is behind. Control and sound still go through.
         let mut udp = datagrams.as_mut().filter(|_| by_udp); // the link, while video takes it
         let patient = Duration::from_millis(shared.patience.load(Ordering::Relaxed).into());
-        let room = udp.as_mut().is_none_or(|udp| udp.has_room(Instant::now(), kbps, patient));
+        let room = match &mut udp {
+            Some(udp) => udp.has_room(Instant::now(), kbps, patient),
+            None => controller.tcp_room(written, report, patient),
+        };
         if !room {
             patience = patience.min(PROBE_LOOK);
         }
@@ -489,7 +497,7 @@ fn send(
             if connection.write(&message).is_err() {
                 break;
             }
-            written += message.len() as u64;
+            written += ws::payload_len(&message);
         }
         frames += left;
         let now = Instant::now();
@@ -577,7 +585,7 @@ fn send(
                     if connection.write(&piece).is_err() {
                         break;
                     }
-                    written += piece.len() as u64;
+                    written += due as u64;
                 }
             }
             patience = Duration::ZERO; // more may be due, but what the outbox holds by now goes first

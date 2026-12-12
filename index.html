@@ -771,6 +771,8 @@ function pieceJoiner(use, ask) {
     advance();
   }
   function advance() {
+    // A late original or shared repair can win the race with a requested recovery frame.
+    if (missing !== NOTHING && open.get(missing)?.bytes) missing = NOTHING;
     if (due === null || missing !== NOTHING) {
       let start = Infinity;
       for (const [number, piece] of open) {
@@ -1475,6 +1477,7 @@ function connect() {
   }), sound = soundPlayer();
   let live = false;  // whether the stream has begun, which is what shows that the login was accepted
   greeted = false;
+  const utf8 = new TextEncoder();
   let bytes = 0, received = 0, roundTrip = 0;  // `received` counts all that arrived
   let host = { encode: 0, send: 0, kbps: 0, heldBack: false };  // what the host reports once a second
   // Video comes over the WebSocket until the host is reached over UDP, and from then on as datagrams. When it
@@ -1549,7 +1552,7 @@ function connect() {
     ended(reason) { ended = `The host does not show its screen: ${reason}`; showProblems(); },
     ping(sent) {
       roundTrip = performance.now() - sent;
-      dragWait = Math.min(MAX_DRAG_WAIT, Math.max(DRAG_WAIT, 2 * roundTrip));
+      dragWait = Math.min(MAX_DRAG_WAIT, Math.max(DRAG_WAIT, DRAG_TRIPS * roundTrip));
       pacing.quietest = Math.min(pacing.quietest, roundTrip);
       const late = roundTrip > pacing.quietest + UPLOAD_DELAY;
       if (!late) pacing.rate *= 1.25;
@@ -1622,7 +1625,7 @@ function connect() {
     told.problems([]);
   };
   ws.onmessage = event => {
-    received += event.data.byteLength ?? event.data.length;
+    received += event.data.byteLength ?? utf8.encode(event.data).length;
     if (typeof event.data === 'string') {
       const [kind, ...values] = JSON.parse(event.data);
       if (Object.hasOwn(told, kind)) told[kind](...values);
@@ -1804,7 +1807,7 @@ function fingerDown(event) {
 }
 // Send every move immediately. During a drag only pan and draw the pointer when presenting the
 // corresponding picture. Static desktops and older hosts may never send a matching frame.
-const DRAG_LIMIT = 256, DRAG_WAIT = 250, MAX_DRAG_WAIT = 1000;  // ms
+const DRAG_LIMIT = 256, DRAG_TRIPS = 3, DRAG_WAIT = 250, MAX_DRAG_WAIT = 1000;  // ms
 const drag = new Map();
 let dragTimer, dragWait = DRAG_WAIT;
 const buttonHeld = () => held.has(BUTTONS[0]) || held.has(BUTTONS[2]);
@@ -1814,9 +1817,14 @@ function waitForDrag() {
   // A new gesture on a still desktop still gets the shorter fallback.
   const synced = touch?.immediate === false;
   if (drag.size) dragTimer = setTimeout(() => {
-    if (touch) touch.immediate = true;
-    finishDrag();
-  }, synced ? MAX_DRAG_WAIT : dragWait);
+    if (touch && !touch.immediate) {
+      // Keep the IDs through the fallback so a delayed first picture can still anchor the pointer.
+      touch.immediate = true;
+      shownAt = aim;
+      pan();
+      dragTimer = setTimeout(finishDrag, MAX_DRAG_WAIT);
+    } else finishDrag();
+  }, synced ? MAX_DRAG_WAIT + dragWait : dragWait);
 }
 function finishDrag() {
   if (drag.size) {

@@ -141,10 +141,10 @@ impl Rest {
     }
 }
 
-/// Budget for a larger picture at the same cadence, with room for motion and a new keyframe.
-/// A renewed link may bypass the cooldown only after its video budget has doubled.
+/// Leave room for motion and the keyframe when increasing resolution.
 const GROWTH_SHARE: f64 = 0.8;
-const RECOVERY_GAIN: u32 = 2;
+/// A larger budget can shorten the cooldown for a size that proved too expensive.
+const RECOVERY_GAIN: f64 = 1.5;
 
 /// The next height for a moving picture. Step down when most frames are poor at a settled bitrate,
 /// and up after a rest when they are fine.
@@ -184,7 +184,9 @@ struct Weighed {
 
 impl Weighed {
     fn fits(&self, height: usize, next: usize, fps: u32, kbps: u32) -> bool {
-        let growth = (next as f64 / height as f64).powi(2);
+        // Edges grow with the side, textures with the area. Use their geometric mean.
+        let ratio = next as f64 / height as f64;
+        let growth = ratio * ratio.sqrt();
         let per_second = self.bytes as f64 * fps as f64 / self.frames as f64;
         per_second * growth <= crate::rate::bytes_per_second(kbps) as f64 * GROWTH_SHARE
     }
@@ -487,7 +489,7 @@ impl Stream {
         let rested = cost < self.frame_interval() / 2
             && step(height).is_some_and(|i| {
                 let (rest, previous) = &self.sizes[i];
-                rest.over(now) || rate >= previous.saturating_mul(RECOVERY_GAIN)
+                rest.over(now) || rate as f64 >= *previous as f64 * RECOVERY_GAIN
             });
         let native = self.display_height();
         let wanted = back.or_else(|| next_height(height, native, poor, !coarse, rested));
@@ -820,10 +822,10 @@ mod tests {
         assert_eq!(motion(1_500, true, 0), Some(540));
         assert_eq!(motion(500, true, 0), Some(360));
         assert_eq!(motion(2_000, false, 3_000), Some(360), "not enough room for 540p");
-        assert_eq!(motion(6_000, false, 3_000), Some(540));
+        assert_eq!(motion(3_500, false, 3_000), Some(540));
         assert_eq!(motion(12_000, false, 6_000), Some(720));
         assert_eq!(motion(16_000, false, 8_000), Some(720), "1080p failed at a similar rate");
-        assert_eq!(motion(30_000, false, 8_000), None);
+        assert_eq!(motion(23_000, false, 8_000), None);
     }
 
     #[test]

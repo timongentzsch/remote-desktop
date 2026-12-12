@@ -27,7 +27,7 @@ const STRAGGLERS: u64 = 30;
 const SWINGS: u32 = 4;
 /// How long a client that is behind but misses nothing it knows of may stand still, a round trip apart, before
 /// it is given a frame to begin with: the latest piece may have been lost, which nothing after it shows.
-const STUCK: Duration = Duration::from_millis(300);
+const STUCK: Duration = Duration::from_millis(150);
 /// How long a client that says it misses a piece may wait, a round trip apart, for what was asked for it before
 /// it is asked for again: the answer itself may have been lost.
 const ASKED: Duration = Duration::from_millis(100);
@@ -227,7 +227,9 @@ impl<'a> Datagrams<'a> {
         let Some(fared) = self.link.fared(now) else { return true };
         self.given.push_back((now, self.written));
         // Of the moments noted, the latest that is long enough ago says what should be done with by now.
-        let long_ago = |at: Instant| now.duration_since(at) >= fared.shortest + patience.max(SWINGS * fared.swing);
+        // A growing queue also increases measured jitter. Do not let it extend its own deadline indefinitely.
+        let slack = patience.max((SWINGS * fared.swing).min(STUCK));
+        let long_ago = |at: Instant| now.duration_since(at) >= fared.shortest + slack;
         while self.given.get(1).is_some_and(|&(at, _)| long_ago(at)) {
             self.given.pop_front();
         }

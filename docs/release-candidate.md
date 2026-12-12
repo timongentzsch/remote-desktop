@@ -1,4 +1,19 @@
-# v0.16.1-rc.1 streaming checks
+# v0.16.1 streaming checks
+
+## RC2
+
+RC2 limits queued WebSocket video using the browser's byte count and starts more slowly
+on long TCP paths. A delayed packet can close a reported gap. A late frame can also
+realign a drag after local pointer fallback. On UDP, the host spaces large frames out
+and retries sooner after a steep capacity drop. Auto sizing estimates the extra cost of
+a larger frame between linear and area growth and still checks encoding and decoding time.
+
+The [test guide](../tests/README.md) covers browser reassembly, touch interaction and
+the native capture smoke test. The [first native Windows run](https://github.com/timongentzsch/remote-desktop/actions/runs/49028131984)
+passed all 107 tests, including both installer checks that failed under Wine below.
+The smoke test checks one captured frame with a preset movement tag. It cannot measure Windows drag latency.
+
+## RC1 measurements
 
 Compared with [v0.16.0](https://github.com/timongentzsch/remote-desktop/releases/tag/v0.16.0)
 on 12 December 2026. These are local candidate measurements. Each cell shows release → RC.
@@ -77,7 +92,7 @@ accessibility were unavailable. The live Mac checks used Chrome as a client.
   regular Windows input and streaming paths. With random and burst loss it delivered
   58 and 53 updates/s with 0.9 px p95 drift. The clean trial encountered an invisible
   pointer. Starting the cursor inside the fixture gave 59.3 updates/s on repeat.
-  Native Windows capture and installer validation remain open.
+  The native CI follow-up is described above.
 - **Apple clients.** A temporary iPhone 17 simulator ran Safari on iOS 27.2. The
   browser relay carried WebSocket traffic through SSH over the real tailnet to the
   GPU test desktop. At forced 1080p with a 2 Mbit/s ceiling, Safari measured 1.1 px

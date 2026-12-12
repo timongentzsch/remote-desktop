@@ -157,14 +157,16 @@ await withPhone(process.argv[2], async ({ command, connect, evaluate }) => {
     const stalled = error(still.position);
     const resumed = step();
     const fallback = error(resumed.position);
+    followDrag(still.id);  // the frame that timed out can still resynchronize the gesture
+    const late = error(still.position);
     followDrag(resumed.id);
     const next = step();
     const synced = error(resumed.position);
     followDrag(next.id);
     key(BUTTONS[0], false);
     fingerUp({ ...finger, type: 'pointercancel' });
-    return { moved: first.position.x > CENTRE.x, waiting, during, drop, stalled, fallback, synced, pending: drag.size };
+    return { moved: first.position.x > CENTRE.x, waiting, during, drop, stalled, fallback, late, synced, pending: drag.size };
   })()`);
   say('zoomed drag follows frames, falls back on a still screen and resyncs after a stall', r,
-    r.moved && !r.pending && Math.max(r.waiting, r.during, r.drop, r.stalled, r.fallback, r.synced) < 1);
+    r.moved && !r.pending && Math.max(r.waiting, r.during, r.drop, r.stalled, r.fallback, r.late, r.synced) < 1);
 });

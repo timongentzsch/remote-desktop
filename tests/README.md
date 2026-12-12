@@ -6,7 +6,12 @@ a disposable desktop. Some checks send input, access the clipboard, transfer fil
 Run `node paired-check.mjs` with `rustc` on the path to test the host's packetizer against the
 browser's reassembly code. This test runs offline without a desktop. It covers missing, duplicated
 and reordered packets, transport resets, both WebTransport datagram APIs and the deadline
-for requesting a fresh frame.
+for requesting a fresh frame. It also checks that a delayed packet can close a reported gap.
+
+On a disposable Windows or macOS desktop, set `RD_TEST_CAPTURE=1` and run
+`cargo test --release desktop_frame_echoes_input` from `native/`. This captures and encodes
+a desktop frame in memory and checks its movement tag. It runs automatically on GitHub-hosted
+Windows runners. It does not inject real input or save pixels.
 
 ## Browser checks
 

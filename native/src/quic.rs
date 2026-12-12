@@ -92,7 +92,7 @@ const KEEP_ALIVE: Duration = Duration::from_secs(5);
 
 /// Datagrams leave at this many times the session's bitrate, so that a large frame does not arrive as one
 /// burst at whatever is slowest on the way, and a small one is still out within a fraction of its interval.
-const PACE: u64 = 4;
+const PACE: u64 = 2;
 /// The most that may leave at once, in bytes: the thread wakes no more often than every millisecond.
 const BURST: f64 = 16.0 * 1024.0;
 /// How much may wait to be sent to one client. More than this is older than is worth sending.
