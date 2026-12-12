@@ -239,10 +239,11 @@ impl Capture {
         let Some(pixels) = &mut self.pixels else { return };
         match &mut pixels.store {
             Store::Memory(memory) => {
+                let movement = self.stream.shared.movement();
                 if upside_down {
                     flip(memory.bytes(), pixels.stride, pixels.height);
                 }
-                self.stream.picture(memory.bytes(), pixels.stride, pixels.width, pixels.height);
+                self.stream.picture(memory.bytes(), pixels.stride, pixels.width, pixels.height, movement);
             }
             // A buffer of an encoder that is gone makes way for one of the new encoder's.
             &mut Store::Gpu(opened) => {

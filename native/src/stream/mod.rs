@@ -348,13 +348,12 @@ impl Stream {
 
     /// Encodes a new picture of the screen. `pixels` holds its rows, `stride` bytes apart, each pixel as blue,
     /// green, red and a fourth byte that is ignored.
-    pub fn picture(&mut self, pixels: &[u8], stride: usize, width: usize, height: usize) {
+    pub fn picture(&mut self, pixels: &[u8], stride: usize, width: usize, height: usize, movement: u32) {
         if let Some(shot) = &self.shared.snapshot {
             self.ended = Some(shot.save(pixels, stride, width, height, self.red_first));
             return;
         }
         let started = Instant::now();
-        let movement = self.shared.touch_move.load(Ordering::Relaxed);
         if !self.ready(width, height) {
             return;
         }
@@ -401,7 +400,7 @@ impl Stream {
         if opened != self.opened || self.reopen || !self.encoder.as_mut().is_some_and(Encoder::take_gpu_picture) {
             return false;
         }
-        self.touch_move = self.shared.touch_move.load(Ordering::Relaxed);
+        self.touch_move = self.shared.movement();
         self.encode_picture(started);
         true
     }
@@ -760,6 +759,29 @@ mod tests {
     }
 
     #[test]
+    fn recovery_echoes_the_captured_move_even_if_input_has_advanced() {
+        let shared = Arc::new(Shared::default());
+        let (sent, frames) = std::sync::mpsc::channel();
+        let mut stream = Stream::new(
+            auto_size_settings(),
+            shared.clone(),
+            Box::new(move |output| {
+                if let Output::Video(tag, Some(_)) = output {
+                    sent.send(tag[8..11].to_vec()).unwrap();
+                }
+                true
+            }),
+        );
+        shared.touch_move.store(1, Ordering::Relaxed);
+        let captured = shared.movement();
+        shared.touch_move.store(2, Ordering::Relaxed);
+        stream.picture(&[90; 64 * 64 * 4], 64 * 4, 64, 64, captured);
+        shared.fresh.store(true, Ordering::Relaxed);
+        stream.refine();
+        assert_eq!(frames.try_iter().collect::<Vec<_>>(), [[0, 0, 1]; 2]);
+    }
+
+    #[test]
     fn recovery_respects_each_failed_size_and_the_cost_of_more_pixels() {
         let mut stream = Stream::new(auto_size_settings(), Arc::new(Shared::default()), Box::new(|_| true));
         stream.screen = (1920, 1080);
@@ -797,7 +819,7 @@ mod tests {
         );
         let (width, height) = (128, 720);
         let pixels = vec![90; width * height * 4];
-        let picture = |stream: &mut Stream| stream.picture(&pixels, width * 4, width, height);
+        let picture = |stream: &mut Stream| stream.picture(&pixels, width * 4, width, height, 0);
         let poor_motion = |stream: &mut Stream| {
             stream.weighed = Weighed::default();
             for _ in 0..EFFORT_FRAMES {
@@ -845,12 +867,12 @@ mod tests {
         let settings = Settings { longest: Some(633), ..auto_size_settings() };
         let mut stream = Stream::new(settings, Arc::new(Shared::default()), Box::new(|_| true));
         let (width, height) = (864, 558); // the shape of a 3456x2234 screen, a quarter of it
-        stream.picture(&vec![90; width * height * 4], width * 4, width, height);
+        stream.picture(&vec![90; width * height * 4], width * 4, width, height, 0);
         let encoder = stream.encoder.as_ref().unwrap();
         assert_eq!((encoder.width, encoder.height), (632, 408), "the longer side fits the display, the shape kept");
         stream.settings.longest = Some(1000);
         stream.reopen = true;
-        stream.picture(&vec![90; width * height * 4], width * 4, width, height);
+        stream.picture(&vec![90; width * height * 4], width * 4, width, height, 0);
         let encoder = stream.encoder.as_ref().unwrap();
         assert_eq!((encoder.width, encoder.height), (width, height), "a larger display takes the screen as it is");
         assert!(stream.shrinker.is_none());

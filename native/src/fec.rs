@@ -115,6 +115,37 @@ pub fn cut(number: u32, piece: &[u8], room: usize, loss: f64, least: f64) -> Vec
     datagrams
 }
 
+/// The index high bit is free (at most 64 originals and 64 spares). Only clients
+/// advertising pairedRepair understand this variant of the first spare.
+const PAIRED: u8 = 1 << 7;
+
+/// XOR one extra equation from the previous piece into the current first spare.
+/// Either complete piece unlocks the other's equation, without more wire bytes.
+/// Only pair single blocks with room for the entire previous equation. A lost
+/// one-shard piece leaves no header from which to reconstruct it.
+pub fn pair(previous: &mut Vec<u8>, packets: &mut [Vec<u8>]) {
+    let first = &packets[0];
+    let (k, m) = (first[10] as usize, first[11] as usize);
+    let length = first.len() - HEAD;
+    if k + m != packets.len() || k < 2 {
+        previous.clear();
+        return;
+    }
+    if !previous.is_empty() && previous.len() <= length && m > 1 {
+        let spare = &mut packets[k];
+        spare[HEAD - 1] |= PAIRED;
+        for (byte, mask) in spare[HEAD..].iter_mut().zip(previous.iter()) {
+            *byte ^= mask;
+        }
+    }
+    // Row BLOCK never coincides with a regular spare, even during a probe.
+    previous.clear();
+    previous.resize(length, 0);
+    for (i, packet) in packets[..k].iter().enumerate() {
+        add(previous, &packet[HEAD..], factor(BLOCK, i));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +209,34 @@ mod tests {
                 (state >> 24) as u8
             })
             .collect()
+    }
+
+    #[test]
+    fn paired_spare_never_changes_packet_sizes_or_crosses_a_boundary() {
+        let mut previous = Vec::new();
+        for (length, paired) in [
+            (2000, false),
+            (2200, true),
+            (1900, false),
+            (400, false),
+            (2200, false),
+            (200_000, false),
+            (2200, false),
+            (2200, true),
+        ] {
+            let plain = cut(1, &noise(length), 1200, 0.02, 0.);
+            let mut packets = plain.clone();
+            pair(&mut previous, &mut packets);
+            assert_eq!(packets.len(), plain.len());
+            for (before, after) in plain.iter().zip(packets) {
+                assert_eq!(before.len(), after.len());
+                if paired && before[HEAD - 1] == before[10] {
+                    assert_eq!(after[HEAD - 1], before[10] | PAIRED);
+                } else {
+                    assert_eq!(&after, before);
+                }
+            }
+        }
     }
 
     #[test]

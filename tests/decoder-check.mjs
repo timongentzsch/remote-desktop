@@ -9,6 +9,7 @@ import { sleep, withPage } from './browser.mjs';
 await withPage(process.argv[2], async ({ evaluate }) => {
   const resumed = await evaluate(`(async () => {
     let requests = 0, count = 0;
+    greeted = true;
     socket = { readyState: WebSocket.OPEN, send: data => { if (JSON.parse(data)[0] === 'refresh') requests++; } };
     window.VideoDecoder = class {
       configure() { this.state = 'configured'; }

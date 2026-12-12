@@ -313,10 +313,11 @@ static int nvenc_encode(struct encoder *base, const struct encode_request *reque
     /* The frames kept: since the last keyframe, and no more than the buffer holds. */
     int64_t first = encoder->last - encoder->kept + 1;
     first = first > encoder->keyframe ? first : encoder->keyframe;
-    int recover = request->kind == ENCODE_RECOVER && request->confirmed >= first;
+    int recover = request->kind == ENCODE_RECOVER && request->confirmed >= first && request->confirmed <= encoder->last;
     enter();
+    /* A single failed invalidation can leave a lost reference usable. Force an IDR in that case. */
     for (int64_t lost = request->confirmed + 1; recover && lost <= encoder->last; lost++)
-        api.nvEncInvalidateRefFrames(encoder->session, (uint64_t)lost);
+        recover = api.nvEncInvalidateRefFrames && api.nvEncInvalidateRefFrames(encoder->session, (uint64_t)lost) == NV_ENC_SUCCESS;
 
     NV_ENC_LOCK_INPUT_BUFFER input = { .version = NV_ENC_LOCK_INPUT_BUFFER_VER, .inputBuffer = encoder->input };
     if (api.nvEncLockInputBuffer(encoder->session, &input) != NV_ENC_SUCCESS)

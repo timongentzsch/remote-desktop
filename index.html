@@ -434,14 +434,15 @@ const POINTER_RANGE = 65535;
 // The longest message the host reads (ws.rs), less room for the message's own wrapping.
 const LONGEST_MESSAGE = 60000;
 
-let socket, stop;  // the current session's connection, and what ends it
+let socket, stop, greeted;  // commands must follow the login, even while checking HEVC support
 let path = null;    // its session to the host's UDP side, where there is one
 let moves = 0;      // how many moves of the pointer were sent
 const connected = () => document.body.classList.contains('connected');
 // A device that is worked with fingers and has no pointer of its own gets the trackpad (see "Fingers").
 const TOUCH = matchMedia('(hover: none) and (pointer: coarse)').matches;
 document.body.classList.toggle('touch', TOUCH);
-const send = (...message) => socket?.readyState === WebSocket.OPEN && socket.send(JSON.stringify(message));
+const canSend = (way = socket) => greeted && way === socket && way.readyState === WebSocket.OPEN;
+const send = (...message) => canSend() && socket.send(JSON.stringify(message));
 
 // ---- Video ----
 
@@ -568,9 +569,10 @@ function videoPlayer(failed) {
     if (drag.size) followDrag(move);
     frames++;
   };
-  // Present at most one frame per refresh during motion. Keep one in reserve for jitter, but never
+  // Usually present one frame per refresh during motion. Keep one in reserve for jitter, but never
   // replay a backlog. A first update after idle goes straight to the canvas for click response.
   const pending = [], interval = 1000 / settings.fps.value;
+  const jitterFloor = interval / 3;
   let previous, jitter = 0, refresh;
   let presenting = false, generation = 0, last = -Infinity;
   const drop = () => pending.shift().frame.close();
@@ -601,9 +603,11 @@ function videoPlayer(failed) {
       presenting = true;
       try {
         while (pending.length) {
-          if (!stacked && pending[0].arrived - last < 2 * interval) await new Promise(requestAnimationFrame);
+          // A stable touch drag already follows the video. Waiting another refresh delays both.
+          const pace = !drag.size || jitter > jitterFloor;
+          if (!stacked && pace && pending[0].arrived - last < 2 * interval) await new Promise(requestAnimationFrame);
           if (!pending.length) break;  // reconfigured or closed
-          if (pending.length > 1 && performance.now() - pending[0].arrived > interval + Math.max(interval / 3, jitter)) drop();
+          if (pending.length > 1 && performance.now() - pending[0].arrived > interval + Math.max(jitterFloor, jitter)) drop();
           const next = pending.shift(), current = generation;
           last = next.arrived;
           if (stacked && unpacker) {
@@ -680,6 +684,9 @@ function videoPlayer(failed) {
 // and adds m spares to each block (see fec.rs in the host); any k of a block's k + m datagrams give it back.
 // A datagram is: 9, the piece's number (4 bytes), its length (3), how many of the piece's shards come before
 // this block (2), k, m, which of the block's k + m this is, then the shard.
+// Negotiated paired repair uses the index high bit on the first spare. Row 64
+// follows all ordinary spare rows, even when probing (see fec::pair).
+const PAIRED = 0x80, EXTRA_ROW = 64;
 const HEAD = 13, MASK24 = 0xFFFFFF, NOTHING = 0xFFFFFFFF, DATAGRAM_BACKLOG = 4096;
 // Datagrams to the host, as quic.rs reads them: the token, a kind, and 8 bytes for what that kind tells.
 const TOKEN_LENGTH = 16, STATUS_KIND = 0, FIRST_MOVE = 2, DATAGRAM_LENGTH = TOKEN_LENGTH + 1 + 8;
@@ -748,6 +755,7 @@ const after = piece => piece[0] === DATA ? new DataView(piece.buffer, piece.byte
 const MIN_GRACE = 4, MAX_GRACE = 16, GRACE_DECAY = .98, MOST_OPEN = 512;
 function pieceJoiner(use, ask) {
   const open = new Map();  // by number: the pieces under way and those whole but not yet due
+  let previous;            // last delivered single block, for a later shared spare
   let due = null;          // the number of the piece to hand on next; null until the stream has begun
   let from = 0;            // pieces before this one are from a way the video has left since
   let used = NOTHING, missing = NOTHING, timer = 0, grace = MIN_GRACE;
@@ -768,10 +776,8 @@ function pieceJoiner(use, ask) {
       for (const [number, piece] of open) {
         if (piece.bytes && starts(piece.bytes)) start = Math.min(start, number);
       }
-      if (!Number.isFinite(start)) {
-        for (const [number, piece] of open) if (piece.bytes) open.delete(number);
-        return;
-      }
+      // A complete frame may overtake its configuration or recovery point. Keep it in the bounded queue.
+      if (!Number.isFinite(start)) return;
       if (begins(open.get(start).bytes)) [base, skipped] = [start, []];
       else if (skipped.push([missing, start]) > MOST_OPEN) skipped.shift();  // the host names none that old
       [due, missing] = [start, NOTHING];
@@ -782,12 +788,44 @@ function pieceJoiner(use, ask) {
     for (let piece; (piece = open.get(due))?.bytes; due++) {
       open.delete(due);
       used = due;
+      previous = piece.k ? piece : undefined;
       use(piece.bytes);
     }
     grace = timer ? Math.min(MAX_GRACE, grace * 2) : Math.max(MIN_GRACE, grace * GRACE_DECAY);
     clearTimeout(timer);
     timer = 0;
     if (open.size > (open.has(due) ? 1 : 0)) watchGap();
+  }
+  function supply(piece, base, k, index, bytes) {
+    let block = piece.blocks.get(base);
+    if (!block) piece.blocks.set(base, block = { shards: [], have: 0 });
+    if (!block.shards || block.shards[index]) return;
+    block.shards[index] = bytes;
+    if (++block.have < k) return;
+    rebuild(block.shards, k);
+    for (let i = 0; i < k; i++) piece.data.set(block.shards[i], (base + i) * piece.size);
+    block.shards = null;
+    piece.shards += k;
+    if (piece.shards * piece.size >= piece.length) piece.bytes = piece.data.subarray(0, piece.length);
+  }
+  // A shared spare can arrive before either piece, or after the newer one is
+  // complete. Peel it only once, as soon as one side is known. Never extend grace.
+  function repair(number) {
+    const next = open.get(number);
+    if (!next?.pair) return;
+    const prior = number - 1 === used ? previous : open.get(number - 1);
+    if (!prior?.k || prior.size > next.size || !!prior.bytes === !!next.bytes) return;
+    const [known, target, row, index] = prior.bytes
+      ? [prior, next, EXTRA_ROW, next.k]
+      : [next, prior, 0, prior.k + EXTRA_ROW];
+    // Keep even a partial repair. The other neighbour may supply a second missing row.
+    const sum = next.pair, mask = sum.subarray(0, known.size);
+    next.pair = null;
+    for (let i = 0; i < known.k; i++) {
+      add(mask, known.data.subarray(i * known.size, (i + 1) * known.size), factor(row, i));
+    }
+    supply(target, 0, target.k, index, sum.subarray(0, target.size));
+    if (target.bytes) repair(target === next ? number + 1 : number - 1);
   }
   return {
     take(datagram) {
@@ -798,30 +836,35 @@ function pieceJoiner(use, ask) {
       if (open.size > MOST_OPEN) open.clear();
       if (number > due) watchGap();
       let piece = open.get(number);
-      if (piece?.bytes) return;
+      if (piece?.bytes && !(index & PAIRED)) return;
       // A small update fits in the original datagram. Keep its view until the decoder takes it.
       if (index === 0 && size === length) {
         open.set(number, { bytes: datagram.subarray(HEAD) });
         return advance();
       }
-      if (!piece) open.set(number, piece = { blocks: new Map(), shards: 0, data: new Uint8Array(Math.max(1, Math.ceil(length / size)) * size) });
-      let block = piece.blocks.get(base);
-      if (!block) piece.blocks.set(base, block = { shards: [], have: 0 });
-      if (!block.shards || block.shards[index]) return;
-      block.shards[index] = datagram.subarray(HEAD);
-      if (++block.have < k) return;
-      rebuild(block.shards, k);
-      for (let shard = 0; shard < k; shard++) piece.data.set(block.shards[shard], (base + shard) * size);
-      block.shards = null;  // whole
-      piece.shards += k;
-      if (piece.shards * size < length) return;
-      piece.bytes = piece.data.subarray(0, length);
-      advance();
+      if (!piece) {
+        const count = Math.max(1, Math.ceil(length / size));
+        piece = { blocks: new Map(), shards: 0, size, length, data: new Uint8Array(count * size) };
+        if (k === count && k > 1) piece.k = k;
+        open.set(number, piece);
+      }
+      if (index & PAIRED) {
+        if (!piece.k || index !== (PAIRED | piece.k) || piece.pair !== undefined) return;
+        piece.pair = datagram.subarray(HEAD);
+      } else {
+        supply(piece, base, k, index, datagram.subarray(HEAD));
+      }
+      if (piece.k) {
+        repair(number);
+        repair(number + 1);
+      }
+      if (piece.bytes || (piece.k && open.get(due)?.bytes)) advance();
     },
     // The video has gone another way and comes back, if it does, with piece `number`.
     restart(number) {
       clearTimeout(timer);
       open.clear();
+      previous = undefined;
       [from, due, missing, timer, grace] = [number, null, NOTHING, 0, MIN_GRACE];
     },
     // The last piece handed on and the first that is missing, as the host wants to know them.
@@ -844,17 +887,25 @@ function datagramPath(port, fingerprint, token, take, failed) {
     try {
       const pinned = { serverCertificateHashes: [{ algorithm: 'sha-256', value: bytes(fingerprint) }] };
       transport = new WebTransport(`https://${location.hostname}:${port}/`, pinned);
-      await transport.ready;
-      transport.datagrams.incomingHighWaterMark = DATAGRAM_BACKLOG;  // a frame's datagrams arrive together, and none is to be dropped
-      writer = transport.datagrams.writable.getWriter();
-      for (const reader = transport.datagrams.readable.getReader(); ;) {
+      // Some failures settle only closed. Observe both promises from the start.
+      const ready = await Promise.race([transport.ready.then(() => true), transport.closed.then(() => false)]);
+      if (closed || !ready) throw Error();
+      const d = transport.datagrams;
+      // Leave room for a whole frame, including on browsers with the older Streams API.
+      if ('incomingMaxBufferedDatagrams' in d) d.incomingMaxBufferedDatagrams = DATAGRAM_BACKLOG;
+      else d.incomingHighWaterMark = DATAGRAM_BACKLOG;
+      writer = (d.createWritable?.() ?? d.writable).getWriter();
+      for (const reader = d.readable.getReader(); ;) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (closed || done) break;
         take(value);
       }
     } catch {}
     writer = null;
-    if (!closed) timer = setTimeout(failed, AGAIN);
+    if (!closed) {
+      try { transport?.close(); } catch {}
+      timer = setTimeout(failed, AGAIN);
+    }
   })();
   // What goes to the host (quic.rs) begins with the token, which says who this is, and a byte for what follows;
   // `fill` writes the rest.
@@ -1032,19 +1083,21 @@ let unwritten = null; // an image from the host the browser would not write with
 let incoming = null;  // an image from the host whose pieces are coming: its size and the pieces so far
 const hash = async blob => [...new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()))].join();
 async function offerClipboard() {
+  const way = socket;
   try {
     const [item] = await navigator.clipboard.read();
     if (item.types.includes('text/plain')) {
       const text = await (await item.getType('text/plain')).text();
       const length = new TextEncoder().encode(JSON.stringify(['clipboard', text])).length;
-      if (!text || text === clipboard || length > LONGEST_MESSAGE) return;
+      if (!canSend(way) || !text || text === clipboard || length > LONGEST_MESSAGE) return;
       clipboard = text;
       send('clipboard', text);
     } else if (item.types.includes(PNG)) {
       const image = await item.getType(PNG), seen = await hash(image);
       if (image.size > IMAGE_LIMIT || seen === clipboard) return;
-      clipboard = seen;
       const bytes = new Uint8Array(await image.arrayBuffer());
+      if (!canSend(way)) return;
+      clipboard = seen;
       send('clipboard', { type: PNG, size: bytes.length });
       for (let at = 0; at < bytes.length; at += LONGEST_MESSAGE) socket.send(tagged(CLIPBOARD, bytes.subarray(at, at + LONGEST_MESSAGE)));
     }
@@ -1137,7 +1190,7 @@ async function upload(files) {
   // The upload belongs to this connection: a new one, after a reconnect, does not take up its pieces.
   const [mine, way] = [beginTransfer(false, files), socket];
   pacing.rate = 1e6;  // each upload starts gently, as the rate rose without limit while nothing went up
-  const going = () => transfer === mine && socket === way && way.readyState === WebSocket.OPEN;
+  const going = () => transfer === mine && canSend(way);
   for (const [index, file] of files.entries()) {
     mine.index = index;
     send('file', { name: file.name, size: file.size, index, count: files.length });
@@ -1421,7 +1474,7 @@ function connect() {
     ws.close();
   }), sound = soundPlayer();
   let live = false;  // whether the stream has begun, which is what shows that the login was accepted
-  let greeted = false;  // whether the login was sent, which has to be the first message
+  greeted = false;
   let bytes = 0, received = 0, roundTrip = 0;  // `received` counts all that arrived
   let host = { encode: 0, send: 0, kbps: 0, heldBack: false };  // what the host reports once a second
   // Video comes over the WebSocket until the host is reached over UDP, and from then on as datagrams. When it
@@ -1471,7 +1524,7 @@ function connect() {
       pointer.resize();
       resizeWindow();
     }
-    if (greeted) send('ping', performance.now(), ...(document.hidden ? [0, 0] : [Math.round(roundTrip), received]));
+    send('ping', performance.now(), ...(document.hidden ? [0, 0] : [Math.round(roundTrip), received]));
   }, PING);
   let reported = performance.now();
   const report = setInterval(() => {
@@ -1554,8 +1607,9 @@ function connect() {
   ws.binaryType = 'arraybuffer';
   ws.onopen = async () => {
     const hevc = await decodesHevc;
-    if (ws.readyState !== WebSocket.OPEN) return;
+    if (socket !== ws || ws.readyState !== WebSocket.OPEN) return;
     const hello = {
+      pairedRepair: true,
       password: login.password.value, window: windowSize(), hevc, touch: TOUCH,
       // The display's longer side in device pixels: the host sends no larger a picture than it shows.
       display: Math.round(Math.max(screen.width, screen.height) * devicePixelRatio),
@@ -1613,9 +1667,8 @@ function connect() {
       return setTimeout(() => ws === socket && !leaving && connect(), RECONNECT);
     }
     retryUntil = 0;
-    // A session that never came to be was refused, unless it was left while a try was still under way or the
-    // host said why it has no picture to show.
-    const refused = !live && !leaving && !ended;
+    // Losing the connection before the login was sent tells us nothing about the password.
+    const refused = greeted && !live && !leaving && !ended;
     if (refused) try { localStorage.removeItem('password'); } catch {}
     // What the host said is wrong with it stays under the login, all of it.
     const said = [ended, ...problems].filter(Boolean).join('\n');
@@ -1757,10 +1810,13 @@ let dragTimer, dragWait = DRAG_WAIT;
 const buttonHeld = () => held.has(BUTTONS[0]) || held.has(BUTTONS[2]);
 function waitForDrag() {
   clearTimeout(dragTimer);
+  // Once a frame has echoed this gesture, a brief freeze should keep the pointer on the window.
+  // A new gesture on a still desktop still gets the shorter fallback.
+  const synced = touch?.immediate === false;
   if (drag.size) dragTimer = setTimeout(() => {
     if (touch) touch.immediate = true;
     finishDrag();
-  }, dragWait);
+  }, synced ? MAX_DRAG_WAIT : dragWait);
 }
 function finishDrag() {
   if (drag.size) {
@@ -1781,6 +1837,7 @@ function resetFingers() {
 function followDrag(move) {
   const position = drag.get(move);
   if (!position) return;
+  if (touch) touch.immediate = false;
   for (const id of drag.keys()) {
     drag.delete(id);
     if (id === move) break;
@@ -1792,7 +1849,12 @@ function followDrag(move) {
 function touchPosition() {
   moveTo(Math.round(aim.x * POINTER_RANGE), Math.round(aim.y * POINTER_RANGE));
   positioned = true;
-  if (!buttonHeld() || touch?.immediate || shownAt === aim) return finishDrag();
+  if (!buttonHeld() || shownAt === aim) return finishDrag();
+  // While video is stalled, move locally but keep tracking IDs so the next frame can resync.
+  if (touch?.immediate) {
+    shownAt = aim;
+    pan();
+  }
   if (drag.size === DRAG_LIMIT) drag.delete(drag.keys().next().value);
   drag.set(moves & MASK24, aim);  // the tag holds the low 24 bits
   if (drag.size === 1) waitForDrag();

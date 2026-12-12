@@ -101,9 +101,8 @@ static int software_encode(struct encoder *base, const struct encode_request *re
     x264_nal_t *nal;
     int count;
     x264_picture_t out;
-    int recover = request->kind == ENCODE_RECOVER && request->confirmed >= encoder->keyframe;
-    if (recover)
-        x264_encoder_invalidate_reference(encoder->x264, request->confirmed + 1);
+    int recover = request->kind == ENCODE_RECOVER && request->confirmed >= encoder->keyframe
+        && request->confirmed < request->id && x264_encoder_invalidate_reference(encoder->x264, request->confirmed + 1) == 0;
     for (int i = 0; i < encoder->picture.img.i_plane; i++)
         encoder->picture.img.plane[i] = request->planes[i];
     encoder->picture.i_pts = request->id;

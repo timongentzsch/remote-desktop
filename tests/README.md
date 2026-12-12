@@ -3,11 +3,24 @@
 Run `cargo test --release` from [native/](../native/). For the checks below, work from `tests/` on
 a disposable desktop. Some checks send input, access the clipboard, transfer files or change display settings.
 
+Run `node paired-check.mjs` with `rustc` on the path to test the host's packetizer against the
+browser's reassembly code. This test runs offline without a desktop. It covers missing, duplicated
+and reordered packets, transport resets, both WebTransport datagram APIs and the deadline
+for requesting a fresh frame.
+
 ## Browser checks
 
 Use Node.js 24 and Chrome. Set `CHROME` to the browser executable outside the default macOS location.
 Replace `https://HOST/` with the test host's address. Set `PASSWORD_FILE` to a file containing the
 password if needed. The runner uses a temporary browser profile and ignores certificate errors.
+
+### Paired video repair
+
+Connect normally. The host negotiates paired repair at login and tries it for three
+seconds after a confirmed UDP video gap. An older browser client gets independent repairs.
+For a [release comparison](../docs/release-candidate.md), run v0.16.0 on a separate port
+with the same display and settings. Confirm UDP in session statistics, repeat with different
+loss patterns and compare gaps as well as frame rate.
 
 ### Scrolling and dragging
 
@@ -34,6 +47,15 @@ Compare `updates` and the p95, p99 and worst gaps in milliseconds. The test samp
 changes on browser refreshes. Several draws can reach the same refresh. Click times run from button
 press to a visible colour change. Repeat each run with the same viewport, host, display mode and link.
 Close the fixture or create its stop file when done.
+
+With the same fixture, run `node mobile-drag-check.mjs https://HOST/ 7` for a three-pass drag
+at 3× zoom in mobile Chrome emulation. Set `TCP=1` to disable WebTransport. It uses host resolution,
+reduced colour and a local pointer. Arrays give the median, p95 and maximum. Compare visible updates
+per second, gaps and horizontal cursor drift in CSS pixels. At 750 ms and 3 s after release,
+check the window against both the visible pointer and the intended target. They can be
+aligned with each other while still short of the target.
+Move-to-refresh time covers only moves matched to a sampled window update. Check the match count
+and gaps together, since a freeze can hide slow moves. See the [experiment results](../docs/streaming-experiments.md).
 
 ### Display size and Windows scaling
 

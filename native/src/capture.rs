@@ -2,7 +2,7 @@
 //! different ways, each a capture of the platform's (see platform/), which feeds pictures to a `Stream` for as
 //! long as the stream wants them.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(any(test, not(target_os = "macos")))]
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,13 @@ pub struct Settings {
 
 /// The heights, largest first, that the stream shrinks a picture to a step at a time while the link is weak.
 pub const HEIGHTS: [usize; 4] = [1080, 720, 540, 360];
+
+impl Shared {
+    /// Sample when acquiring the frame. A move injected during a copy belongs to a later picture.
+    pub fn movement(&self) -> u32 {
+        self.touch_move.load(Ordering::Relaxed)
+    }
+}
 
 /// What a session and its capture exchange while the capture runs.
 #[derive(Default)]

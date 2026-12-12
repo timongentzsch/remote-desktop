@@ -104,6 +104,7 @@ fn capture(stream: &mut Stream) -> Result<Ended, Box<dyn std::error::Error>> {
         }
         let started = Instant::now();
         if stale && started >= due {
+            let movement = stream.shared.movement();
             x.damage_subtract(damage, x11rb::NONE, x11rb::NONE)?;
             let copied =
                 x.shm_get_image(root, left, top, width, height, !0, ImageFormat::Z_PIXMAP.into(), segment, 0)?.reply();
@@ -118,7 +119,7 @@ fn capture(stream: &mut Stream) -> Result<Ended, Box<dyn std::error::Error>> {
             if let Some(pointer) = &pointer {
                 paint(pointer, (left, top), memory.bytes(), width as usize, height as usize);
             }
-            stream.picture(memory.bytes(), width as usize * 4, width as usize, height as usize);
+            stream.picture(memory.bytes(), width as usize * 4, width as usize, height as usize, movement);
             // Capture and encoding are part of this frame's interval.
             stale = false;
             due = next_frame(due, started, stream.frame_interval());

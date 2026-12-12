@@ -126,11 +126,13 @@ fn capture(
     // Releasing the mailbox returns its last frame before the session and pool are closed.
     let pending = Arc::downgrade(&latest);
     let woken = worker.clone();
+    let shared = stream.shared.clone();
     capture.pool.FrameArrived(&TypedEventHandler::new(
         move |pool: windows::core::Ref<Direct3D11CaptureFramePool>, _| {
             let Some(pending) = pending.upgrade() else { return Ok(()) };
+            let movement = shared.movement();
             let frame = pool.ok()?.TryGetNextFrame();
-            if let Some(Ok(skipped)) = pending.lock().unwrap().replace(frame) {
+            if let Some((Ok(skipped), _)) = pending.lock().unwrap().replace((frame, movement)) {
                 let _ = skipped.Close();
             }
             woken.unpark();
@@ -161,7 +163,7 @@ fn capture(
             check_displays = now + CHECK_DISPLAYS;
         }
         let ready = if now >= due { latest.lock().unwrap().take() } else { None };
-        if let Some(frame) = ready {
+        if let Some((frame, movement)) = ready {
             let frame = frame?;
             if frame.ContentSize()? != size {
                 break;
@@ -169,13 +171,14 @@ fn capture(
             let surface: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
             let texture: ID3D11Texture2D = unsafe { surface.GetInterface() }?;
             take(context, device, &texture, &mut staging, &mut picture)?;
+            picture.movement = movement;
             frame.Close()?;
             due = next_frame(due, now, stream.frame_interval());
             if !stream.settings.cursor {
                 cursor.update(stream, monitor);
             }
             let (width, height) = picture.size;
-            stream.picture(&picture.bytes, width * 4, width, height);
+            stream.picture(&picture.bytes, width * 4, width, height, picture.movement);
         } else if picture.bytes.is_empty() && started.elapsed() >= FIRST_PICTURE {
             return Err("no first frame from Windows Graphics Capture".into());
         } else if !picture.bytes.is_empty() && !stream.settings.cursor {
@@ -183,7 +186,7 @@ fn capture(
         }
         if stream.refine() && !picture.bytes.is_empty() {
             let (width, height) = picture.size;
-            stream.picture(&picture.bytes, width * 4, width, height);
+            stream.picture(&picture.bytes, width * 4, width, height, picture.movement);
         }
         let mut wait = stream.patience().min(LONGEST_WAIT);
         if latest.lock().unwrap().is_some() {
@@ -196,6 +199,7 @@ fn capture(
 
 #[derive(Default)]
 struct Picture {
+    movement: u32,
     bytes: Vec<u8>,
     size: (usize, usize),
 }

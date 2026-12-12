@@ -16,7 +16,9 @@ pub fn run(node: u32, mut stream: Stream, desktop: &str) -> Result<(), String> {
     let mut screen = open(stream.settings.fps)?;
     while stream.wanted() {
         match screen.next(stream.patience()) {
-            Ok(Some(picture)) => stream.picture(picture.pixels, picture.stride, picture.width, picture.height),
+            Ok(Some(picture)) => {
+                stream.picture(picture.pixels, picture.stride, picture.width, picture.height, stream.shared.movement())
+            }
             Ok(None) => {}
             Err(()) => return Err(format!("{desktop} ended the screen cast")),
         }

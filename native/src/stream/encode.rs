@@ -144,15 +144,28 @@ pub struct Encoded<'a> {
     /// The access unit, as length-prefixed NAL units.
     pub unit: &'a [u8],
     pub keyframe: bool,
-    /// The bitrate cap, not the quality target, decided how good the frame is (x264 and VA-API say so), and its
-    /// budget held the frame back so far that its size says nothing of how good the picture is (VA-API, which
-    /// keeps the budget itself, says so).
+    /// The bitrate cap limited quality or the quantiser exceeded the readability threshold.
     pub coarse: bool,
+    /// VA-API held the frame back so far that its size says nothing about picture quality.
     pub held_back: bool,
     /// The frame's quantiser is so coarse that a smaller picture would show more (all three say so).
     pub poor: bool,
     /// Asked to recover, the encoder made a frame that refers to none after the one confirmed.
     pub recovered: bool,
+}
+
+impl<'a> Encoded<'a> {
+    fn new(unit: &'a [u8], keyframe: bool, flags: c_int) -> Self {
+        Self {
+            unit,
+            keyframe,
+            // NVENC reports only POOR. Both bitrate demand and colour selection need that signal.
+            coarse: flags & (FRAME_COARSE | FRAME_POOR) != 0,
+            held_back: flags & FRAME_HELD_BACK != 0,
+            poor: flags & FRAME_POOR != 0,
+            recovered: flags & FRAME_RECOVERED != 0,
+        }
+    }
 }
 
 /// How many levels of effort the software encoder has, as in encoder.h: 0 is the least work for a frame.
@@ -304,14 +317,7 @@ impl Encoder {
         let (mut data, mut keyframe, mut flags) = (ptr::null_mut(), 0, 0);
         let size = unsafe { (self.ops.encode)(self.raw, &request, &mut data, &mut keyframe, &mut flags) };
         // The access unit stays valid until the next call into the encoder, which needs `&mut self`.
-        (size > 0).then(|| Encoded {
-            unit: unsafe { slice::from_raw_parts(data, size as usize) },
-            keyframe: keyframe != 0,
-            coarse: flags & FRAME_COARSE != 0,
-            held_back: flags & FRAME_HELD_BACK != 0,
-            poor: flags & FRAME_POOR != 0,
-            recovered: flags & FRAME_RECOVERED != 0,
-        })
+        (size > 0).then(|| Encoded::new(unsafe { slice::from_raw_parts(data, size as usize) }, keyframe != 0, flags))
     }
 }
 
@@ -484,6 +490,19 @@ mod tests {
         }
         let (_, keyframe, recovered, _) = encode(40, Want::Recover, Some(10));
         assert_eq!((keyframe, recovered), (true, false), "{name}: frame 10 is no longer kept");
+        let (_, keyframe, recovered, _) = encode(41, Want::Recover, Some(41));
+        assert_eq!((keyframe, recovered), (true, false), "{name}: cannot confirm an unsent frame");
+    }
+
+    #[test]
+    fn poor_frames_always_count_as_coarse() {
+        let quality = |flags| {
+            let frame = Encoded::new(&[], false, flags);
+            (frame.coarse, frame.poor)
+        };
+        assert_eq!(quality(FRAME_POOR), (true, true), "NVENC");
+        assert_eq!(quality(FRAME_COARSE), (true, false));
+        assert_eq!(quality(FRAME_RECOVERED), (false, false));
     }
 
     /// A bitrate cap forces a detailed picture out coarse at first. Encoding it again at the pace of refinement

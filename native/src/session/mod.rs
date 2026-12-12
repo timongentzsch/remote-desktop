@@ -52,6 +52,7 @@ const DOWNLOAD_DELAY: u32 = 25;
 const MOSTLY_VIDEO: u32 = 2;
 /// What the client's messages tell the session's writer.
 struct FromClient {
+    paired_repair: bool,
     /// The highest bitrate it wants, in kbit/s.
     ceiling: AtomicU32,
     /// The round trip it last measured, in milliseconds; 0 while it has none to report. And the quietest it has
@@ -68,15 +69,18 @@ fn screens(layout: &screen::Layout, wanted: Option<&str>) -> Option<(Vec<String>
     Some((screens.iter().map(|s| s.name.clone()).collect(), shown.name.clone()))
 }
 
+/// Only an object starts a session. A cancelled display query or a command arriving before login must
+/// never wake the desktop with default settings, even on a host that needs no password.
+fn handshake(stream: &mut impl std::io::Read) -> Option<Value> {
+    let message = ws::read(stream).ok()??;
+    serde_json::from_slice(&message).ok().filter(Value::is_object)
+}
+
 /// Checks the client's login, then streams to it and injects its input until it leaves. On a host that answers
 /// the tailnet only, the `owner`'s own devices need no password and every other one needs it: without a
 /// password set, only the owner gets in.
 pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>) {
-    let login: Value = ws::read(&mut &**connection)
-        .ok()
-        .flatten()
-        .and_then(|message| serde_json::from_slice(&message).ok())
-        .unwrap_or_default();
+    let Some(login) = handshake(&mut &**connection) else { return };
     if let Some(mode) = login["mcp"].as_str() {
         if let Some(device) = owner
             && host.files.load(Ordering::Relaxed)
@@ -86,6 +90,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
         }
         return;
     }
+    let paired_repair = login["pairedRepair"] == true;
     let touch = login["touch"] == true;
     let listing = login["listScreens"] == true;
     let login = Login::read(&login);
@@ -145,6 +150,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
     let shared =
         Arc::new(Shared { patience: login.patience.into(), screens: host.screens.clone(), ..Shared::default() });
     let told = Arc::new(FromClient {
+        paired_repair,
         ceiling: login.ceiling.into(),
         round_trip: 0.into(),
         quietest: u32::MAX.into(),
@@ -416,7 +422,7 @@ fn send(
     let mut controller = Controller::new(Instant::now(), told.ceiling.load(Ordering::Relaxed), 0);
     let (mut written, mut patience) = (0, LOOK);
     let (mut reported, mut frames, mut sending, mut send) = (Instant::now(), 0, Duration::ZERO, 0.0);
-    let mut datagrams = link.map(Datagrams::new);
+    let mut datagrams = link.map(|link| Datagrams::new(link, told.paired_repair));
     let (mut by_udp, mut kbps) = (false, rate::start(told.ceiling.load(Ordering::Relaxed)));
     // How many bytes of sound went out since the last report, and the rate that made, in kbit/s.
     let (mut spoken, mut sound) = (0, 0);
@@ -520,6 +526,18 @@ fn send(
             // What was measured on the way so far says nothing about this one: the rate is found anew.
             controller = Controller::new(now, ceiling, sent);
         }
+        if let Some(udp) = &mut udp {
+            let need = udp.needs(now, round_trip.unwrap_or_default());
+            shared.confirmed.store(udp.confirmed().map_or(0, |frame| frame + 1), Ordering::Relaxed);
+            if need.is_some() {
+                controller.recovering(&reading);
+            }
+            match need {
+                Some(Need::Keyframe) => shared.fresh.store(true, Ordering::Relaxed),
+                Some(Need::Recover) => shared.recover.store(true, Ordering::Release),
+                None => {}
+            }
+        }
         let verdict = controller.step(&reading);
         (kbps, surplus) = (verdict.kbps, verdict.surplus);
         // The rate is what the link is given in all. Sound takes its part of that, which on a slow link is
@@ -528,15 +546,6 @@ fn send(
         let video = kbps.saturating_sub(sound).max(kbps / MOSTLY_VIDEO);
         shared.kbps.store((video as f64 * share) as u32, Ordering::Relaxed);
         shared.climbing.store(verdict.climbing, Ordering::Relaxed);
-        if let Some(udp) = &mut udp {
-            let need = udp.needs(now, reading.round_trip.unwrap_or_default());
-            shared.confirmed.store(udp.confirmed().map_or(0, |frame| frame + 1), Ordering::Relaxed);
-            match need {
-                Some(Need::Keyframe) => shared.fresh.store(true, Ordering::Relaxed),
-                Some(Need::Recover) => shared.recover.store(true, Ordering::Release),
-                None => {}
-            }
-        }
         patience = if verdict.probing { PROBE_LOOK } else { LOOK };
         if reported.elapsed() >= REPORT {
             sound = rate::kbps(spoken, reported.elapsed()) as u32;
@@ -597,6 +606,29 @@ fn padding(length: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_complete_login_object_starts_a_session() {
+        let read = |text: &str| {
+            let mut frame = ws::frame(ws::TEXT, text.as_bytes());
+            frame[1] |= 0x80;
+            frame.splice(2..2, [0; 4]); // Short client frame with an all-zero mask.
+            handshake(&mut frame.as_slice())
+        };
+        assert!(handshake(&mut &[][..]).is_none());
+        assert!(handshake(&mut &[0x88, 0x80, 0, 0, 0, 0][..]).is_none());
+        for invalid in ["{", "null", "true", r#"["ping",1]"#] {
+            assert!(read(invalid).is_none());
+        }
+        for login in [
+            json!({}),
+            json!({"listScreens": true}),
+            json!({"mcp": "view"}),
+            json!({"touch": true, "chroma": "420", "pairedRepair": true}),
+        ] {
+            assert_eq!(read(&login.to_string()), Some(login));
+        }
+    }
 
     #[test]
     fn padding_is_marked_and_does_not_repeat() {

@@ -76,7 +76,7 @@ pub fn run(stream: &mut Stream) -> Result<(), String> {
         match unsafe { capture_next(capture, millis, &mut frame, &mut pixels, &mut stride, &mut width, &mut height) } {
             1 => {
                 let bytes = unsafe { std::slice::from_raw_parts(pixels, stride * height) };
-                stream.picture(bytes, stride, width, height);
+                stream.picture(bytes, stride, width, height, stream.shared.movement());
                 unsafe { capture_release(frame) };
             }
             0 => {}

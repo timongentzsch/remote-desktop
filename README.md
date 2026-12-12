@@ -85,8 +85,8 @@ Streamed shows the actual pointer in the video, including movement by someone at
 The session menu shows the active mode. Changing the setting reconnects.
 
 On a phone, hold the left button and slide a second finger on the trackpad to drag. The local
-pointer moves immediately during normal use. During drags, the pointer and zoomed view follow
-the video to keep the grabbed point aligned.
+pointer moves immediately during normal use. During a drag it follows the video with the zoomed view.
+If the picture stalls, the pointer can move ahead until new frames arrive.
 
 On Hyprland, Local hides the pointer on the host. The first viewer sets the mode until everyone
 disconnects. If hiding fails, the host uses Streamed.

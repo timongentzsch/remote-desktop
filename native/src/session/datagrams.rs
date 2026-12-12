@@ -37,6 +37,9 @@ const KEPT: f64 = 0.95;
 /// how often the loss is worked out, and how much of a higher loss each new measure keeps.
 const MEASURE: Duration = Duration::from_secs(1);
 const LOSS_KEPT: f64 = 0.8;
+/// A missed piece despite ordinary parity is evidence of a burst. Try shared
+/// repair for three measurement windows, then return to independent blocks.
+const PAIR_WINDOW: Duration = MEASURE.saturating_mul(3);
 /// How many of the frames sent last are remembered with the piece that carried each.
 const MOST_CARRIED: usize = 512;
 
@@ -81,6 +84,9 @@ impl Carried {
 /// The session's video on its way over UDP.
 pub(super) struct Datagrams<'a> {
     pub(super) link: &'a Link,
+    paired_repair: bool,
+    pair_until: Instant,
+    previous: Vec<u8>,
     /// How many bytes were handed to the link, and the number of the next piece.
     pub(super) written: u64,
     pub(super) pieces: u32,
@@ -107,10 +113,13 @@ pub(super) struct Datagrams<'a> {
 }
 
 impl<'a> Datagrams<'a> {
-    pub(super) fn new(link: &'a Link) -> Self {
+    pub(super) fn new(link: &'a Link, paired_repair: bool) -> Self {
         let now = Instant::now();
         Self {
             link,
+            paired_repair,
+            pair_until: now,
+            previous: Vec::new(),
             written: 0,
             pieces: 0,
             plain: 1.0,
@@ -136,6 +145,8 @@ impl<'a> Datagrams<'a> {
         self.plain = 1.0;
         self.cut = 1.0;
         self.given.clear();
+        self.pair_until = now;
+        self.previous.clear();
         if let Some(fared) = self.link.fared(now) {
             self.counted = (now, fared.sent, fared.lost);
         }
@@ -166,7 +177,13 @@ impl<'a> Datagrams<'a> {
             self.carried.note(self.pieces, id);
         }
         let piece = resumed.as_deref().unwrap_or(piece);
-        let datagrams = fec::cut(self.pieces, piece, self.link.room(), self.loss.max(LEAST_LOSS), surplus);
+        let mut datagrams = fec::cut(self.pieces, piece, self.link.room(), self.loss.max(LEAST_LOSS), surplus);
+        // Configuration, recovery and a change of path must always stand alone.
+        if self.paired_repair && Instant::now() < self.pair_until && matches!(frame, Some(Frame { after: None, .. })) {
+            fec::pair(&mut self.previous, &mut datagrams);
+        } else {
+            self.previous.clear();
+        }
         let took = self.send(datagrams, kbps);
         if surplus == 0.0 {
             (self.plain, self.cut) = (KEPT * self.plain + piece.len() as f64, KEPT * self.cut + took as f64);
@@ -237,6 +254,7 @@ impl<'a> Datagrams<'a> {
         }
         let gap = status.1 != quic::NOTHING && status.1 >= self.fresh_from;
         if gap {
+            self.pair_until = now + PAIR_WINDOW;
             self.loss = self.loss.max((self.loss + BURST_STEP).min(BURST_LIMIT));
         }
         let patience = if status.1 == quic::NOTHING { STUCK } else { ASKED };

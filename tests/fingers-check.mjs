@@ -2,12 +2,8 @@
 // the trackpad, and what the page makes of it. The host is sent nothing of it: what the page would send is kept
 // and looked at, so any host will do, and a password-less one is logged in to as it is.
 //     node fingers-check.mjs https://HOST/
-import { sleep, withPage } from './browser.mjs';
-await withPage(process.argv[2], async ({ command, connect, evaluate }) => {
-  await command('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
-  await command('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
-  await command('Page.reload');
-  await sleep(1500);
+import { sleep, withPhone } from './browser.mjs';
+await withPhone(process.argv[2], async ({ command, connect, evaluate }) => {
   await connect("window.WebTransport = undefined; settings.cursor.value='no'");
   await sleep(4000);
   await evaluate(`window.sent = []; socket.send = data => { typeof data === 'string' && !/^\\["(ping|decode)"/.test(data) && sent.push(data); }; true`);
@@ -146,6 +142,7 @@ await withPage(process.argv[2], async ({ command, connect, evaluate }) => {
     const first = step(), lost = step(), last = step();
     const waiting = error(CENTRE);
     followDrag(first.id);
+    await new Promise(resolve => setTimeout(resolve, DRAG_WAIT + 30));
     const during = error(first.position);
     canvas.width /= 2; canvas.height /= 2; place();
     key(BUTTONS[0], false);
@@ -157,10 +154,17 @@ await withPage(process.argv[2], async ({ command, connect, evaluate }) => {
     fingerDown(finger);
     const still = step();
     await new Promise(resolve => setTimeout(resolve, dragWait + 30));
+    const stalled = error(still.position);
+    const resumed = step();
+    const fallback = error(resumed.position);
+    followDrag(resumed.id);
+    const next = step();
+    const synced = error(resumed.position);
+    followDrag(next.id);
     key(BUTTONS[0], false);
     fingerUp({ ...finger, type: 'pointercancel' });
-    return { moved: first.position.x > CENTRE.x, waiting, during, drop, stalled: error(still.position), pending: drag.size };
+    return { moved: first.position.x > CENTRE.x, waiting, during, drop, stalled, fallback, synced, pending: drag.size };
   })()`);
-  say('zoomed drag follows presented frames, survives skipped frames and falls back on a still screen', r,
-    r.moved && !r.pending && Math.max(r.waiting, r.during, r.drop, r.stalled) < 1);
+  say('zoomed drag follows frames, falls back on a still screen and resyncs after a stall', r,
+    r.moved && !r.pending && Math.max(r.waiting, r.during, r.drop, r.stalled, r.fallback, r.synced) < 1);
 });
