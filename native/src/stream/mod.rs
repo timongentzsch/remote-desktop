@@ -759,6 +759,29 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "linux"))]
+    fn desktop_frame_echoes_input() {
+        // Only capture automatically on a disposable hosted Windows runner.
+        let hosted = cfg!(windows) && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
+        if !hosted && std::env::var_os("RD_TEST_CAPTURE").is_none() {
+            return;
+        }
+        let shared = Arc::new(Shared::default());
+        shared.touch_move.store(42, Ordering::Relaxed);
+        let (send, receive) = std::sync::mpsc::channel();
+        let sink: Sink = Box::new(move |output| {
+            if let Output::Video(tag, Some(_)) = output {
+                send.send(tag[8..11].to_vec()).unwrap();
+                return false;
+            }
+            true
+        });
+        // Only the movement tag leaves the callback. Never save the desktop image.
+        crate::platform::capture(auto_size_settings(), shared, sink).unwrap();
+        assert_eq!(receive.try_recv().unwrap(), [0, 0, 42]);
+    }
+
+    #[test]
     fn recovery_echoes_the_captured_move_even_if_input_has_advanced() {
         let shared = Arc::new(Shared::default());
         let (sent, frames) = std::sync::mpsc::channel();
