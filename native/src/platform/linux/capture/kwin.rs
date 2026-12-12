@@ -12,7 +12,7 @@ use crate::stream::Stream;
 pub fn run(stream: Stream) -> Result<(), String> {
     let (_connection, globals, mut events) = compositor::connect::<Cast>()?;
     let queue = events.handle();
-    let output = compositor::output(&globals, &queue, stream.settings.screen.as_deref())?;
+    let output = compositor::output(&globals, &queue, &stream)?;
     let screencast: ZkdeScreencastUnstableV1 = bind(&globals, &queue)?;
     let pointer = if stream.settings.cursor { POINTER_EMBEDDED } else { POINTER_METADATA };
     // The cast lasts as long as this object and the connection it belongs to.

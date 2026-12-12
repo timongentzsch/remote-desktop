@@ -62,24 +62,17 @@ struct encoder *software_open(const struct encoder_setup *setup)
         return NULL;
     encoder->base.ops = &software_ops;
     encoder->quality = setup->quality;
-    if (x264_picture_alloc(&encoder->picture, param.i_csp, setup->width, setup->height) < 0) {
-        free(encoder);
-        return NULL;
-    }
+    x264_picture_init(&encoder->picture);
+    encoder->picture.img.i_csp = param.i_csp;
+    encoder->picture.img.i_plane = 3;
+    encoder->picture.img.i_stride[0] = setup->width;
+    encoder->picture.img.i_stride[1] = encoder->picture.img.i_stride[2] = setup->width / 2;
     encoder->x264 = x264_encoder_open(&param);
     if (!encoder->x264) {
-        x264_picture_clean(&encoder->picture);
         free(encoder);
         return NULL;
     }
     return &encoder->base;
-}
-
-static uint8_t *software_plane(struct encoder *base, int index, int *stride)
-{
-    struct software *encoder = (struct software *)base;
-    *stride = encoder->picture.img.i_stride[index];
-    return encoder->picture.img.plane[index];
 }
 
 static int software_headers(struct encoder *base, uint8_t **sets, int *sizes)
@@ -111,6 +104,8 @@ static int software_encode(struct encoder *base, const struct encode_request *re
     int recover = request->kind == ENCODE_RECOVER && request->confirmed >= encoder->keyframe;
     if (recover)
         x264_encoder_invalidate_reference(encoder->x264, request->confirmed + 1);
+    for (int i = 0; i < encoder->picture.img.i_plane; i++)
+        encoder->picture.img.plane[i] = request->planes[i];
     encoder->picture.i_pts = request->id;
     encoder->picture.i_type = request->kind != ENCODE_NEXT && !recover ? X264_TYPE_IDR : X264_TYPE_AUTO;
     int size = x264_encoder_encode(encoder->x264, &nal, &count, &encoder->picture, &out);
@@ -144,11 +139,10 @@ static void software_close(struct encoder *base)
 {
     struct software *encoder = (struct software *)base;
     x264_encoder_close(encoder->x264);
-    x264_picture_clean(&encoder->picture);
     free(encoder);
 }
 
 /* Pictures come in its planes only. */
 static const struct encoder_ops software_ops = {
-    "x264", software_plane, software_headers, software_encode, software_set_rate, software_close, NULL, NULL,
+    "x264", software_headers, software_encode, software_set_rate, software_close, NULL, NULL,
 };

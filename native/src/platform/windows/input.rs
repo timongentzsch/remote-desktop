@@ -3,7 +3,7 @@
 //! pointer comes in the range of the box around all screens (see screen.rs), which is the range Windows takes
 //! absolute positions on its virtual desktop in. Text is typed as Unicode characters.
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Security::{
@@ -31,8 +31,7 @@ const ADMINISTRATOR_IN_FRONT: &str = "The window in front runs as administrator.
 
 /// The evdev codes of the pointer's buttons, left, right, middle, back and forward, as index.html sends them,
 /// and what Windows calls each going down and up, with the extra buttons' numbers.
-const BTN_LEFT: u16 = 0x110;
-const BUTTONS: [(MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS, i32); 5] = [
+const BUTTONS: [(MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS, i32); typing::BUTTONS as usize] = [
     (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
     (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
     (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
@@ -51,8 +50,7 @@ const EXTENDED: [(u16, u16); 18] = [
 ];
 
 pub struct Input {
-    /// The shortcut modifiers held, a bit each in the order of `typing::MODIFIERS`.
-    held: Mutex<u8>,
+    held: AtomicU8,
 }
 
 /// The scan code of the key with evdev code `code`, and whether it is extended.
@@ -116,7 +114,7 @@ fn integrity(process: HANDLE) -> u32 {
 
 impl Input {
     pub fn open() -> Self {
-        Self { held: Mutex::new(0) }
+        Self { held: AtomicU8::new(0) }
     }
 
     /// What keeps the host from controlling the desktop, in words for the client's page.
@@ -125,14 +123,11 @@ impl Input {
     }
 
     pub fn key(&self, code: u16, down: bool) {
-        if let Some(&(pressed, released, which)) = BUTTONS.get(code.wrapping_sub(BTN_LEFT) as usize) {
+        if let Some(&(pressed, released, which)) = BUTTONS.get(code.wrapping_sub(typing::BTN_LEFT) as usize) {
             return send(&[mouse(if down { pressed } else { released }, 0, 0, which)]);
         }
         let Some((scan, extended)) = scan_code(code) else { return };
-        if let Some(index) = typing::MODIFIERS.iter().position(|&modifier| modifier == code) {
-            let mut held = self.held.lock().unwrap();
-            *held = if down { *held | 1 << index } else { *held & !(1 << index) };
-        }
+        typing::modifier(&self.held, code, down);
         let mut flags = KEYEVENTF_SCANCODE;
         if extended {
             flags |= KEYEVENTF_EXTENDEDKEY;
@@ -146,7 +141,7 @@ impl Input {
     /// Types text (see typing.rs): each character as itself, whatever the keyboard's layout, or as a US
     /// keyboard's key while Control, Alt or a Windows key makes a shortcut of it.
     pub fn text(&self, text: &str) {
-        if *self.held.lock().unwrap() != 0 {
+        if self.held.load(Ordering::Relaxed) != 0 {
             return typing::by_keys(text, None, |code, down| self.key(code, down));
         }
         for character in typing::characters(text) {

@@ -9,9 +9,9 @@ use std::ffi::{CString, c_void};
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::platform::unix::{DisplayGuard, HANDOVER};
 use crate::platform::wait_for;
 use crate::screen::Window;
 
@@ -22,14 +22,8 @@ pub const HELPER: &str = "virtual-display";
 /// process cannot read the pixels of a display that came after it started (see capture.m), so it keeps them.
 pub static DISPLAY: AtomicU32 = AtomicU32::new(0);
 pub static SIZE: Mutex<[u32; 3]> = Mutex::new([0; 3]);
-/// One at a time: a session's is gone, and the Mac's own displays back, before the next one makes its own.
-static IN_USE: AtomicBool = AtomicBool::new(false);
-
 /// macOS draws one or two pixels to a point: two from this scale on.
 const HIDPI_FROM: f64 = 1.5;
-/// How long the display may take to appear, and to go, as when a session ends and the next one wants it. One
-/// made right after another went took up to 4.5 s to appear.
-const HANDOVER: Duration = Duration::from_secs(5);
 /// Display changes that last as long as the user's session, not beyond.
 const FOR_SESSION: u32 = 1;
 
@@ -47,17 +41,13 @@ unsafe extern "C" {
     fn CGCompleteDisplayConfiguration(config: *mut c_void, option: u32) -> i32;
 }
 
-/// Whether a session has the virtual display, or is making it.
-pub fn in_use() -> bool {
-    IN_USE.load(Ordering::SeqCst)
-}
-
 /// The virtual screen while it is there: its helper, the display's number, and the size it made it at (points
 /// across and down, and pixels to a point). Dropping it takes it away.
 pub struct VirtualScreen {
     helper: Option<(Child, u32)>,
     size: [u32; 3],
     fps: u32,
+    _turn: DisplayGuard,
 }
 
 fn size(window: Window) -> [u32; 3] {
@@ -118,25 +108,10 @@ impl VirtualScreen {
         NAME
     }
 
-    /// The screen is made at the client's own scale: there is none the desktop chose to tell.
-    pub fn scale_percent(&self) -> Option<u32> {
-        None
-    }
-
-    /// The screen is made here, not by the capture.
-    pub fn made_by_capture(&self) -> Option<crate::screen::Window> {
-        None
-    }
-
     pub fn create(window: Window, fps: u32, _screen: Option<&str>) -> Result<Self, String> {
-        let taken = || IN_USE.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok();
-        if !wait_for(HANDOVER, taken) {
-            return Err("another client has the virtual screen".into());
-        }
-        // From here on, dropping it gives it back, also after a failure.
-        let mut made = Self { helper: None, size: size(window), fps };
-        made.helper = Some(make(made.size, fps)?);
-        Ok(made)
+        let turn = DisplayGuard::take("another client has the virtual screen")?;
+        let size = size(window);
+        Ok(Self { helper: Some(make(size, fps)?), size, fps, _turn: turn })
     }
 
     /// Makes the display anew where the client's window has changed size.
@@ -169,7 +144,6 @@ impl VirtualScreen {
 impl Drop for VirtualScreen {
     fn drop(&mut self) {
         self.end();
-        IN_USE.store(false, Ordering::SeqCst);
     }
 }
 

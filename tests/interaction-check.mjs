@@ -4,16 +4,19 @@ import { percentile, sleep, withPage } from './browser.mjs';
 
 const [address, seconds = '8'] = process.argv.slice(2);
 const duration = Number(seconds), idle = Number(process.env.IDLE_SECONDS ?? 0);
+const dragDelay = Number(process.env.DRAG_DELAY_MS ?? 0), udp = process.env.UDP === '1';
 if (!address || !Number.isFinite(duration) || duration <= 0 || !Number.isFinite(idle) || idle < 0)
   throw Error('Expected an HTTPS address and a positive gesture duration');
+if (!(dragDelay >= 0 && dragDelay < duration * 1000) || (dragDelay && !udp))
+  throw Error('A delayed drag needs UDP=1 and a delay shorter than the gesture');
 const result = await withPage(address, async ({ connect, evaluate }) => {
-  await connect(`window.WebTransport = undefined; settings.bitrate.value = ${JSON.stringify(process.env.KBPS ?? '2000')};
+  await connect(`${udp ? '' : 'window.WebTransport = undefined;'} settings.bitrate.value = ${JSON.stringify(process.env.KBPS ?? '2000')};
     if (!settings.bitrate.value) throw Error('Choose a fixed bitrate supported by the settings menu');
     settings.size.value = 'auto'; settings.cursor.value = 'no'; settings.fps.value = '60'; settings.sound.value = 'off'`);
   for (let tries = 0; tries < 100 && !await evaluate('connected() && canvas.width > 360'); tries++) await sleep(100);
   if (!await evaluate('connected()')) throw Error('Desktop connection failed');
   await sleep(1500);
-  return evaluate(`(${measure.toString()})(${duration}, ${idle})`);
+  return evaluate(`(${measure.toString()})(${duration}, ${idle}, ${dragDelay})`);
 });
 
 function at(values, share) {
@@ -29,11 +32,12 @@ for (const phase of [result.scroll, result.drag]) {
                         worst: at(gaps,1), over50: gaps.filter(gap => gap > 50).length});
 }
 console.log(JSON.stringify({...result, clickP50: at(result.click,.5), clickP95: at(result.click,.95)}));
+if (dragDelay && !result.picture.includes('UDP')) throw Error('Delayed drag needs a working UDP path');
 if (result.scroll.updates < 4 || result.drag.updates < 4 || result.click.some(delay => delay === null))
   throw Error('Fixture did not respond to the actions');
 
 // Runs inside the real browser client.
-async function measure(seconds, idleSeconds) {
+async function measure(seconds, idleSeconds, dragDelay) {
   const ws = socket, wait = ms => new Promise(done => setTimeout(done, ms));
   const move = (x,y) => moveTo(Math.round(x * POINTER_RANGE),Math.round(y * POINTER_RANGE));
   const reset = async () => { key(KEYS.Home,true); key(KEYS.Home,false); await wait(500); };
@@ -68,7 +72,14 @@ async function measure(seconds, idleSeconds) {
       sizes.add(canvas.width+'x'+canvas.height);
       refresh = requestAnimationFrame(observe);
     };
-    if (kind === 'drag') key(BUTTONS[0],true);
+    if (kind === 'drag') {
+      // Model a TCP stall just as a drag begins, leaving the UDP moves free to arrive first.
+      if (dragDelay) {
+        const send = ws.send.bind(ws);
+        ws.send = data => setTimeout(() => send(data), dragDelay);
+      }
+      key(BUTTONS[0],true);
+    }
     try {
       observe();
       const end = start + seconds * 1000;
@@ -90,6 +101,7 @@ async function measure(seconds, idleSeconds) {
     return {changes, elapsed: Math.round(performance.now()-start), inputs, draws, sizes:[...sizes]};
   }
   const scroll = await motion('scroll'), drag = await motion('drag');
+  if (dragDelay) { await wait(dragDelay); delete ws.send; }
   const idle = [];
   if (idleSeconds) {
     const start = performance.now();

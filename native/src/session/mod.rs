@@ -19,12 +19,13 @@ use crate::quic::Link;
 use crate::rate::{self, Controller, Reading};
 use crate::server::Host;
 use crate::tls::Connection;
-use crate::{screen, ws};
+use crate::{screen, typing, ws};
 
 mod datagrams;
 mod files;
 mod incoming;
 mod login;
+pub mod mcp;
 
 use datagrams::{Datagrams, Need};
 use files::{Saved, Sending, Upload};
@@ -61,18 +62,42 @@ struct FromClient {
     received: Mutex<Option<rate::Mark>>,
 }
 
+fn screens(layout: &screen::Layout, wanted: Option<&str>) -> Option<(Vec<String>, String)> {
+    let screens = layout.refresh().ok()?;
+    let shown = screen::choose(&screens, wanted)?;
+    Some((screens.iter().map(|s| s.name.clone()).collect(), shown.name.clone()))
+}
+
 /// Checks the client's login, then streams to it and injects its input until it leaves. On a host that answers
 /// the tailnet only, the `owner`'s own devices need no password and every other one needs it: without a
 /// password set, only the owner gets in.
-pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: bool) {
-    let login = ws::read(&mut &**connection)
+pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>) {
+    let login: Value = ws::read(&mut &**connection)
         .ok()
         .flatten()
         .and_then(|message| serde_json::from_slice(&message).ok())
         .unwrap_or_default();
+    if let Some(mode) = login["mcp"].as_str() {
+        if let Some(device) = owner
+            && host.files.load(Ordering::Relaxed)
+        {
+            connection.set_patience(SILENCE_LIMIT);
+            mcp::grant(connection, host, device, mode, login["screen"].as_str());
+        }
+        return;
+    }
+    let touch = login["touch"] == true;
+    let listing = login["listScreens"] == true;
     let login = Login::read(&login);
     let others_barred = host.tailnet_only && host.password.is_empty();
-    if !owner && (others_barred || !login::admitted(login.password.as_bytes(), &host.password)) {
+    if owner.is_none() && (others_barred || !login::admitted(login.password.as_bytes(), &host.password)) {
+        return;
+    }
+    // A display query must not wake the desktop, alter its layout or start capture.
+    if listing {
+        let list = screens(&host.screens, login.settings.screen.as_deref());
+        let _ =
+            connection.write(&ws::json(&json!(["displays", VirtualScreen::kind(), list, platform::shared_pointer()])));
         return;
     }
     connection.set_patience(SILENCE_LIMIT);
@@ -90,21 +115,20 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: bool) {
         settings.screen = Some(display.name().to_owned());
         settings.virtual_window = display.made_by_capture();
     }
-    // A client that draws the pointer itself must not get the desktop's in the picture as well; it shows
-    // again when the session ends, before the screens made for it go.
-    let _pointer = (!settings.cursor).then(platform::hide_pointer).flatten();
+    // In view-only sessions the host's pointer may move independently of this client.
+    if login.auto_cursor {
+        settings.cursor = !host.input.problems().is_empty();
+    }
+    let pointer = platform::pointer_mode(&mut settings.cursor);
     // The client is told which screens there are and which it is shown, and its pointer is placed on that one.
     let selected = settings.screen.clone();
     let outbox = Arc::new(Outbox::default());
     if let Some(screen) = &made {
         tell_scale(&outbox, screen);
     }
-    if let Ok(screens) = host.screens.refresh()
-        && let Some(shown) = screen::choose(&screens, selected.as_deref())
-    {
-        let names: Vec<&str> = screens.iter().map(|screen| screen.name.as_str()).collect();
-        outbox.push_json(&json!(["screens", names, shown.name]));
-    }
+    let fallback = login.device.is_some() && made.is_none();
+    outbox.push_json(&json!(["cursor", settings.cursor, pointer.is_some()]));
+    outbox.push_json(&json!(["display", VirtualScreen::kind(), fallback]));
     if let Some((version, automatic)) = &*host.newer.lock().unwrap() {
         outbox.push_json(&json!(["update", version, automatic]));
     }
@@ -139,10 +163,12 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: bool) {
             let (outbox, shared) = (outbox.clone(), shared.clone());
             move || {
                 let sink = Box::new({
-                    let (outbox, screens) = (outbox.clone(), shared.screens.clone());
+                    let (outbox, layout, wanted) = (outbox.clone(), shared.screens.clone(), settings.screen.clone());
                     move |output: Output| match output {
                         Output::ScreenSize(width, height) => {
-                            drop(screens.refresh());
+                            if let Some((names, shown)) = screens(&layout, wanted.as_deref()) {
+                                outbox.push_json(&json!(["screens", names, shown]));
+                            }
                             outbox.push_json(&json!(["size", width, height]));
                             true
                         }
@@ -214,7 +240,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: bool) {
     // The pointer's moves come over the connection and, where there is a link, over that as well. Each has its
     // count, and one that is not newer than the last made is left out: whichever way is quicker counts.
     let moved = Arc::new({
-        let (host, last) = (host.clone(), AtomicU32::new(0));
+        let (host, shared, last) = (host.clone(), shared.clone(), AtomicU32::new(0));
         move |count: u32, x: i32, y: i32| {
             // Keep the sequence check and injection together across the TCP and UDP receivers.
             let screens = host.screens.current.lock().unwrap();
@@ -222,6 +248,9 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: bool) {
                 let shown = screen::choose(&screens, selected.as_deref());
                 let (x, y) = shown.map_or((x, y), |screen| screen::place(screen, &screens, x, y));
                 host.input.move_to(x, y);
+                if touch {
+                    shared.touch_move.store(count, Ordering::Relaxed);
+                }
             }
         }
     });
@@ -275,6 +304,11 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: bool) {
                     held.remove(&code)
                 };
                 host.input.key(code, down);
+                if let Some(link) = &link
+                    && typing::button(code)
+                {
+                    link.button();
+                }
             }
             Some("text") => host.input.text(parts.get(1).and_then(Value::as_str).unwrap_or("")),
             Some("move") => moved(number(3) as u32, number(1) as i32, number(2) as i32),
@@ -328,6 +362,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: bool) {
                     sending.start(offered.lock().unwrap().clone(), outbox.clone(), room)
                 }
             },
+            Some("refresh") => shared.fresh.store(true, Ordering::Relaxed),
             Some("decode") => shared.decode_micros.store(number(1).clamp(0, u32::MAX.into()) as u32, Ordering::Relaxed),
             // Echoed, with the time the client put into it, so that it can tell the round trip. It also carries
             // the round trip measured last and how many bytes have arrived, which the bitrate is set by.
@@ -346,6 +381,8 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: bool) {
         }
     }
     shared.stop.store(true, Ordering::Relaxed);
+    #[cfg(target_os = "linux")]
+    drop(pointer);
     outbox.close();
     connection.close(); // frees the writer if it is stuck sending to a client that no longer listens
     for thread in threads {
@@ -358,7 +395,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: bool) {
         host.input.key(code, false);
     }
     if made.is_some() {
-        drop((_pointer, made));
+        drop(made);
         drop(host.screens.refresh());
     }
 }
@@ -408,9 +445,7 @@ fn send(
             }
             shared.fresh.store(true, Ordering::Relaxed);
         }
-        // Over UDP nothing holds the writer up as a full connection does. So video waits there while the link
-        // has not taken what it was given: the capture skips frames meanwhile, as it does over TCP, and the
-        // bitrate goes by that.
+        // Let capture skip frames while the network is behind. Control and sound still go through.
         let mut udp = datagrams.as_mut().filter(|_| by_udp); // the link, while video takes it
         let patient = Duration::from_millis(shared.patience.load(Ordering::Relaxed).into());
         let room = udp.as_mut().is_none_or(|udp| udp.has_room(Instant::now(), kbps, patient));
@@ -494,16 +529,17 @@ fn send(
         shared.kbps.store((video as f64 * share) as u32, Ordering::Relaxed);
         shared.climbing.store(verdict.climbing, Ordering::Relaxed);
         if let Some(udp) = &mut udp {
-            match udp.needs(now, reading.round_trip.unwrap_or_default()) {
+            let need = udp.needs(now, reading.round_trip.unwrap_or_default());
+            shared.confirmed.store(udp.confirmed().map_or(0, |frame| frame + 1), Ordering::Relaxed);
+            match need {
                 Some(Need::Keyframe) => shared.fresh.store(true, Ordering::Relaxed),
-                Some(Need::Recover) => shared.recover.store(true, Ordering::Relaxed),
+                Some(Need::Recover) => shared.recover.store(true, Ordering::Release),
                 None => {}
             }
-            shared.confirmed.store(udp.confirmed().map_or(0, |frame| frame + 1), Ordering::Relaxed);
         }
         patience = if verdict.probing { PROBE_LOOK } else { LOOK };
         if reported.elapsed() >= REPORT {
-            sound = (spoken as f64 * 8.0 / 1000.0 / reported.elapsed().as_secs_f64()) as u32;
+            sound = rate::kbps(spoken, reported.elapsed()) as u32;
             spoken = 0;
             let encode = shared.encode_micros.load(Ordering::Relaxed) as f64 / 1000.0;
             if frames > 0 {

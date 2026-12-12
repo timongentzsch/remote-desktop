@@ -67,7 +67,8 @@ const WRAPPING: u64 = 30;
 const TOKEN: usize = 16;
 const TOLD: usize = 8;
 const STATUS: u8 = 0;
-const MOVE: u8 = 1;
+const LEGACY_MOVE: u8 = 1;
+const FIRST_MOVE: u8 = LEGACY_MOVE + 1;
 pub const NOTHING: u32 = u32::MAX;
 
 /// What a session does with a move of the pointer that came over UDP: its count, x and y.
@@ -265,10 +266,9 @@ pub struct Link {
     room: AtomicU32,
     /// What the client last said: the last piece it could use, the first it is missing, and when it said so,
     /// in microseconds since the endpoint started.
-    used: AtomicU32,
-    missing: AtomicU32,
+    status: AtomicU64,
     heard: AtomicU64,
-    moved: Mutex<Option<Moved>>,
+    moved: Mutex<Option<(u8, Moved)>>,
     over: AtomicBool,
 }
 
@@ -304,21 +304,23 @@ impl Link {
     }
 
     /// Queues datagrams for the client. They leave paced by the bitrate given.
-    pub fn send(&self, datagrams: impl IntoIterator<Item = Vec<u8>>, kbps: u32) {
+    pub fn send(&self, datagrams: impl IntoIterator<Item = Vec<u8>>, kbps: u32) -> usize {
         self.kbps.store(kbps, Ordering::Relaxed);
         let mut waiting = self.waiting.lock().unwrap();
-        let mut size = self.queued.load(Ordering::Relaxed) as usize;
+        let mut bytes = 0;
         for datagram in datagrams {
-            size += datagram.len();
+            bytes += datagram.len();
             waiting.push_back(datagram);
         }
         // What the pace does not get out in time is not worth sending any more: the oldest goes.
+        let mut size = self.queued.load(Ordering::Relaxed) as usize + bytes;
         while size > WAITING {
             size -= waiting.pop_front().map_or(0, |datagram| datagram.len());
         }
         self.queued.store(size as u64, Ordering::Relaxed);
         drop(waiting);
         self.shared.waker.wake();
+        bytes
     }
 
     /// How what was sent has fared. `None` while no client is bound.
@@ -351,12 +353,21 @@ impl Link {
     }
 
     pub fn on_move(&self, moved: Moved) {
-        *self.moved.lock().unwrap() = Some(moved);
+        *self.moved.lock().unwrap() = Some((FIRST_MOVE, moved));
+    }
+
+    /// Only accept moves following this button transition once the reliable input has been injected.
+    /// A premature datagram still has its ordered copy on the WebSocket.
+    pub fn button(&self) {
+        if let Some((kind, _)) = &mut *self.moved.lock().unwrap() {
+            *kind = kind.checked_add(1).unwrap_or(FIRST_MOVE);
+        }
     }
 
     /// The last piece of video the client could use, and the first it is missing (`NOTHING` if none).
     pub fn status(&self) -> (u32, u32) {
-        (self.used.load(Ordering::Relaxed), self.missing.load(Ordering::Relaxed))
+        let status = self.status.load(Ordering::Relaxed);
+        ((status >> 32) as u32, status as u32)
     }
 
     /// The session is over: the client's connection is closed and the link forgotten.
@@ -414,8 +425,7 @@ impl Endpoint {
             kbps: 0.into(),
             counts: None.into(),
             room: u32::from(SMALLEST_DATAGRAM).into(),
-            used: NOTHING.into(),
-            missing: NOTHING.into(),
+            status: u64::MAX.into(),
             heard: 0.into(),
             moved: None.into(),
             over: false.into(),
@@ -451,19 +461,20 @@ impl Client {
             self.link = Some(link.clone());
         }
         let Some(link) = &self.link else { return };
-        let number = |at: usize| u32::from_be_bytes(rest[at..at + 4].try_into().unwrap());
-        match (*kind, rest.len()) {
-            (STATUS, TOLD) => {
-                link.used.store(number(0), Ordering::Relaxed);
-                link.missing.store(number(4), Ordering::Relaxed);
+        let Ok(bytes) = <[u8; TOLD]>::try_from(rest) else { return };
+        let value = u64::from_be_bytes(bytes);
+        match *kind {
+            STATUS => {
+                link.status.store(value, Ordering::Relaxed);
                 link.heard.store(shared.started.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
-            (MOVE, TOLD) => {
-                if let Some(moved) = &*link.moved.lock().unwrap() {
-                    moved(number(0), (number(4) >> 16) as u16, number(4) as u16);
+            kind => {
+                if let Some((expected, moved)) = &*link.moved.lock().unwrap()
+                    && (kind == LEGACY_MOVE || kind == *expected)
+                {
+                    moved((value >> 32) as u32, (value >> 16) as u16, value as u16);
                 }
             }
-            _ => {}
         }
     }
 
@@ -481,7 +492,7 @@ impl Client {
             return None; // what waits is for the connection that has the link
         }
         let link = self.link.as_ref()?;
-        let pace = (link.kbps.load(Ordering::Relaxed) as u64 * PACE * 125) as f64; // bytes a second
+        let pace = (crate::rate::bytes_per_second(link.kbps.load(Ordering::Relaxed)) * PACE) as f64; // bytes a second
         self.allowance = (self.allowance + pace * now.duration_since(self.paced).as_secs_f64()).min(BURST);
         self.paced = now;
         if let Some(room) = self.quic.datagrams().max_size() {
@@ -501,7 +512,12 @@ impl Client {
             if self.quic.datagrams().send(datagram, true).is_ok() {
                 self.counts.flight.fetch_add(next.len() as u64 + WRAPPING, Ordering::Relaxed);
             }
+            // Do not let QUIC pack a small update and its repair shard in the same UDP packet.
+            let small = next.len() * 2 <= link.room();
             waiting.pop_front();
+            if small && !waiting.is_empty() {
+                return Some(now);
+            }
         }
         None
     }

@@ -56,11 +56,25 @@
   .summary.warning, .warned :is(.amiss, .pill) { color: var(--warn); }
   /* Which version runs, and a newer one, in the corner of the login page. */
   .version { position: absolute; right: max(var(--edge), env(safe-area-inset-right)); bottom: max(var(--edge), env(safe-area-inset-bottom)); margin: 0; display: flex; gap: 12px; }
+  .connect:has(#agent[open]) .version { position: static; align-self: flex-end; }
   .version a { text-decoration: none; }
   .version a:hover { text-decoration: underline; }
   /* Before connecting, the panel has only its settings, under the login. */
   .connect .panel { flex: none; max-width: 360px; }
   .connect .panel > :is(.amiss, .notice, .stats, .delay, .actions) { display: none; }
+
+  #agent { border: 1px solid var(--line); }
+  #agent summary { padding: 10px var(--inset); cursor: pointer; }
+  #agent.active { border-color: var(--warn); }
+  #agent.active summary { color: var(--warn); }
+  #agent .setup { padding: 0 var(--inset) var(--inset); display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  #agent .setting { height: auto; padding: 0; }
+  #agent select { padding: 6px 0; margin: 0; text-decoration: underline; }
+  #agent button { border: 1px solid var(--text); background: var(--ground); height: var(--control); }
+  #agent code { font: inherit; overflow-wrap: anywhere; user-select: all; }
+  #agent button:disabled { opacity: .5; cursor: default; }
+  #agent-note { overflow-wrap: anywhere; }
+  #agent.active #agent-toggle { color: var(--warn); border-color: currentColor; }
 
   /* Session */
   canvas { display: none; width: 100%; height: 100%; object-fit: contain; background: var(--ground); cursor: var(--pointer, default); }
@@ -75,7 +89,7 @@
   .connected .connect { display: none; }
   .connected canvas { display: block; }
   .connected .overlay { display: flex; }
-  .remote-cursor canvas { cursor: none; }
+  .no-local-pointer canvas { cursor: none; }
 
   /* The pill waits below the bottom edge and slides in when asked for; it lingers a moment before leaving. */
   .pill { height: var(--control); padding: 0 var(--inset); display: flex; align-items: center; gap: 10px; border: 1px solid var(--text); background: var(--ground); translate: 0 calc(var(--away, 1) * (100% + 2 * var(--edge))); transition: translate .25s ease .4s; }
@@ -141,6 +155,11 @@
   .settings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: var(--line); border-bottom-color: var(--text); }
   .setting { min-width: 0; height: var(--control); padding: 0 var(--inset); display: flex; align-items: center; gap: 8px; background: var(--ground); color: var(--muted); white-space: nowrap; }
   .setting.wide { grid-column: 1 / -1; }
+  .display-info { margin: 0; padding: 8px var(--inset); }
+  #pointer-info { margin-top: 4px; }
+  #list-screens { border: 0; background: none; padding: 0; text-decoration: underline; }
+  .connect #screen { margin-right: 0; padding-right: 0; }
+  .connected #list-screens { display: none; }
   .setting input { margin-left: auto; }
   .setting select { appearance: none; flex: 1 1 0; min-width: 0; height: 100%; margin-right: calc(-1 * var(--inset)); padding: 0 var(--inset) 0 0; border: 0; background: var(--ground); color: var(--text); text-align: right; text-align-last: right; text-overflow: ellipsis; cursor: pointer; }
   /* A setting is marked as a whole, its name included, while its select has the focus or its list is open. */
@@ -186,8 +205,8 @@
   .touch.side .pill { max-width: calc(var(--side) - var(--control) - 2 * var(--inset) - 8px); }
   .touch.side #pill-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .touch .panel { touch-action: pan-y; max-height: calc(100vh - var(--below, 0px) - var(--pad, 0px) - var(--edge)); overflow-y: auto; }
-  .touch.connected:not(.remote-cursor) .point { display: block; }
-  .point { position: fixed; left: var(--point-x, 50%); top: var(--point-y, 50%); width: calc(var(--point-size, 12px) * 2 / 3); height: var(--point-size, 12px); background: 0 0 / 100% 100% no-repeat url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 21"><path d="M.5.9v17l4.500-4 3.500 6.600 3-1.600-3.500-6.400h5.500z" fill="white" stroke="black"/></svg>'); pointer-events: none; }
+  .touch.connected:not(.no-local-pointer) .point { display: block; }
+  .point { position: fixed; left: 0; top: 0; width: 16px; height: 24px; background: 0 0 / 100% 100% no-repeat url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 21"><path d="M.5.9v17l4.500-4 3.500 6.600 3-1.600-3.500-6.400h5.500z" fill="white" stroke="black"/></svg>'); pointer-events: none; }
   .touch.connected.keys .keybar { display: flex; }
   .keybar { position: fixed; left: 0; right: 0; bottom: var(--below, 0px); border-top: 1px solid var(--text); background: var(--ground); }
   .keybar button { flex: 1 1 0; min-width: 0; height: var(--key); padding: 0; border: 0; border-right: 1px solid var(--line); background: var(--ground); }
@@ -238,6 +257,31 @@
       <input id="password" name="password" type="password" autocomplete="current-password" autofocus required>
       <button class="primary">Connect</button>
     </div>
+    <details id="agent" hidden>
+      <summary>Connect a coding agent (MCP)</summary>
+      <div class="setup">
+        <label class="setting">Agent
+          <select id="agent-client">
+            <option value="claude">Claude Code</option>
+            <option value="codex">Codex</option>
+            <option value="opencode">OpenCode</option>
+            <option value="url">Other · HTTP URL</option>
+          </select>
+        </label>
+        <label class="setting">Access
+          <select id="agent-mode">
+            <option value="view" selected>View only</option>
+            <option value="control">View and control</option>
+          </select>
+        </label>
+        <span class="says">All apps on this Tailscale device get access. Screenshots can go to your AI provider. Control applies to the entire desktop.</span>
+        <button type="button" id="agent-toggle">Enable MCP</button>
+        <span class="says" id="agent-note" role="status"></span>
+        <span class="says" id="agent-hint"></span>
+        <code id="agent-command"></code>
+        <button type="button" id="agent-copy">Copy command</button>
+      </div>
+    </details>
     <label class="option">
       <input type="checkbox" name="fullscreen" checked>
       <span>Open in full screen <small>Sends system shortcuts to the remote computer. Hold Esc to leave.</small></span>
@@ -307,7 +351,7 @@
         </select>
       </label>
       <label class="setting">Size
-        <select name="size" title="Auto lowers resolution during coarse motion and restores detail when the screen is still. Host keeps the desktop's resolution. Client gives the host a screen of this window's size while connected: a virtual one on macOS, Hyprland, Sway, KDE and GNOME, the display's own mode on X11. On Windows it selects the closest supported resolution and display scale.">
+        <select name="size" title="Auto adapts video resolution. Host keeps the original resolution. Client requests a desktop sized to this window.">
           <option value="auto">Auto</option>
           <option value="host">Host</option>
           <option value="client">Client</option>
@@ -321,9 +365,10 @@
         </select>
       </label>
       <label class="setting">Pointer
-        <select name="cursor" title="Local draws the pointer here when the host can leave it out of the video. Remote shows it in the video.">
+        <select name="cursor" aria-describedby="pointer-info">
+          <option value="auto">Auto</option>
           <option value="no">Local</option>
-          <option value="yes">Remote</option>
+          <option value="yes">Streamed</option>
         </select>
       </label>
       <label class="setting">Sound
@@ -344,9 +389,15 @@
       <label class="setting" title="Keeps the frame rate, delay and bitrate in view. Otherwise they slide in when the pointer comes near.">Always shown
         <input type="checkbox" name="shown">
       </label>
-      <label class="setting wide" hidden>Screen
-        <select name="screen"></select>
-      </label>
+      <div class="setting wide" id="screens">
+        <label for="screen">Screen</label>
+        <select name="screen" id="screen"><option value="">First available</option></select>
+        <button type="button" id="list-screens">List screens</button>
+      </div>
+    </div>
+    <div class="display-info says" aria-live="polite">
+      <div id="display-info"></div>
+      <div id="pointer-info"></div>
     </div>
     <div class="actions">
       <button type="button" id="upload">Upload</button>
@@ -374,7 +425,7 @@ const SAVED = ['bitrate', 'patience', 'fps', 'size', 'chroma', 'cursor', 'sound'
 // and video goes in FLV, a header that begins with "F" and then tags of [type, size:3, time:3+1, stream:3,
 // data, size again:4]. Video's tag type is its kind.
 const PADDING = 0, POINTER = 7, SOUND = 8, VIDEO = 9, CLIPBOARD = 10, FILE = 11;
-const FLV_SIGNATURE = 0x46, FLV_HEADER = 13, TAG_HEAD = 11, TAG_TAIL = 4;
+const FLV_SIGNATURE = 0x46, FLV_HEADER = 13, TAG_HEAD = 11, TAG_TAIL = 4, VIDEO_HEAD = 5;
 // A video tag's codec, in its first byte's low four bits: H.264, or HEVC (stream/flv.rs).
 const AVC = 7, HEVC = 12;
 // Sound as audio.rs encodes it, and the range pointer positions are told in (screen.rs's POINTER_RANGE).
@@ -439,63 +490,63 @@ const unpacker = (() => {
   // BT.709, full range, as the host converts (convert.rs). Rows count from the top, the canvas's from the bottom.
   gl.attachShader(program, compiled(gl.FRAGMENT_SHADER, `#version 300 es
     precision highp float;
-    uniform sampler2D luma, chroma;  // R: W x 2H; RG: W/2 x H
+    uniform sampler2D luma, chroma, redChroma;
+    uniform bool planar;
     uniform ivec2 size;
     out vec4 colour;
     void main() {
       ivec2 at = ivec2(gl_FragCoord.x, float(size.y) - gl_FragCoord.y), block = at / 2, half_size = size / 2;
       vec2 uv;
-      if ((at.x & 1) == (at.y & 1))
-        uv = texelFetch(chroma, ivec2(block.x, block.y + (at.x & 1) * half_size.y), 0).rg;
-      else {
+      if ((at.x & 1) == (at.y & 1)) {
+        ivec2 pos = ivec2(block.x, block.y + (at.x & 1) * half_size.y);
+        uv = texelFetch(chroma, pos, 0).rg;
+        if (planar) uv.y = texelFetch(redChroma, pos, 0).r;
+      } else {
         int column = block.x + (at.y & 1) * half_size.x;
         uv = vec2(texelFetch(luma, ivec2(column, size.y + block.y), 0).r,
                   texelFetch(luma, ivec2(column, size.y + half_size.y + block.y), 0).r);
       }
-      float y = texelFetch(luma, at, 0).r, u = uv.x - 0.5, v = uv.y - 0.5;
+      const float neutral = 128.0 / 255.0;
+      float y = texelFetch(luma, at, 0).r, u = uv.x - neutral, v = uv.y - neutral;
       colour = vec4(y + 1.5748 * v, y - 0.1873 * u - 0.4681 * v, y + 1.8556 * u, 1.0);
     }`));
   gl.linkProgram(program);
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
   gl.useProgram(program);
-  const textures = ['luma', 'chroma'].map((name, unit) => {
+  const planar = gl.getUniformLocation(program, 'planar');
+  ['luma', 'chroma', 'redChroma'].forEach((name, unit) => {
     const texture = gl.createTexture();
     gl.activeTexture(gl.TEXTURE0 + unit);
     gl.bindTexture(gl.TEXTURE_2D, texture);
     for (const parameter of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, parameter, gl.NEAREST);
     gl.uniform1i(gl.getUniformLocation(program, name), unit);
-    return texture;
+    // NV12 leaves the third sampler unused, but WebGL still requires a complete texture.
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, null);
   });
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-  let planes = new Uint8Array(0);
+  let planes = new Uint8Array(0), planeCount = 0;
   return async (frame, draw) => {
     const started = performance.now(), [width, height] = [frame.displayWidth, frame.displayHeight / 2];
-    // Planes as the decoder holds them: NV12 (UV interleaved), or I420 interleaved here.
-    if (planes.length < frame.allocationSize()) planes = new Uint8Array(frame.allocationSize());
+    // Planes as the decoder holds them: NV12 (UV interleaved) or I420 (U and V separate).
+    const size = frame.allocationSize();
+    if (planes.length < size) planes = new Uint8Array(size);
     const layout = await frame.copyTo(planes).finally(() => frame.close());
-    if (surface.width !== width || surface.height !== height) {
+    const resize = surface.width !== width || surface.height !== height || planeCount !== layout.length;
+    if (resize) {
+      planeCount = layout.length;
       [surface.width, surface.height] = [width, height];
       gl.viewport(0, 0, width, height);
       gl.uniform2i(gl.getUniformLocation(program, 'size'), width, height);
     }
-    const upload = (unit, format, inner, columns, rows, bytes, stride) => {
+    gl.uniform1i(planar, layout.length === 3);
+    layout.forEach(({ offset, stride }, unit) => {
+      const pair = unit === 1 && layout.length === 2;
       gl.activeTexture(gl.TEXTURE0 + unit);
-      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, stride);
-      gl.texImage2D(gl.TEXTURE_2D, 0, inner, columns, rows, 0, format, gl.UNSIGNED_BYTE, bytes);
-    };
-    upload(0, gl.RED, gl.R8, width, 2 * height, planes.subarray(layout[0].offset), layout[0].stride);
-    if (layout.length === 2) {
-      upload(1, gl.RG, gl.RG8, width / 2, height, planes.subarray(layout[1].offset), layout[1].stride / 2);
-    } else {
-      const [u, v] = layout.slice(1), interleaved = new Uint8Array(width * height);
-      for (let row = 0; row < height; row++) {
-        for (let column = 0; column < width / 2; column++) {
-          interleaved[row * width + 2 * column] = planes[u.offset + row * u.stride + column];
-          interleaved[row * width + 2 * column + 1] = planes[v.offset + row * v.stride + column];
-        }
-      }
-      upload(1, gl.RG, gl.RG8, width / 2, height, interleaved, width / 2);
-    }
+      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, pair ? stride / 2 : stride);
+      const w = unit ? width / 2 : width, h = unit ? height : 2 * height, format = pair ? gl.RG : gl.RED;
+      if (resize) gl.texImage2D(gl.TEXTURE_2D, 0, pair ? gl.RG8 : gl.R8, w, h, 0, format, gl.UNSIGNED_BYTE, planes, offset);
+      else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, format, gl.UNSIGNED_BYTE, planes, offset);
+    });
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     draw(surface, width, height);
     return performance.now() - started;
@@ -503,46 +554,68 @@ const unpacker = (() => {
 })();
 
 // Decodes the stream and draws it. `failed` is called if the decoder gives up, saying whether on HEVC.
+const DECODE_BACKLOG = 8, DECODE_LIMIT = 150, JITTER_SAMPLES = 8;
 function videoPlayer(failed) {
-  let frames = 0, decodeTime = 0, codec = AVC, stacked = false;
+  let frames = 0, decoded = 0, decodeTime = 0, codec = AVC, stacked = false;
   const submitted = [];  // when each frame still inside the decoder was handed to it
-  const draw = (picture, width, height) => {
+  const draw = (move, picture, width, height) => {
     if (canvas.width !== width || canvas.height !== height) {
-      if (at) {
-        at.x *= width / canvas.width;
-        at.y *= height / canvas.height;
-      }
       canvas.width = width;
       canvas.height = height;
       place();  // where it is shown and its pointer's size follow the picture's
     }
     context.drawImage(picture, 0, 0);
+    if (drag.size) followDrag(move);
+    frames++;
   };
-  // A stacked picture is put together while the next is decoded: one is waiting at most, the newest.
-  let unpacking = null, waiting = null;
-  const unpack = frame => {
-    waiting?.close();
-    waiting = frame;
-    if (unpacking) return;
-    unpacking = (async () => {
+  // Present at most one frame per refresh during motion. Keep one in reserve for jitter, but never
+  // replay a backlog. A first update after idle goes straight to the canvas for click response.
+  const pending = [], interval = 1000 / settings.fps.value;
+  let previous, jitter = 0, refresh;
+  let presenting = false, generation = 0, last = -Infinity;
+  const drop = () => pending.shift().frame.close();
+  function discard() {
+    clearInterval(refresh);
+    generation++;
+    while (pending.length) drop();
+    submitted.length = 0;
+    decoded = decodeTime = 0;
+    previous = undefined;
+    jitter = 0;
+    last = -Infinity;
+  }
+  const decoder = new VideoDecoder({
+    async output(frame) {
+      const arrived = performance.now();
+      decoded++;
+      const { time, move } = submitted.shift();
+      decodeTime += arrived - time;
+      // Variation in transit time, independent of the host's clock and capture cadence.
+      const transit = arrived - frame.timestamp / 1000;
+      if (previous !== undefined) jitter += (Math.min(interval, Math.abs(transit - previous)) - jitter) / JITTER_SAMPLES;
+      previous = transit;
+      // Stacked pictures already overlap unpacking with decoding. Only the newest needs unpacking.
+      if (pending.length >= (stacked ? 1 : 2)) drop();
+      pending.push({ frame, arrived, move });
+      if (presenting) return;
+      presenting = true;
       try {
-        while (waiting) {
-          const next = waiting;
-          waiting = null;
-          decodeTime += await unpacker(next, draw);
+        while (pending.length) {
+          if (!stacked && pending[0].arrived - last < 2 * interval) await new Promise(requestAnimationFrame);
+          if (!pending.length) break;  // reconfigured or closed
+          if (pending.length > 1 && performance.now() - pending[0].arrived > interval + Math.max(interval / 3, jitter)) drop();
+          const next = pending.shift(), current = generation;
+          last = next.arrived;
+          if (stacked && unpacker) {
+            decodeTime += await unpacker(next.frame, (...args) => current === generation && draw(next.move, ...args));
+          } else {
+            draw(next.move, next.frame, next.frame.displayWidth, next.frame.displayHeight);
+            next.frame.close();
+          }
         }
       } finally {
-        unpacking = null;  // a picture that could not be unpacked is skipped, not the ones after it
+        presenting = false;
       }
-    })();
-  };
-  const decoder = new VideoDecoder({
-    output(frame) {
-      decodeTime += performance.now() - submitted.shift();
-      frames++;
-      if (stacked && unpacker) return unpack(frame);
-      draw(frame, frame.displayWidth, frame.displayHeight);
-      frame.close();
     },
     error: () => failed(codec === HEVC),
   });
@@ -554,7 +627,9 @@ function videoPlayer(failed) {
         const size = stream[at + 1] << 16 | stream[at + 2] << 8 | stream[at + 3];
         const data = stream.subarray(at + TAG_HEAD, at + TAG_HEAD + size);
         if (stream[at] === VIDEO && data[1] === 0) {         // the decoder configuration: avcC or hvcC
-          const record = data.slice(5);
+          discard();
+          if (decoder.state === 'configured') decoder.reset();
+          const record = data.subarray(VIDEO_HEAD);
           codec = data[0] & 0x0F;
           // Where a frame's tag has its composition offset, a configuration's says whether pictures are stacked.
           stacked = data[2] === 1;
@@ -562,11 +637,24 @@ function videoPlayer(failed) {
           const avc = () => 'avc1.' + [...record.subarray(1, 4)].map(byte => byte.toString(16).padStart(2, '0')).join('');
           decoder.configure({ codec: codec === HEVC ? hevcCodec(record) : avc(), description: record, optimizeForLatency: true });
         } else if (stream[at] === VIDEO) {
-          submitted.push(performance.now());
+          const now = performance.now();
+          // Delta frames depend on earlier frames. Restart at a fresh configuration after sustained
+          // decoder overload instead of skipping arbitrary reference frames or draining stale work.
+          if (decoder.state !== 'configured') return;
+          if (submitted.length >= DECODE_BACKLOG && now - submitted[0].time > DECODE_LIMIT) {
+            discard();
+            decoder.reset();
+            send('refresh');
+            refresh = setInterval(() => send('refresh'), RECONNECT);
+            return;
+          }
+          // A touch session carries the last injected move in the tag's three stream ID bytes.
+          const move = stream[at + 8] << 16 | stream[at + 9] << 8 | stream[at + 10];
+          submitted.push({ time: now, move });
           decoder.decode(new EncodedVideoChunk({
             type: data[0] >> 4 === 1 ? 'key' : 'delta',
             timestamp: (stream[at + 7] * 0x1000000 + (stream[at + 4] << 16 | stream[at + 5] << 8 | stream[at + 6])) * 1000,
-            data: data.subarray(5),
+            data: data.subarray(VIDEO_HEAD),
           }));
         }
         at += TAG_HEAD + size + TAG_TAIL;
@@ -574,13 +662,12 @@ function videoPlayer(failed) {
     },
     // How many frames were drawn since the last call, and how long decoding one took on average, in ms.
     measure() {
-      const measured = { frames, decode: decodeTime / (frames || 1) };
-      frames = decodeTime = 0;
+      const measured = { frames, decode: decodeTime / (decoded || 1) };
+      frames = decoded = decodeTime = 0;
       return measured;
     },
     close() {
-      waiting?.close();
-      waiting = null;
+      discard();
       if (decoder.state !== 'closed') decoder.close();
     },
   };
@@ -593,25 +680,30 @@ function videoPlayer(failed) {
 // and adds m spares to each block (see fec.rs in the host); any k of a block's k + m datagrams give it back.
 // A datagram is: 9, the piece's number (4 bytes), its length (3), how many of the piece's shards come before
 // this block (2), k, m, which of the block's k + m this is, then the shard.
-const HEAD = 13, NOTHING = 0xFFFFFFFF;
+const HEAD = 13, MASK24 = 0xFFFFFF, NOTHING = 0xFFFFFFFF, DATAGRAM_BACKLOG = 4096;
 // Datagrams to the host, as quic.rs reads them: the token, a kind, and 8 bytes for what that kind tells.
-const TOKEN_LENGTH = 16, STATUS_KIND = 0, MOVE_KIND = 1, DATAGRAM_LENGTH = TOKEN_LENGTH + 1 + 8;
+const TOKEN_LENGTH = 16, STATUS_KIND = 0, FIRST_MOVE = 2, DATAGRAM_LENGTH = TOKEN_LENGTH + 1 + 8;
+
+// Kind 1 is the original unsequenced move. Change the kind on each button event so a UDP move
+// cannot overtake a press or release still on the WebSocket. See Link::button in quic.rs.
+let moveKind = FIRST_MOVE;
 
 // The spares are sums of the shards, each times a factor, calculated byte by byte in the field of 256 elements,
-// where adding is exclusive or and multiplying goes by logarithms.
-const POWER = new Uint8Array(510), LOGARITHM = new Uint8Array(256);
-for (let exponent = 0, value = 1; exponent < 510; exponent++) {
-  POWER[exponent] = value;
-  if (exponent < 255) LOGARITHM[value] = exponent;
-  value <<= 1;
-  if (value > 255) value ^= 0x11D;
-}
-const times = (a, b) => a && b ? POWER[LOGARITHM[a] + LOGARITHM[b]] : 0;
-const inverse = a => POWER[255 - LOGARITHM[a]];
-const factor = (spare, shard) => inverse(shard ^ (255 - spare));
-function add(to, from, by) {  // adds `by` times `from` to `to`
-  const shift = LOGARITHM[by];
-  if (by) for (let i = 0; i < to.length; i++) if (from[i]) to[i] ^= POWER[LOGARITHM[from[i]] + shift];
+// where adding is exclusive or. Build each product from the one at half its column, as in fec.rs.
+const FIELD_SIZE = 256, POLYNOMIAL = 0x11D;
+const products = Array.from({ length: FIELD_SIZE }, (_, a) => {
+  const row = new Uint8Array(FIELD_SIZE);
+  for (let b = 1; b < FIELD_SIZE; b++) {
+    const twice = row[b >> 1] << 1;
+    row[b] = twice ^ (twice >= FIELD_SIZE ? POLYNOMIAL : 0) ^ (b & 1 ? a : 0);
+  }
+  return row;
+});
+const inverses = products.map(row => row.indexOf(1));
+const factor = (spare, shard) => inverses[shard ^ (FIELD_SIZE - 1 - spare)];
+function add(to, from, by) {
+  const table = products[by];
+  for (let i = 0; i < to.length; i++) to[i] ^= table[from[i]];
 }
 
 // Fills in the shards missing among a block's first k, given at least k of all its datagrams. Each spare, less
@@ -620,20 +712,20 @@ function add(to, from, by) {  // adds `by` times `from` to `to`
 function rebuild(shards, k) {
   const missing = [], spares = [];
   for (let index = 0; index < k; index++) if (!shards[index]) missing.push(index);
-  for (let index = k; index < shards.length && spares.length < missing.length; index++) if (shards[index]) spares.push(index - k);
+  if (!missing.length) return;
+  for (let index = k; index < shards.length; index++) if (shards[index]) spares.push(index - k);
   const sums = spares.map(spare => {
-    const sum = shards[k + spare].slice();
+    const sum = shards[k + spare];
     for (let index = 0; index < k; index++) if (shards[index]) add(sum, shards[index], factor(spare, index));
     return sum;
   });
   const factors = spares.map(spare => Uint8Array.from(missing, index => factor(spare, index)));
   for (let column = 0; column < missing.length; column++) {
-    const pivot = factors.findIndex((row, at) => at >= column && row[column]);
-    [factors[column], factors[pivot]] = [factors[pivot], factors[column]];
-    [sums[column], sums[pivot]] = [sums[pivot], sums[column]];
-    const scale = inverse(factors[column][column]);
-    factors[column] = factors[column].map(value => times(value, scale));
-    sums[column] = sums[column].map(value => times(value, scale));
+    // Every square submatrix of this Cauchy matrix is invertible, including each leading minor.
+    const scale = products[inverses[factors[column][column]]];
+    for (const row of [factors[column], sums[column]]) {
+      for (let i = 0; i < row.length; i++) row[i] = scale[row[i]];
+    }
     for (let row = 0; row < missing.length; row++) {
       const by = factors[row][column];
       if (row === column || !by) continue;
@@ -645,26 +737,26 @@ function rebuild(shards, k) {
 }
 
 // Whether a piece of the stream says how to decode what follows, which is where a decoder can begin.
-const begins = piece => piece[0] === VIDEO && piece[12] === 0;
+const begins = piece => piece[0] === VIDEO && piece[TAG_HEAD + 1] === 0;
 // The piece after which a frame goes on that leaves out the frames since, in the data tag before it
 // (stream/flv.rs); null for any other piece.
 const DATA = 18;
 const after = piece => piece[0] === DATA ? new DataView(piece.buffer, piece.byteOffset).getUint32(TAG_HEAD) : null;
 
-// Puts pieces back together from their datagrams and hands them to `use` in order. When a piece cannot be had,
-// those after it are of no use either: `ask` is called for the host to be told, which then sends a frame to
-// go on with, and the stream goes on from the next piece that says how to decode, or that goes on after a
-// piece that was used since the decoder last began. A piece counts as lost when one after it is under way and
-// it is still not whole GRACE ms later.
-const GRACE = 8, MOST_OPEN = 512;
+// Deliver in order. After a gap resume only at a configuration or a reference we still have.
+// Allow more reordering on paths where later pieces routinely overtake earlier ones.
+const MIN_GRACE = 4, MAX_GRACE = 16, GRACE_DECAY = .98, MOST_OPEN = 512;
 function pieceJoiner(use, ask) {
   const open = new Map();  // by number: the pieces under way and those whole but not yet due
   let due = null;          // the number of the piece to hand on next; null until the stream has begun
   let from = 0;            // pieces before this one are from a way the video has left since
-  let used = NOTHING, missing = NOTHING, timer = 0;
+  let used = NOTHING, missing = NOTHING, timer = 0, grace = MIN_GRACE;
   let base = null, skipped = [];  // where the decoder last began, and the stretches of pieces passed over since
   const has = number => number >= base && number <= used && !skipped.some(([first, end]) => number >= first && number < end);
   const starts = bytes => begins(bytes) || (missing !== NOTHING && base !== null && after(bytes) !== null && has(after(bytes)));
+  function watchGap() {
+    if (!timer && due !== null && missing === NOTHING) timer = setTimeout(lose, grace);
+  }
   function lose() {
     [timer, missing] = [0, due];
     ask();
@@ -672,33 +764,47 @@ function pieceJoiner(use, ask) {
   }
   function advance() {
     if (due === null || missing !== NOTHING) {
-      const whole = [...open].filter(([, piece]) => piece.bytes);
-      const start = whole.filter(([, piece]) => starts(piece.bytes)).map(([number]) => number).sort((a, b) => a - b)[0];
-      if (start === undefined) return whole.forEach(([number]) => open.delete(number));
+      let start = Infinity;
+      for (const [number, piece] of open) {
+        if (piece.bytes && starts(piece.bytes)) start = Math.min(start, number);
+      }
+      if (!Number.isFinite(start)) {
+        for (const [number, piece] of open) if (piece.bytes) open.delete(number);
+        return;
+      }
       if (begins(open.get(start).bytes)) [base, skipped] = [start, []];
       else if (skipped.push([missing, start]) > MOST_OPEN) skipped.shift();  // the host names none that old
       [due, missing] = [start, NOTHING];
+      for (const number of open.keys()) if (number < due) open.delete(number);
     }
+    // A later piece finishing must never postpone the deadline for the same hole.
+    if (!open.get(due)?.bytes) return;
     for (let piece; (piece = open.get(due))?.bytes; due++) {
       open.delete(due);
       used = due;
       use(piece.bytes);
     }
-    for (const number of open.keys()) if (number < due) open.delete(number);
+    grace = timer ? Math.min(MAX_GRACE, grace * 2) : Math.max(MIN_GRACE, grace * GRACE_DECAY);
     clearTimeout(timer);
-    timer = [...open.keys()].some(number => number > due) ? setTimeout(lose, GRACE) : 0;
+    timer = 0;
+    if (open.size > (open.has(due) ? 1 : 0)) watchGap();
   }
   return {
     take(datagram) {
       const view = new DataView(datagram.buffer, datagram.byteOffset);
-      const number = view.getUint32(1), length = view.getUint32(4) & 0xFFFFFF, base = view.getUint16(8);
+      const number = view.getUint32(1), length = view.getUint32(4) & MASK24, base = view.getUint16(8);
       const k = datagram[10], index = datagram[12], size = datagram.length - HEAD;
       if (number < from || number < (missing !== NOTHING ? missing : due ?? 0)) return;
       if (open.size > MOST_OPEN) open.clear();
+      if (number > due) watchGap();
       let piece = open.get(number);
+      if (piece?.bytes) return;
+      // A small update fits in the original datagram. Keep its view until the decoder takes it.
+      if (index === 0 && size === length) {
+        open.set(number, { bytes: datagram.subarray(HEAD) });
+        return advance();
+      }
       if (!piece) open.set(number, piece = { blocks: new Map(), shards: 0, data: new Uint8Array(Math.max(1, Math.ceil(length / size)) * size) });
-      if (due !== null && missing === NOTHING && number > due && !timer) timer = setTimeout(lose, GRACE);
-      if (piece.bytes) return;
       let block = piece.blocks.get(base);
       if (!block) piece.blocks.set(base, block = { shards: [], have: 0 });
       if (!block.shards || block.shards[index]) return;
@@ -716,7 +822,7 @@ function pieceJoiner(use, ask) {
     restart(number) {
       clearTimeout(timer);
       open.clear();
-      [from, due, missing, timer] = [number, null, NOTHING, 0];
+      [from, due, missing, timer, grace] = [number, null, NOTHING, 0, MIN_GRACE];
     },
     // The last piece handed on and the first that is missing, as the host wants to know them.
     status: () => [used, missing],
@@ -732,13 +838,14 @@ const AGAIN = 3000;
 function datagramPath(port, fingerprint, token, take, failed) {
   if (!window.WebTransport) return null;
   const bytes = hex => Uint8Array.from(hex.match(/../g), pair => parseInt(pair, 16));
+  const identity = bytes(token);
   let transport, writer, closed = false, timer = 0;
   (async () => {
     try {
       const pinned = { serverCertificateHashes: [{ algorithm: 'sha-256', value: bytes(fingerprint) }] };
       transport = new WebTransport(`https://${location.hostname}:${port}/`, pinned);
       await transport.ready;
-      transport.datagrams.incomingHighWaterMark = 4096;  // a frame's datagrams arrive together, and none is to be dropped
+      transport.datagrams.incomingHighWaterMark = DATAGRAM_BACKLOG;  // a frame's datagrams arrive together, and none is to be dropped
       writer = transport.datagrams.writable.getWriter();
       for (const reader = transport.datagrams.readable.getReader(); ;) {
         const { value, done } = await reader.read();
@@ -753,7 +860,7 @@ function datagramPath(port, fingerprint, token, take, failed) {
   // `fill` writes the rest.
   const write = (kind, fill) => {
     const message = new Uint8Array(DATAGRAM_LENGTH);
-    message.set(bytes(token));
+    message.set(identity);
     message[TOKEN_LENGTH] = kind;
     fill(new DataView(message.buffer, TOKEN_LENGTH + 1));
     writer?.write(message).catch(() => {});
@@ -762,7 +869,7 @@ function datagramPath(port, fingerprint, token, take, failed) {
     // How the video fares: the last piece used and the first missing.
     say: (used, missing) => write(STATUS_KIND, view => { view.setUint32(0, used); view.setUint32(4, missing); }),
     // Where the pointer goes: the count of this move, then x and y.
-    move: (count, x, y) => write(MOVE_KIND, view => { view.setUint32(0, count); view.setUint16(4, x); view.setUint16(6, y); }),
+    move: (count, x, y) => write(moveKind, view => { view.setUint32(0, count); view.setUint16(4, x); view.setUint16(6, y); }),
     close() {
       closed = true;
       clearTimeout(timer);
@@ -854,11 +961,13 @@ function setConnected(on, problem = '', warning = false) {
     peeking = setTimeout(() => showPill(peeking = 0), PEEK);
     showPill();
   } else {
+    displayFallback = false;
     document.body.classList.remove('slow', 'waiting');
     showPanel(false);
     login.after(settings);
     settings.hidden = false;
   }
+  showDisplay();
   $('summary').textContent = problem;
   $('summary').classList.toggle('problem', !!problem);
   $('summary').classList.toggle('warning', warning);
@@ -1149,7 +1258,7 @@ let retryUntil = 0, leaving = false;
 // so), and why it does not show its screen (`ended`, until it shows it again). Both stand at the menu's top.
 let problems = [], ended = '';
 function showProblems() {
-  const said = [...problems, ended, failed].filter(Boolean);
+  const said = [...problems, ended, failed, displayWarning].filter(Boolean);
   $('amiss').textContent = said.join('\n');
   $('amiss').hidden = !said.length;
   document.body.classList.toggle('warned', said.length > 0);
@@ -1158,42 +1267,88 @@ function showProblems() {
 const PING = 100;  // ms between pings
 const STATUS = 50;  // ms between words to the host on how video over UDP fares
 
-// The remote pointer's shape, which the pointer over the picture takes on where the host tells it: 16-bit width,
-// height and place of its tip, then rows of red, green, blue and alpha. It is drawn as large as the picture's
-// pixels are shown here. Browsers take no pointer larger than BIGGEST CSS pixels; the arrow stands in then.
-const BIGGEST = 128;
-let shape = null, sourceSize = canvas;  // until the host tells the screen's size
+let sourceSize = canvas;
 const pictureScale = (width, height, source = canvas) => Math.min(width / source.width, height / source.height);
-function showPointer() {
-  const { width, height } = canvas.getBoundingClientRect();
-  const scale = pictureScale(width, height, sourceSize), sharpness = devicePixelRatio;
-  const fits = shape && (TOUCH || Math.max(shape.width, shape.height) * scale <= BIGGEST);
-  if (!fits) return TOUCH ? $('point').removeAttribute('style') : canvas.style.removeProperty('--pointer');
-  const drawn = new OffscreenCanvas(shape.width, shape.height), sized = document.createElement('canvas');
-  drawn.getContext('2d').putImageData(shape.image, 0, 0);
-  sized.width = Math.max(1, Math.round(shape.width * scale * sharpness));
-  sized.height = Math.max(1, Math.round(shape.height * scale * sharpness));
-  sized.getContext('2d').drawImage(drawn, 0, 0, sized.width, sized.height);
-  const tip = [shape.x, shape.y].map(place => Math.round(place * scale));
-  // On a phone the pointer is an element of its own in the middle of the picture, with its tip there.
-  if (TOUCH) return Object.assign($('point').style, {
-    width: `${shape.width * scale}px`, height: `${shape.height * scale}px`,
-    backgroundImage: `url(${sized.toDataURL()})`, translate: `${-tip[0]}px ${-tip[1]}px`,
-  });
-  canvas.style.setProperty('--pointer', `image-set(url(${sized.toDataURL()}) ${sharpness}x) ${tip.join(' ')}, default`);
-}
 
-// On a phone the picture is placed so that the remote pointer, `at` in the picture's pixels, is in the middle of
+// The host decides who draws the pointer. A temporarily hidden shape never changes that decision.
+const pointer = (() => {
+  const MIN_SIDE = 20, MAX_SIDE = 64, MAX_BITMAP = 128, HEADER = 9;
+  const point = $('point'), info = $('pointer-info'), sprite = document.createElement('canvas');
+  const image = document.createElement('canvas');
+  let streamed, shape, hidden, shared;
+  function describe(global = shared) {
+    shared = global;
+    const local = 'Local · Moves immediately. Uses the host shape when available.';
+    const video = 'Streamed · Shows the host pointer with the video.';
+    const preferred = settings.cursor.value;
+    const auto = 'Auto uses Local for control and Streamed for view-only sessions.';
+    const choice = preferred === 'auto' ? auto : preferred === 'yes' ? video : local;
+    const active = streamed ? video : local;
+    const note = shared ? ' Hyprland shares one mode across viewers. Local hides the desktop pointer.' : '';
+    info.textContent = (connected() ? active : choice) + note;
+  }
+  function resize() {
+    if (!shape || hidden || streamed) return;
+    const { width, height, x, y } = shape;
+    const rect = canvas.getBoundingClientRect(), side = Math.max(width, height);
+    const scale = Math.min(MAX_SIDE / side, Math.max(MIN_SIDE / side, pictureScale(rect.width, rect.height, sourceSize)));
+    const tip = [x, y].map(n => Math.round(n * scale));
+    if (TOUCH) {
+      Object.assign(point.style, { width: width * scale + 'px', height: height * scale + 'px',
+        translate: `-${tip[0]}px -${tip[1]}px` });
+      return;
+    }
+    // Keep the native CSS cursor, even on high-DPI displays. Rebuild only when its bitmap changes size.
+    const density = Math.min(devicePixelRatio, MAX_BITMAP / (side * scale));
+    const w = Math.max(1, Math.round(width * scale * density)), h = Math.max(1, Math.round(height * scale * density));
+    if (!shape.url || sprite.width !== w || sprite.height !== h) {
+      sprite.width = w;
+      sprite.height = h;
+      sprite.getContext('2d').drawImage(image, 0, 0, w, h);
+      shape.url = sprite.toDataURL();
+    }
+    canvas.style.setProperty('--pointer', `image-set(url(${shape.url}) ${density}x) ${tip.join(' ')}, default`);
+  }
+  function reset(inVideo = false, global = shared) {
+    streamed = inVideo;
+    shape = null;
+    hidden = false;
+    canvas.style.removeProperty('--pointer');
+    point.removeAttribute('style');
+    if (viewport) pan();
+    document.body.classList.toggle('no-local-pointer', streamed);
+    describe(global);
+  }
+  function update(data) {
+    if (streamed || data.byteLength < HEADER) return;
+    const view = new DataView(data), [width, height, x, y] = [1, 3, 5, 7].map(at => view.getUint16(at));
+    if (data.byteLength !== HEADER + width * height * 4) return;
+    hidden = !width || !height;
+    document.body.classList.toggle('no-local-pointer', hidden);
+    if (hidden) return;
+    if (image.width !== width) image.width = width;
+    if (image.height !== height) image.height = height;
+    image.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(data, HEADER), width, height), 0, 0);
+    shape = { width, height, x: Math.min(x, width - 1), y: Math.min(y, height - 1) };
+    if (TOUCH) point.style.backgroundImage = `url(${image.toDataURL()})`;
+    resize();
+  }
+  return { reset, update, resize, describe, get local() { return !streamed; } };
+})();
+
+// On a phone the picture is placed so that the remote pointer is in the middle of
 // what is seen of it: the part of the window that the phone's keyboard, the key bar and the trackpad leave. The
 // trackpad is below the picture, or beside it in a window wider than tall: a column of what the picture leaves of
 // the width at the window's full height, at least SIDE_LEAST px wide. Where the phone's keyboard leaves less than
 // CRAMPED px above the key bar, there is no trackpad. At `zoom` 1 the whole picture fits there, in the middle of
 // what it does not fill. Zoomed in, the picture stays where it is near its edges and the pointer leaves the
 // middle instead, so that nothing beside it is seen.
-const ARROW = 24;  // a desktop pointer's height in its pixels
 const SIDE_LEAST = 260, CRAMPED = 120;
-let at = null, zoom = 1;
-function place(resizePointer = true) {
+// Keep both positions normalised so a change of stream resolution cannot move the grab point.
+const CENTRE = { x: .5, y: .5 };
+let aim = CENTRE, shownAt = aim, zoom = 1, positioned = false;
+let viewport;
+function place() {
   if (TOUCH) {
     const seen = visualViewport, root = document.documentElement.style, keybar = $('keybar').offsetHeight;
     root.setProperty('--below', `${Math.max(innerHeight - seen.height - seen.offsetTop, 0)}px`);
@@ -1205,25 +1360,24 @@ function place(resizePointer = true) {
     const width = side ? innerWidth - column : innerWidth;
     const under = side || cramped ? keybar : $('pad').offsetHeight + keybar, height = Math.max(seen.height - under, 1);
     const scale = pictureScale(width, height) * zoom;
-    at ??= { x: canvas.width / 2, y: canvas.height / 2 };  // until it is moved: the middle
-    // Where the picture begins along one side of the window, of which `room` is seen from `start` on.
-    const begin = (start, room, at, size) =>
-      size <= room ? start + (room - size) / 2 : Math.min(start, Math.max(start + room - size, start + room / 2 - at));
-    const x = begin(0, width, at.x * scale, canvas.width * scale);
-    const y = begin(seen.offsetTop, height, at.y * scale, canvas.height * scale);
-    canvas.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
+    viewport = { width, height, top: seen.offsetTop, scale, w: canvas.width * scale, h: canvas.height * scale };
     // What the menu leaves free: below the pill in the trackpad's top row; in the column, the pill's row and the
     // key bar.
     const row = $('keys').offsetHeight + 2 * parseFloat(getComputedStyle($('pad')).paddingTop);
     root.setProperty('--pad', `${side ? keybar + row : under}px`);
-    root.setProperty('--point-x', `${x + at.x * scale}px`);
-    root.setProperty('--point-y', `${y + at.y * scale}px`);
-    // The arrow that stands in for a pointer whose shape the host does not tell is part of the picture: as
-    // large as a desktop's is in the host's pixels, shown as large as those are here.
-    root.setProperty('--point-size', `${ARROW * pictureScale(width, height, sourceSize) * zoom}px`);
     $('fit').hidden = zoom === 1;
+    pan();
   }
-  if (resizePointer) showPointer();
+  pointer.resize();
+}
+// No layout reads on the motion path. Move the picture and pointer together, clamping at the edges.
+function pan() {
+  const { width, height, top, scale, w, h } = viewport;
+  const begin = (room, size, tip) => size <= room ? (room - size) / 2 : Math.min(0, Math.max(room - size, room / 2 - tip));
+  const px = shownAt.x * w, py = shownAt.y * h;
+  const x = begin(width, w, px), y = top + begin(height, h, py);
+  canvas.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
+  $('point').style.transform = `translate(${x + px}px, ${y + py}px)`;
 }
 addEventListener('resize', place);
 visualViewport.addEventListener('resize', place);
@@ -1244,16 +1398,20 @@ function resizeWindow() {
 }
 addEventListener('resize', resizeWindow);
 
+const openSocket = () => new WebSocket('/ws');
 // Opens a session with the current settings, replacing any existing one.
 function connect() {
   stop?.();
-  at = null;
+  moveKind = FIRST_MOVE;
+  aim = shownAt = CENTRE;
+  dragWait = DRAG_WAIT;
+  positioned = false;
   sourceSize = canvas;
   clientWindow = null;
   windowsScale = undefined;
   leaving = false;
-  document.body.classList.toggle('remote-cursor', settings.cursor.value === 'yes');
-  const ws = socket = new WebSocket('/ws');
+  pointer.reset(settings.cursor.value === 'yes');
+  const ws = socket = openSocket();
   // A decoder that gave up on what the host can leave out is asked again without it; one that gave up on
   // plain H.264 has nothing left to ask for.
   let undecoded = false;
@@ -1292,6 +1450,7 @@ function connect() {
       showProblems();
       document.body.classList.remove('waiting');
       setConnected(true);
+      if (TOUCH) place();  // remeasure the trackpad even when reconnecting at the same resolution
       // Kept in this browser so the next visit only needs a click. Anyone using this browser profile can read it.
       try { localStorage.password = login.password.value; } catch {}
       // A phone asks before the page reads its clipboard: not as the session starts, over the picture, but
@@ -1309,7 +1468,7 @@ function connect() {
     // Moving to another monitor can change pixel density without a window resize event.
     if (pixelRatio !== devicePixelRatio) {
       pixelRatio = devicePixelRatio;
-      showPointer();
+      pointer.resize();
       resizeWindow();
     }
     if (greeted) send('ping', performance.now(), ...(document.hidden ? [0, 0] : [Math.round(roundTrip), received]));
@@ -1328,6 +1487,7 @@ function connect() {
 
   // What the host says in text messages, which are [kind, ...values], and what it sends besides video.
   const told = {
+    cursor: pointer.reset,
     size(width, height) { sourceSize = { width, height }; place(); },
     scale(percent) { windowsScale = percent; },
     // A newer version of the host than the one that runs, and whether that one installs it by itself.
@@ -1336,6 +1496,7 @@ function connect() {
     ended(reason) { ended = `The host does not show its screen: ${reason}`; showProblems(); },
     ping(sent) {
       roundTrip = performance.now() - sent;
+      dragWait = Math.min(MAX_DRAG_WAIT, Math.max(DRAG_WAIT, 2 * roundTrip));
       pacing.quietest = Math.min(pacing.quietest, roundTrip);
       const late = roundTrip > pacing.quietest + UPLOAD_DELAY;
       if (!late) pacing.rate *= 1.25;
@@ -1357,12 +1518,12 @@ function connect() {
       if (typeof clip === 'string') navigator.clipboard.writeText(clipboard = clip).catch(() => {});
       else if (clip.type === PNG) incoming = { size: clip.size, pieces: [], got: 0 };
     },
-    // The host's screens and the one it shows. The choice is only offered where there is one to make.
-    screens(names, shown) {
-      settings.screen.replaceChildren(...names.map(name => new Option(name)));
-      settings.screen.value = shown;
-      settings.screen.parentElement.hidden = names.length < 2;
+    display(kind, fallback) {
+      displayKind = kind;
+      displayFallback = fallback;
+      showDisplay();
     },
+    screens(...list) { if (!virtualDisplay()) listScreens(...list); },
     // Where to reach the host's UDP side, and the token that says there which session this is.
     udp(port, fingerprint, token) {
       path?.close();
@@ -1388,21 +1549,14 @@ function connect() {
       if (incoming.got === incoming.size) writeImage(new Blob(incoming.pieces, { type: PNG }));
       incoming = null;
     },
-    [POINTER](data) {
-      const view = new DataView(data), [width, height, x, y] = [1, 3, 5, 7].map(at => view.getUint16(at));
-      // A shape of no size: the host has no pointer for this page to draw, as it is hidden or in the picture.
-      document.body.classList.toggle('remote-cursor', !width);
-      if (!width) return;
-      shape = { width, height, x, y, image: new ImageData(new Uint8ClampedArray(data.slice(9)), width, height) };
-      showPointer();
-    },
+    [POINTER]: pointer.update,
   };
   ws.binaryType = 'arraybuffer';
   ws.onopen = async () => {
     const hevc = await decodesHevc;
     if (ws.readyState !== WebSocket.OPEN) return;
     const hello = {
-      password: login.password.value, window: windowSize(), hevc,
+      password: login.password.value, window: windowSize(), hevc, touch: TOUCH,
       // The display's longer side in device pixels: the host sends no larger a picture than it shows.
       display: Math.round(Math.max(screen.width, screen.height) * devicePixelRatio),
       ...Object.fromEntries(new FormData(settings)),
@@ -1436,7 +1590,9 @@ function connect() {
     path?.close();
     path = null;
     joiner.close();
-    showPointer(shape = null);
+    held.clear();
+    if (TOUCH) resetFingers();
+    pointer.reset();
     // A transfer stops with the session; on the host the half-written file is removed.
     dropLanding();
     offer = [];
@@ -1450,7 +1606,6 @@ function connect() {
   ws.onclose = () => {
     if (ws !== socket) return;  // connect() already ended this session
     end();
-    held.clear();
     if (live && !leaving) retryUntil = performance.now() + RETRY;
     if (!leaving && !undecoded && performance.now() < retryUntil) {
       $('pill-text').textContent = 'Reconnecting';
@@ -1491,6 +1646,13 @@ const KEYS = { MetaLeft: 125, MetaRight: 126, ContextMenu: 127 };
 const held = new Set();  // keys and buttons that are down on the remote side
 function key(code, down) {
   down ? held.add(code) : held.delete(code);
+  if (BUTTONS.includes(code)) {
+    if (TOUCH && down) {
+      if (touch) touch.button = true;
+      if (!positioned && pointer.local) touchPosition();
+    }
+    moveKind = moveKind === 0xff ? FIRST_MOVE : moveKind + 1;
+  }
   send('key', code, +down);
 }
 const releaseAll = () => held.forEach(code => key(code, false));
@@ -1516,15 +1678,17 @@ function moveTo(x, y) {
 }
 
 // Raw updates are delivered as they happen; ordinary move events wait for the next animation frame.
-canvas.addEventListener('onpointerrawupdate' in canvas ? 'pointerrawupdate' : 'pointermove', event => {
+canvas.addEventListener('onpointerrawupdate' in canvas ? 'pointerrawupdate' : 'pointermove', mousePosition);
+function mousePosition(event) {
   // The picture is letterboxed inside the canvas element; map to its visible area, normalised to 0..65535.
   const scale = pictureScale(canvas.clientWidth, canvas.clientHeight);
   const normalise = (position, client, size) =>
     Math.round(Math.min(1, Math.max(0, (position - (client - size * scale) / 2) / (size * scale))) * POINTER_RANGE);
   const [x, y] = [normalise(event.clientX, canvas.clientWidth, canvas.width), normalise(event.clientY, canvas.clientHeight, canvas.height)];
   moveTo(x, y);
-});
+}
 canvas.onmousedown = event => {
+  mousePosition(event);  // a first click can arrive without a move after connecting
   showPanel(false);  // working in the remote picture again puts the panel away
   key(BUTTONS[event.button], true);
 };
@@ -1582,23 +1746,68 @@ function fingerDown(event) {
     touch = null;
   }
   fingers.set(event.pointerId, { x: event.clientX, y: event.clientY });
-  if (fingers.size === 1) touch = { onPad: pad.contains(on), since: event.timeStamp, strayed: 0, most: 1 };
+  if (fingers.size === 1) touch = { onPad: pad.contains(on), since: event.timeStamp, button: buttonHeld(), strayed: 0, most: 1 };
   else if (touch) Object.assign(touch, { most: fingers.size, two: apart(), does: null });
+}
+// Send every move immediately. During a drag only pan and draw the pointer when presenting the
+// corresponding picture. Static desktops and older hosts may never send a matching frame.
+const DRAG_LIMIT = 256, DRAG_WAIT = 250, MAX_DRAG_WAIT = 1000;  // ms
+const drag = new Map();
+let dragTimer, dragWait = DRAG_WAIT;
+const buttonHeld = () => held.has(BUTTONS[0]) || held.has(BUTTONS[2]);
+function waitForDrag() {
+  clearTimeout(dragTimer);
+  if (drag.size) dragTimer = setTimeout(() => {
+    if (touch) touch.immediate = true;
+    finishDrag();
+  }, dragWait);
+}
+function finishDrag() {
+  if (drag.size) {
+    drag.clear();
+    clearTimeout(dragTimer);
+  }
+  if (shownAt !== aim) {
+    shownAt = aim;
+    pan();
+  }
+}
+function resetFingers() {
+  fingers.clear();
+  touch = null;
+  finishDrag();
+  for (const button of pad.querySelectorAll(MOUSE_BUTTONS)) button.classList.remove('down');
+}
+function followDrag(move) {
+  const position = drag.get(move);
+  if (!position) return;
+  for (const id of drag.keys()) {
+    drag.delete(id);
+    if (id === move) break;
+  }
+  shownAt = position;
+  pan();
+  waitForDrag();
+}
+function touchPosition() {
+  moveTo(Math.round(aim.x * POINTER_RANGE), Math.round(aim.y * POINTER_RANGE));
+  positioned = true;
+  if (!buttonHeld() || touch?.immediate || shownAt === aim) return finishDrag();
+  if (drag.size === DRAG_LIMIT) drag.delete(drag.keys().next().value);
+  drag.set(moves & MASK24, aim);  // the tag holds the low 24 bits
+  if (drag.size === 1) waitForDrag();
 }
 function fingerMove(event) {
   const was = fingers.get(event.pointerId), now = { x: event.clientX, y: event.clientY };
   if (!was || !touch) return;
   fingers.set(event.pointerId, now);
   if (touch.onPad && touch.most === 1) {
-    touch.strayed += Math.hypot(now.x - was.x, now.y - was.y);
-    if (touch.strayed < SLOP) return;
-    const step = SPEED / (canvas.getBoundingClientRect().width / canvas.width);
-    at = {
-      x: Math.min(Math.max(at.x + (now.x - was.x) * step, 0), canvas.width - 1),
-      y: Math.min(Math.max(at.y + (now.y - was.y) * step, 0), canvas.height - 1),
-    };
-    moveTo(Math.round(at.x / canvas.width * POINTER_RANGE), Math.round(at.y / canvas.height * POINTER_RANGE));
-    place(false);  // Only the position changed. Reuse the pointer image at its current scale.
+    const dx = now.x - was.x, dy = now.y - was.y;
+    touch.strayed += Math.hypot(dx, dy);
+    if (!viewport || (!dx && !dy) || (!buttonHeld() && touch.strayed < SLOP)) return;
+    const move = (start, delta, size) => Math.min(1, Math.max(0, start + delta * SPEED / size));
+    aim = { x: move(aim.x, dx, viewport.w), y: move(aim.y, dy, viewport.h) };
+    touchPosition();
   } else if (fingers.size === 2) {
     const two = apart(), from = touch.two, spread = two.distance / from.distance;
     if (!touch.onPad) {
@@ -1623,15 +1832,16 @@ function fingerUp(event) {
   if (fingers.size === 2) touch.two = apart();  // the two that remain of more begin anew
   if (fingers.size) return;
   // A tap: one finger, down and up at once in one place. With the button held already it changes nothing.
-  const tapped = touch.onPad && touch.most === 1 && touch.strayed < SLOP
+  const tapped = touch.onPad && !touch.button && touch.most === 1 && touch.strayed < SLOP
     && event.type === 'pointerup' && event.timeStamp - touch.since < TAP;
-  if (tapped && !held.has(BUTTONS[0])) {
+  if (tapped) {
     key(BUTTONS[0], true);
     key(BUTTONS[0], false);
   }
   touch = null;
 }
 if (TOUCH) {
+  addEventListener('blur', resetFingers);
   // A finger's events go to what it first touched, and from there up to the window.
   addEventListener('pointerdown', fingerDown);
   addEventListener('pointermove', fingerMove);
@@ -1664,12 +1874,12 @@ for (const button of pad.querySelectorAll(MOUSE_BUTTONS)) {
   };
   button.onpointerdown = event => {
     event.preventDefault();  // the phone's keyboard stays up
-    if (finger !== null && !event.isPrimary) return;
+    if (held.has(code) && !event.isPrimary) return;
     finger = event.pointerId;
     button.setPointerCapture(finger);
     press(true);
   };
-  button.onpointerup = button.onpointercancel = event => {
+  button.onpointerup = button.onpointercancel = button.onlostpointercapture = event => {
     if (event.pointerId !== finger) return;
     finger = null;
     press(false);
@@ -1747,8 +1957,141 @@ const enterFullscreen = () => {
   return document.documentElement.requestFullscreen?.()?.then(() => navigator.keyboard?.lock());
 };
 
+// A dedicated socket holds permission. No password or reusable secret goes in shell history.
+const agent = $('agent'), mode = $('agent-mode'), toggle = $('agent-toggle');
+const agentTitle = agent.querySelector('summary'), agentLabel = agentTitle.textContent;
+const AGENT_PING = 30000;
+const endpoint = document.documentElement.dataset.mcp;
+let grant;
+function agentSetup() {
+  const client = $('agent-client').value;
+  const host = location.hostname;
+  const name = 'desktop-' + (/^[0-9.]+$/.test(host) ? host.replaceAll('.', '-') : host.split('.')[0]);
+  const url = location.origin + endpoint;
+  $('agent-command').textContent = {
+    claude: `claude mcp add --scope user --transport http ${name} ${url}`,
+    codex: `codex mcp add ${name} --url ${url}`,
+    opencode: `opencode mcp add --global ${name} --url ${url}`,
+    url,
+  }[client];
+  $('agent-hint').textContent = client === 'url' ? 'Use this Streamable HTTP URL' : 'Run once in a terminal to update your user config';
+  $('agent-copy').textContent = client === 'url' ? 'Copy URL' : 'Copy command';
+}
+function agentState(note) {
+  const active = !!grant;
+  agent.classList.toggle('active', active);
+  agentTitle.textContent = active ? 'MCP active · ' + mode.selectedOptions[0].text : agentLabel;
+  mode.disabled = settings.inert = active;
+  toggle.disabled = !active && (!settings.screen.value || virtualDisplay());
+  toggle.textContent = active ? 'Stop MCP' : 'Enable MCP';
+  $('agent-note').textContent = note || (virtualDisplay() ? 'Choose Auto or Host size to share a screen.' :
+    settings.screen.value ? 'Share ' + settings.screen.value + '. Choose a different screen in the settings below.' : 'List screens to choose a display.');
+}
+function stopAgent() {
+  grant?.close();
+}
+if (endpoint && /^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(location.origin)) {
+  agent.hidden = false;
+  agentSetup();
+  $('agent-client').onchange = agentSetup;
+  $('agent-copy').onclick = async () => {
+    try {
+      await navigator.clipboard.writeText($('agent-command').textContent);
+      $('agent-copy').textContent = 'Copied';
+    } catch {
+      const range = document.createRange();
+      range.selectNodeContents($('agent-command'));
+      getSelection().removeAllRanges();
+      getSelection().addRange(range);
+      $('agent-copy').textContent = 'Selected · copy manually';
+    }
+  };
+  toggle.onclick = () => {
+    if (grant) return stopAgent();
+    const ws = grant = openSocket();
+    agentState('Requesting access…');
+    let heartbeat, reason;
+    ws.onopen = () => ws.send(JSON.stringify({mcp: mode.value, screen: settings.screen.value}));
+    ws.onmessage = event => {
+      if (event.data === 'pong') return;
+      const [kind, message] = JSON.parse(event.data);
+      if (kind !== 'mcp') { reason = message; return; }
+      agentState(message + ' · ' + mode.selectedOptions[0].text + '. Keep this tab open. Add once on this device, then restart your agent.');
+      heartbeat = setInterval(() => { if (ws.readyState === WebSocket.OPEN) ws.send('ping'); }, AGENT_PING);
+    };
+    ws.onclose = () => {
+      clearInterval(heartbeat);
+      grant = null;
+      agentState(reason || 'MCP stopped.');
+    };
+  };
+  addEventListener('pagehide', stopAgent);
+}
+
+// Screen enumeration uses the same authentication as streaming, without waking or resizing the host.
+const displayNotes = {
+  windows: 'Windows may resize the selected display and change its scale. People at the host can see your activity.',
+  x11: 'X11 can resize a single unrotated display. People at the host can see your activity.',
+  mirror: 'The Mac mirrors the virtual desktop on its displays. People at the Mac can see your activity.',
+  virtual: 'Supported Wayland desktops try to turn off local displays while using a virtual screen. Privacy is not guaranteed.',
+};
+let displayKind, displayFallback = false, discovery, missingScreen = false, displayWarning = '';
+const virtualDisplay = () => settings.size.value === 'client' && !displayFallback && ['virtual', 'mirror'].includes(displayKind);
+function showDisplay() {
+  const client = settings.size.value === 'client';
+  const shared = 'One screen is shared. People at the host can see your activity.';
+  displayWarning = [displayFallback && 'Client sizing unavailable.', missingScreen && !virtualDisplay() &&
+    'Selected screen unavailable. Using the first available screen.'].filter(Boolean).join(' ');
+  const message = client && !displayFallback ?
+    displayNotes[displayKind] ?? 'Client sizing may change or turn off local displays. Do not assume privacy.' : shared;
+  $('display-info').textContent = connected() || !displayWarning ? message : displayWarning + ' ' + message;
+  showProblems();
+  $('screens').hidden = virtualDisplay() || connected() && !settings.screen.value;
+  settings.screen.disabled = virtualDisplay();
+  pointer.describe();
+  if (!agent.hidden && !grant) agentState();
+}
+function listScreens(names, shown) {
+  missingScreen ||= !!settings.screen.value && !names.includes(settings.screen.value);
+  settings.screen.replaceChildren(...names.map(name => new Option(name)));
+  settings.screen.value = shown;
+  $('list-screens').textContent = 'Refresh';
+  showDisplay();
+}
+function discover() {
+  if (!login.reportValidity() || discovery) return;
+  const button = $('list-screens'), query = discovery = openSocket();
+  button.disabled = true;
+  $('summary').textContent = '';
+  query.onopen = () => query.send(JSON.stringify({ listScreens: true, password: login.password.value, screen: settings.screen.value }));
+  let answered = false;
+  query.onmessage = event => {
+    if (query !== discovery) return;
+    const [kind, mode, list, shared] = JSON.parse(event.data);
+    if (kind !== 'displays') return;
+    answered = true;
+    displayKind = mode;
+    pointer.describe(shared);
+    if (list) listScreens(...list);
+    else {
+      showDisplay();
+      $('summary').textContent = 'No screens listed. You can still try Connect.';
+    }
+  };
+  query.onclose = () => {
+    if (query !== discovery) return;
+    discovery = null;
+    button.disabled = false;
+    if (!answered) $('summary').textContent = 'Could not list screens. Check your connection and password.';
+  };
+}
+$('list-screens').onclick = discover;
 login.onsubmit = event => {
   event.preventDefault();
+  stopAgent();
+  discovery?.close();
+  discovery = null;
+  $('list-screens').disabled = false;
   if (login.fullscreen.checked) enterFullscreen();
   setConnecting(true);
   $('summary').textContent = '';
@@ -1757,12 +2100,14 @@ login.onsubmit = event => {
 settings.onsubmit = event => event.preventDefault();
 // What the choice between response and quality means, in words, and where the menu stands and whether it stays.
 function showChoices() {
+  showDisplay();
   const chosen = settings.querySelector('[name=patience]:checked');
   $('patience-says').textContent = `${chosen.ariaLabel}: video may run ${chosen.value} ms behind.`;
   document.body.dataset.pin = settings.pin.value;
   document.body.classList.toggle('pinned', settings.shown.checked);
 }
 settings.onchange = event => {
+  if (event.target === settings.screen) missingScreen = false;
   try {
     localStorage.settings = JSON.stringify(Object.fromEntries(SAVED.map(name => [name, settings[name].value])));
     localStorage.shown = settings.shown.checked;
@@ -1782,16 +2127,16 @@ $('fullscreen').onclick = () => document.fullscreenElement ? document.exitFullsc
 
 try {
   const saved = JSON.parse(localStorage.settings);
-  if (saved.screen) settings.screen.add(new Option(saved.screen));  // the host lists its screens once connected
+  if (saved.screen) settings.screen.add(new Option(saved.screen));
   for (const name of SAVED) {
     if (name in saved) settings[name].value = saved[name];
     if (settings[name].selectedIndex < 0) settings[name].selectedIndex = 0;  // a saved choice that no longer exists
   }
 } catch {}
 try { settings.shown.checked = localStorage.shown === 'true'; } catch {}
-// A phone is shown the host's screen as it is, which it zooms into itself, with the pointer drawn here, and
+// A phone is shown the host's screen as it is, which it zooms into itself, and
 // its menu stays above the trackpad.
-for (const [name, value] of TOUCH ? [['size', 'host'], ['cursor', 'no'], ['pin', 'bottom'], ['shown']] : []) {
+for (const [name, value] of TOUCH ? [['size', 'host'], ['pin', 'bottom'], ['shown']] : []) {
   if (value) settings[name].value = value;
   settings[name].closest('label').hidden = true;
 }
@@ -1810,4 +2155,5 @@ setConnected(false);
 if (document.documentElement.dataset.newer) showNewer(document.documentElement.dataset.newer, document.documentElement.dataset.automatic === 'true');
 // Asked to connect as soon as the page opens: as if Connect were pressed, where the password is there.
 if (login.auto.checked && login.checkValidity()) login.requestSubmit();
+else if (!login.password.required) discover();
 </script>

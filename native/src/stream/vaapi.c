@@ -205,7 +205,7 @@ static int add_idr(struct vaapi *encoder, VABufferID *buffers, int *count)
 }
 
 /* Copies the caller's planes into the input surface, the colour planes interleaved as NV12 has them. */
-static int upload(struct vaapi *encoder)
+static int upload(struct vaapi *encoder, const struct encode_request *request)
 {
     VAImage image;
     uint8_t *mapped;
@@ -214,11 +214,11 @@ static int upload(struct vaapi *encoder)
     int mapped_ok = va.vaMapBuffer(display, image.buf, (void **)&mapped) == VA_STATUS_SUCCESS;
     if (mapped_ok) {
         for (int row = 0; row < encoder->height; row++)
-            memcpy(mapped + image.offsets[0] + (size_t)row * image.pitches[0], encoder->planes[0] + (size_t)row * encoder->width, encoder->width);
+            memcpy(mapped + image.offsets[0] + (size_t)row * image.pitches[0], request->planes[0] + (size_t)row * encoder->width, encoder->width);
         int half = encoder->width / 2;
         for (int row = 0; row < encoder->height / 2; row++) {
             uint8_t *to = mapped + image.offsets[1] + (size_t)row * image.pitches[1];
-            const uint8_t *u = encoder->planes[1] + (size_t)row * half, *v = encoder->planes[2] + (size_t)row * half;
+            const uint8_t *u = request->planes[1] + (size_t)row * half, *v = request->planes[2] + (size_t)row * half;
             for (int x = 0; x < half; x++) {
                 to[2 * x] = u[x];
                 to[2 * x + 1] = v[x];
@@ -367,7 +367,7 @@ static int vaapi_encode(struct encoder *base, const struct encode_request *reque
     encoder->allowance = encoder->allowance + share < buffer ? encoder->allowance + share : buffer;
     int current = free_surface(encoder), qp = choose_qp(encoder);
     pthread_mutex_lock(&calls);
-    if (encoder->on_gpu || upload(encoder) == 0)
+    if (!request->planes[0] || upload(encoder, request) == 0)
         size = encode_at(encoder, idr, current, qp);
     /* A frame that took more than twice what the cap allows now, which the last frame's size could not
        foresee, is encoded once more, as much coarser as it needs to fit. */
@@ -392,14 +392,6 @@ static int vaapi_encode(struct encoder *base, const struct encode_request *reque
     keep(encoder, (struct reference){ current, request->id, encoder->frames }, request->confirmed);
     encoder->frames++;
     return size;
-}
-
-static uint8_t *vaapi_plane(struct encoder *base, int index, int *stride)
-{
-    struct vaapi *encoder = (struct vaapi *)base;
-    encoder->on_gpu = 0;
-    *stride = index == 0 ? encoder->width : encoder->width / 2;
-    return encoder->planes[index];
 }
 
 /* Without the start code in front, as the decoder configuration carries them. */
@@ -523,7 +515,6 @@ static int vaapi_take_gpu_picture(struct encoder *base)
         va.vaDestroyBuffer(display, buffer);
     }
     pthread_mutex_unlock(&calls);
-    encoder->on_gpu = done;
     return done ? 0 : -1;
 }
 
@@ -546,8 +537,6 @@ static void vaapi_close(struct encoder *base)
     if (encoder->config != VA_INVALID_ID)
         va.vaDestroyConfig(display, encoder->config);
     pthread_mutex_unlock(&calls);
-    for (int plane = 0; plane < 3; plane++)
-        free(encoder->planes[plane]);
     nal_units_free(&encoder->unit);
     free(encoder);
 }
@@ -587,10 +576,6 @@ struct encoder *vaapi_open(const struct encoder_setup *setup, int codec)
     encoder->buffer_kbits = BUFFER_KBITS(setup->kbps, setup->buffer);
     encoder->quality = setup->quality;
     encoder->allowance = encoder->buffer_kbits * 1000.0; /* the buffer begins full */
-    size_t luma = (size_t)setup->width * setup->height;
-    for (int plane = 0; plane < 3; plane++)
-        if (!(encoder->planes[plane] = malloc(plane ? luma / 4 : luma)))
-            goto failed;
     unsigned taken = vaapi_attribute(encoder, VAConfigAttribEncPackedHeaders);
     encoder->packed = kind->packed_headers | (taken == VA_ATTRIB_NOT_SUPPORTED ? 0 : taken & kind->packed_if_taken);
     VAConfigAttrib attributes[] = {
@@ -627,5 +612,5 @@ failed:
 }
 
 static const struct encoder_ops vaapi_ops = {
-    "vaapi", vaapi_plane, vaapi_headers, vaapi_encode, vaapi_set_rate, vaapi_close, vaapi_gpu_buffer, vaapi_take_gpu_picture,
+    "vaapi", vaapi_headers, vaapi_encode, vaapi_set_rate, vaapi_close, vaapi_gpu_buffer, vaapi_take_gpu_picture,
 };

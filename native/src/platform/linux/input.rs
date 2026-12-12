@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use super::typing::Typist;
-use crate::typing::{self, MODIFIERS};
+use crate::typing::{self, BTN_LEFT, BUTTONS};
 
 /// The kernel's device through which input devices are made.
 pub const DEVICE: &str = "/dev/uinput";
@@ -21,13 +21,8 @@ const REL_WHEEL_HI_RES: u16 = 11;
 const REL_HWHEEL_HI_RES: u16 = 12;
 const ABS_X: u16 = 0;
 const ABS_Y: u16 = 1;
-pub const KEY_LEFTSHIFT: u16 = 42;
-/// Codes from here on are pointer buttons, not keys.
-const BTN_MOUSE: u16 = 0x110;
-/// The keyboard's codes run up to this one, which the kernel calls KEY_MICMUTE; the pointer has five buttons:
-/// left, right, middle, back and forward.
+/// Keyboard codes below KEY_MICMUTE.
 const KEYS: u16 = 248;
-const BUTTONS: u16 = 5;
 /// Pointer positions arrive normalised to this range.
 const ABS_RANGE: i32 = crate::screen::POINTER_RANGE;
 
@@ -62,7 +57,6 @@ const NO_DEVICES: &str =
 pub struct Input {
     /// The keyboard and the pointer, once the host could make them.
     devices: OnceLock<[File; 2]>,
-    /// Which of `MODIFIERS` are held down, a bit each.
     modifiers: AtomicU8,
     /// What types text into the desktop, once some was to be typed.
     typist: OnceLock<Mutex<Typist>>,
@@ -84,7 +78,7 @@ impl Input {
             let keyboard = device("Remote desktop keyboard", &(1..KEYS).collect::<Vec<_>>(), &[], &[])?;
             let pointer = device(
                 "Remote desktop pointer",
-                &(BTN_MOUSE..BTN_MOUSE + BUTTONS).collect::<Vec<_>>(),
+                &(BTN_LEFT..BTN_LEFT + BUTTONS).collect::<Vec<_>>(),
                 &[REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES],
                 &[ABS_X, ABS_Y],
             )?;
@@ -104,16 +98,10 @@ impl Input {
         }
     }
 
-    /// Presses or releases a key or, for codes from BTN_MOUSE up, a pointer button.
+    /// Presses or releases a key or, for codes from BTN_LEFT up, a pointer button.
     pub fn key(&self, code: u16, down: bool) {
-        if let Some(modifier) = MODIFIERS.iter().position(|&modifier| modifier == code) {
-            let _ = if down {
-                self.modifiers.fetch_or(1 << modifier, Ordering::Relaxed)
-            } else {
-                self.modifiers.fetch_and(!(1 << modifier), Ordering::Relaxed)
-            };
-        }
-        self.emit(code >= BTN_MOUSE, &[(EV_KEY, code, down as i32)]);
+        typing::modifier(&self.modifiers, code, down);
+        self.emit(code >= BTN_LEFT, &[(EV_KEY, code, down as i32)]);
     }
 
     /// Types text (see typing.rs): as it is where the desktop has a way to, and as keys where it has none,

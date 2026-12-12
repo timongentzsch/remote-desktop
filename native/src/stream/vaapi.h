@@ -91,13 +91,10 @@ struct vaapi {
         uint32_t order;
     } references[1 + MOST_KEPT];
     int reference_count;
-    /* The picture as the caller fills it, 4:2:0 in three planes; it is copied into the input surface. */
-    uint8_t *planes[3];
     /* The screen as the capture copies it on the GPU, at its own size, and the video processor that makes the
-       input of it; none until a buffer on the GPU is asked for. While the pictures come that way (`on_gpu`),
-       the planes are not copied. */
+       input of it; none until a buffer on the GPU is asked for. */
     VASurfaceID screen;
-    int screen_width, screen_height, on_gpu;
+    int screen_width, screen_height;
     VAConfigID processor_config;
     VAContextID processor;
     struct nal_units unit;

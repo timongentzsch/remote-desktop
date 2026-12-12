@@ -28,8 +28,6 @@ struct nvenc {
        and how many of the last frames are kept. */
     int64_t keyframe, last;
     int kept;
-    /* The picture as the caller fills it; it is copied into the driver's buffer for each frame. */
-    uint8_t *planes[3];
     /* The last access unit, converted to length-prefixed NAL units. */
     struct nal_units unit;
     uint8_t headers[1024];
@@ -139,16 +137,6 @@ static void configure_hevc(NV_ENC_CONFIG *config, int width, int height)
     describe_colours(&hevc->hevcVUIParameters);
 }
 
-static int width_of(const struct nvenc *encoder, int plane)
-{
-    return plane == 0 ? encoder->width : encoder->width / 2;
-}
-
-static int rows_of(const struct nvenc *encoder, int plane)
-{
-    return plane == 0 ? encoder->height : encoder->height / 2;
-}
-
 /* The driver (seen with version 580) crashes, a moment later and on a thread of its own, when one of several
    encoders is destroyed while another is still in use. So this process has one encoder at a time. A second
    one is asked for when a client reconnects before its old session has wound down, and then the wait is
@@ -203,8 +191,6 @@ static void nvenc_close(struct encoder *base)
         api.nvEncDestroyEncoder(encoder->session);
         leave();
     }
-    for (int plane = 0; plane < 3; plane++)
-        free(encoder->planes[plane]);
     nal_units_free(&encoder->unit);
     free(encoder);
     give_turn();
@@ -225,10 +211,6 @@ struct encoder *nvenc_open(const struct encoder_setup *setup)
     encoder->base.ops = &nvenc_ops;
     encoder->width = width;
     encoder->height = height;
-    for (int plane = 0; plane < 3; plane++)
-        if (!(encoder->planes[plane] = malloc((size_t)width_of(encoder, plane) * rows_of(encoder, plane))))
-            goto failed;
-
     enter();
     NV_ENC_PRESET_CONFIG preset = { .version = NV_ENC_PRESET_CONFIG_VER, .presetCfg.version = NV_ENC_CONFIG_VER };
     NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS session = {
@@ -288,16 +270,8 @@ struct encoder *nvenc_open(const struct encoder_setup *setup)
     leave();
     if (opened)
         return &encoder->base;
-failed:
     nvenc_close(&encoder->base);
     return NULL;
-}
-
-static uint8_t *nvenc_plane(struct encoder *base, int index, int *stride)
-{
-    struct nvenc *encoder = (struct nvenc *)base;
-    *stride = width_of(encoder, index);
-    return encoder->planes[index];
 }
 
 static int nvenc_headers(struct encoder *base, uint8_t **sets, int *sizes)
@@ -351,10 +325,10 @@ static int nvenc_encode(struct encoder *base, const struct encode_request *reque
        half that for the colour planes. */
     uint8_t *to = input.bufferDataPtr;
     for (int plane = 0; plane < 3; plane++) {
-        int width = width_of(encoder, plane);
-        int pitch = plane == 0 ? input.pitch : input.pitch / 2;
-        for (int row = 0; row < rows_of(encoder, plane); row++, to += pitch)
-            memcpy(to, encoder->planes[plane] + (size_t)row * width, width);
+        int divisor = plane == 0 ? 1 : 2;
+        int width = encoder->width / divisor, pitch = input.pitch / divisor;
+        for (int row = 0; row < encoder->height / divisor; row++, to += pitch)
+            memcpy(to, request->planes[plane] + (size_t)row * width, width);
     }
     api.nvEncUnlockInputBuffer(encoder->session, encoder->input);
 
@@ -406,5 +380,5 @@ static int nvenc_set_rate(struct encoder *base, int kbps, int buffer_kbits, int 
 
 /* Pictures come in its planes only. */
 static const struct encoder_ops nvenc_ops = {
-    "nvenc", nvenc_plane, nvenc_headers, nvenc_encode, nvenc_set_rate, nvenc_close, NULL, NULL,
+    "nvenc", nvenc_headers, nvenc_encode, nvenc_set_rate, nvenc_close, NULL, NULL,
 };

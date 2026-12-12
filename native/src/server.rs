@@ -74,6 +74,7 @@ pub const TAILNET_V6: (Ipv6Addr, u32) = (Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0
 /// What all connections share.
 pub struct Host {
     pub input: Input,
+    pub agent: Mutex<Option<Arc<session::mcp::Access>>>,
     /// Current screen layout shared by all viewers for absolute pointer input.
     pub screens: Arc<Layout>,
     /// Empty when the owner chose to allow access without a password.
@@ -105,6 +106,7 @@ impl Host {
         let tailnet_only = certificate::tailscale_name().is_some();
         Arc::new(Self {
             input,
+            agent: Mutex::default(),
             screens: Arc::default(),
             password,
             tailnet_only,
@@ -254,7 +256,7 @@ fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
     let peer = socket.peer_addr().ok().map(|peer| peer.ip().to_canonical());
     let from_here = peer.is_some_and(|peer| peer.is_loopback());
     // On a host that answers the tailnet only, its owner's own devices need no password (see session::run).
-    let owner = || host.tailnet_only && peer.is_some_and(|peer| !peer.is_loopback() && tailnet::owner(peer));
+    let owner = || peer.filter(|ip| host.tailnet_only && !ip.is_loopback()).and_then(tailnet::owner_device);
     let configuration = host.tls.lock().unwrap().clone();
     let connection = Arc::new(Connection::accept(&configuration, socket, LOGIN_PATIENCE)?);
     let (mut head, began) = (Vec::new(), Instant::now());
@@ -274,6 +276,37 @@ fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
             name.eq_ignore_ascii_case(wanted).then(|| value.trim())
         })
     };
+    if path == session::mcp::PATH {
+        // Agents are native HTTP clients. Reject requests from browser pages, including cross-site POSTs.
+        if header("origin").is_some() {
+            return connection.write(&empty_response("403 Forbidden"));
+        }
+        let access = host.agent.lock().unwrap().clone();
+        let Some(access) = access.filter(|a| a.allows(owner().as_deref())) else {
+            return connection.write(&empty_response("403 Forbidden"));
+        };
+        if !request.starts_with("POST ") {
+            return connection.write(&empty_response("405 Method Not Allowed"));
+        }
+        if !header("content-type")
+            .is_some_and(|t| t.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("application/json"))
+        {
+            return connection.write(&empty_response("415 Unsupported Media Type"));
+        }
+        let Some(length) = header("content-length")
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| *n <= session::mcp::MAX_REQUEST && header("transfer-encoding").is_none())
+        else {
+            return connection.write(&empty_response("400 Bad Request"));
+        };
+        let mut body = vec![0; length];
+        (&*connection).read_exact(&mut body)?;
+        let response = match session::mcp::reply(host, &access, &body) {
+            Some(message) => ok("application/json", "no-store", &message),
+            None => empty_response("202 Accepted"),
+        };
+        return connection.write(&response);
+    }
     if let (true, Some(key)) = (path == "/ws", header("sec-websocket-key")) {
         // Browsers let any page open a WebSocket to any server and say in Origin which page is asking. Only
         // this server's own page may: another site must not reach the desktop through a visitor's browser.
@@ -296,14 +329,20 @@ fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
             if path == "/" {
                 // The page hides its password field when none is needed, and says before the login which version
                 // runs and whether a newer one is out.
-                let needless = owner() || (host.password.is_empty() && !host.tailnet_only);
+                let device = owner();
+                let agent = if device.is_some() && host.files.load(std::sync::atomic::Ordering::Relaxed) {
+                    format!("data-mcp=\"{}\" ", session::mcp::PATH)
+                } else {
+                    String::new()
+                };
+                let needless = device.is_some() || (host.password.is_empty() && !host.tailnet_only);
                 let open = if needless { "class=\"open\" " } else { "" };
                 let newer = host.newer.lock().unwrap().clone().map_or(String::new(), |(version, automatic)| {
                     format!("data-newer=\"{version}\" data-automatic=\"{automatic}\" ")
                 });
                 let version = format!("data-version=\"{}\" ", crate::VERSION);
                 body = String::from_utf8_lossy(&body)
-                    .replacen("<html ", &format!("<html {open}{version}{newer}"), 1)
+                    .replacen("<html ", &format!("<html {open}{agent}{version}{newer}"), 1)
                     .into_bytes();
             }
             ok(content_type, if content_type == FONT { FONT_KEEPING } else { "no-cache" }, &body)
@@ -328,7 +367,7 @@ fn status(host: &Host) -> serde_json::Value {
 
 fn ok(content_type: &str, keeping: &str, body: &[u8]) -> Vec<u8> {
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: {keeping}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: {keeping}\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
         body.len()
     );
     [head.as_bytes(), body].concat()

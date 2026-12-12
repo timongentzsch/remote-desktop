@@ -12,6 +12,10 @@ use crate::stream;
 /// Over UDP a piece of video gets spare datagrams for what the link loses (see fec.rs). The link is taken to
 /// lose at least this share, however little it lost lately: loss comes in runs.
 const LEAST_LOSS: f64 = 0.01;
+/// A confirmed hole despite FEC indicates clustered loss. Temporarily budget extra parity, decaying
+/// with the loss estimate. Only the real loss goes to congestion control.
+const BURST_STEP: f64 = 0.10;
+const BURST_LIMIT: f64 = 0.20;
 /// Over UDP the link has room for more when all that it was given up to a round trip and the client's patience
 /// ago has arrived or is given up as lost. The round trip is the shortest of late: one that a queue has made
 /// longer would make room for that queue. What the rate sends in this many milliseconds may be older and
@@ -128,15 +132,19 @@ impl<'a> Datagrams<'a> {
     /// and a frame to begin with is on its way.
     pub(super) fn begin(&mut self, now: Instant) {
         (self.fresh_from, self.since, self.loss, self.lately) = (self.pieces, now, 0.0, 0.0);
+        self.recovering = None;
+        self.plain = 1.0;
+        self.cut = 1.0;
         self.given.clear();
         if let Some(fared) = self.link.fared(now) {
             self.counted = (now, fared.sent, fared.lost);
         }
     }
 
-    pub(super) fn send(&mut self, datagrams: Vec<Vec<u8>>, kbps: u32) {
-        self.written += datagrams.iter().map(|datagram| datagram.len() as u64).sum::<u64>();
-        self.link.send(datagrams, kbps);
+    pub(super) fn send(&mut self, datagrams: Vec<Vec<u8>>, kbps: u32) -> usize {
+        let bytes = self.link.send(datagrams, kbps);
+        self.written += bytes as u64;
+        bytes
     }
 
     /// Sends a piece of video. While a probe offers the link a `surplus` beyond the rate, as a share of it,
@@ -159,11 +167,10 @@ impl<'a> Datagrams<'a> {
         }
         let piece = resumed.as_deref().unwrap_or(piece);
         let datagrams = fec::cut(self.pieces, piece, self.link.room(), self.loss.max(LEAST_LOSS), surplus);
-        let took: usize = datagrams.iter().map(Vec::len).sum();
+        let took = self.send(datagrams, kbps);
         if surplus == 0.0 {
             (self.plain, self.cut) = (KEPT * self.plain + piece.len() as f64, KEPT * self.cut + took as f64);
         }
-        self.send(datagrams, kbps);
         self.pieces += 1;
     }
 
@@ -171,10 +178,9 @@ impl<'a> Datagrams<'a> {
     /// what waits, and the packet before it once more: one datagram lost then costs nothing. A datagram is the
     /// kind, the packet's number, its length, the packet, and the one before.
     pub(super) fn sound(&mut self, message: &[u8], kbps: u32) {
-        let (kind, packet) = (message[0], &message[1..]);
+        let (kind, packet) = message.split_at(1);
         let (number, before) = &mut self.spoken;
-        let head = [&[kind][..], &number.to_be_bytes(), &(packet.len() as u16).to_be_bytes()].concat();
-        let datagram = [&head[..], packet, before].concat();
+        let datagram = [kind, &number.to_be_bytes(), &(packet.len() as u16).to_be_bytes(), packet, before].concat();
         (*number, *before) = (*number + 1, packet.to_vec());
         self.written += datagram.len() as u64;
         self.link.send_ahead(datagram, kbps);
@@ -208,7 +214,8 @@ impl<'a> Datagrams<'a> {
         while self.given.get(1).is_some_and(|&(at, _)| long_ago(at)) {
             self.given.pop_front();
         }
-        let done = self.written.saturating_sub(fared.under_way) + kbps as u64 * 125 * STRAGGLERS / 1000;
+        let done =
+            self.written.saturating_sub(fared.under_way) + crate::rate::bytes_per_second(kbps) * STRAGGLERS / 1000;
         self.given.front().is_none_or(|&(at, given)| !long_ago(at) || done >= given)
     }
 
@@ -229,6 +236,9 @@ impl<'a> Datagrams<'a> {
             (self.status, self.since) = (status, now);
         }
         let gap = status.1 != quic::NOTHING && status.1 >= self.fresh_from;
+        if gap {
+            self.loss = self.loss.max((self.loss + BURST_STEP).min(BURST_LIMIT));
+        }
         let patience = if status.1 == quic::NOTHING { STUCK } else { ASKED };
         let stuck = self.behind() && now.duration_since(self.since) > patience + round_trip;
         if !gap && !stuck {

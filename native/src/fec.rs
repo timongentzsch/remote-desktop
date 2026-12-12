@@ -21,30 +21,24 @@ const BLOCK: usize = 64;
 const GOES_MISSING: f64 = 1e-4;
 
 /// Products in the field of 256 elements that x^8 + x^4 + x^3 + x^2 + 1 defines, and each element's inverse.
-static FIELD: ([[u8; 256]; 256], [u8; 256]) = field();
+const ELEMENTS: usize = u8::MAX as usize + 1;
+type Field = ([[u8; ELEMENTS]; ELEMENTS], [u8; ELEMENTS]);
+static FIELD: Field = field();
 
-const fn field() -> ([[u8; 256]; 256], [u8; 256]) {
-    // The powers of 2 run through every element but 0, which gives logarithms to multiply by.
-    let (mut power, mut logarithm) = ([0u8; 510], [0usize; 256]);
-    let (mut exponent, mut value) = (0, 1u16);
-    while exponent < 510 {
-        power[exponent] = value as u8;
-        if exponent < 255 {
-            logarithm[value as usize] = exponent;
-        }
-        value <<= 1;
-        if value > 255 {
-            value ^= 0x11D;
-        }
-        exponent += 1;
-    }
-    let (mut products, mut inverses) = ([[0u8; 256]; 256], [0u8; 256]);
+const fn field() -> Field {
+    const POLYNOMIAL: u16 = 0x11D;
+    let (mut products, mut inverses) = ([[0u8; ELEMENTS]; ELEMENTS], [0u8; ELEMENTS]);
     let mut a = 1;
-    while a < 256 {
-        inverses[a] = power[255 - logarithm[a]];
+    while a < products.len() {
         let mut b = 1;
-        while b < 256 {
-            products[a][b] = power[logarithm[a] + logarithm[b]];
+        while b < products.len() {
+            // a*b is twice a*floor(b/2), plus a when b is odd.
+            let twice = (products[a][b >> 1] as u16) << 1;
+            let even = if twice > u8::MAX as u16 { twice ^ POLYNOMIAL } else { twice };
+            products[a][b] = even as u8 ^ if b & 1 == 1 { a as u8 } else { 0 };
+            if products[a][b] == 1 {
+                inverses[a] = b as u8;
+            }
             b += 1;
         }
         a += 1;
@@ -54,7 +48,7 @@ const fn field() -> ([[u8; 256]; 256], [u8; 256]) {
 
 /// What shard `shard` of a block is multiplied by in its spare `spare`.
 fn factor(spare: usize, shard: usize) -> u8 {
-    FIELD.1[shard ^ (255 - spare)]
+    FIELD.1[shard ^ (ELEMENTS - 1 - spare)]
 }
 
 /// Adds `factor` times `from` to `to`.
@@ -65,35 +59,20 @@ fn add(to: &mut [u8], from: &[u8], factor: u8) {
     }
 }
 
-/// The `count` spares of a block's shards.
-fn spares(shards: &[&[u8]], count: usize) -> Vec<Vec<u8>> {
-    (0..count)
-        .map(|spare| {
-            let mut sum = vec![0; shards[0].len()];
-            for (index, shard) in shards.iter().enumerate() {
-                add(&mut sum, shard, factor(spare, index));
-            }
-            sum
-        })
-        .collect()
-}
-
-/// How likely more than `most` of `count` datagrams get lost, where each is with likelihood `loss`.
-fn more_lost(count: usize, most: usize, loss: f64) -> f64 {
-    // The likelihood that exactly none is lost, then one, and so on.
-    let mut exactly = (1.0 - loss).powi(count as i32);
-    let mut up_to = 0.0;
-    for lost in 0..=most {
-        up_to += exactly;
-        exactly *= (count - lost) as f64 / (lost + 1) as f64 * loss / (1.0 - loss);
-    }
-    (1.0 - up_to).max(0.0)
-}
-
-/// How many spares a block of `k` shards gets on a link that loses the share `loss` of its datagrams.
+/// Count losses before the k-th successful delivery. Each term adds the chance of needing exactly
+/// one more spare, so the whole negative binomial tail takes one pass.
 fn spares_needed(k: usize, loss: f64) -> usize {
     let loss = loss.clamp(0.0, 0.5);
-    (1..BLOCK).find(|&m| more_lost(k + m, m, loss) < GOES_MISSING).unwrap_or(BLOCK)
+    let mut exactly = (1.0 - loss).powi(k as i32);
+    let mut delivered = exactly;
+    for m in 1..BLOCK {
+        exactly *= (k + m - 1) as f64 * loss / m as f64;
+        delivered += exactly;
+        if 1.0 - delivered < GOES_MISSING {
+            return m;
+        }
+    }
+    BLOCK
 }
 
 /// The datagrams that carry piece `number` where a datagram has `room` bytes, with the spares it takes on a
@@ -102,28 +81,36 @@ pub fn cut(number: u32, piece: &[u8], room: usize, loss: f64, least: f64) -> Vec
     // As few shards as fit, all of the same length, the last filled up with zeros.
     let count = piece.len().div_ceil(room - HEAD).max(1);
     let length = piece.len().div_ceil(count).max(1);
-    let mut padded = piece.to_vec();
-    padded.resize(count * length, 0);
-    let shards: Vec<&[u8]> = padded.chunks(length).collect();
     let blocks = count.div_ceil(BLOCK);
-    let mut datagrams = Vec::new();
+    let mut datagrams = Vec::with_capacity(count);
     let mut before = 0;
     for block in 0..blocks {
         let k = count / blocks + usize::from(block < count % blocks);
         let m = spares_needed(k, loss).max((k as f64 * least) as usize);
-        let block = &shards[before..before + k];
-        let spares = spares(block, m);
-        for (index, shard) in block.iter().copied().chain(spares.iter().map(Vec::as_slice)).enumerate() {
+        let data = piece.get(before * length..).unwrap_or_default().chunks(length).take(k);
+        for index in 0..k + m {
             let mut datagram = Vec::with_capacity(HEAD + length);
             datagram.push(ws::VIDEO);
             datagram.extend(number.to_be_bytes());
             datagram.extend(&(piece.len() as u32).to_be_bytes()[1..]);
             datagram.extend((before as u16).to_be_bytes());
             datagram.extend([k as u8, m as u8, index as u8]);
-            datagram.extend(shard);
+            datagram.resize(HEAD + length, 0);
+            if index < k {
+                let shard = data.clone().nth(index).unwrap_or_default();
+                datagram[HEAD..HEAD + shard.len()].copy_from_slice(shard);
+            } else {
+                for (i, shard) in data.clone().enumerate() {
+                    add(&mut datagram[HEAD..], shard, factor(index - k, i));
+                }
+            }
             datagrams.push(datagram);
         }
         before += k;
+    }
+    // Spread consecutive losses across blocks. Keep probes in block order for periodic drops.
+    if blocks > 1 && least == 0.0 {
+        datagrams.sort_by_key(|packet| packet[HEAD - 1]);
     }
     datagrams
 }
@@ -139,59 +126,44 @@ mod tests {
         let length = first.len() - HEAD;
         let mut piece = vec![0; piece_length.div_ceil(length).max(1) * length];
         let mut covered = 0;
-        let mut bases: Vec<usize> =
-            datagrams.iter().map(|datagram| u16::from_be_bytes([datagram[8], datagram[9]]).into()).collect();
-        bases.sort();
-        bases.dedup();
-        for base in bases {
-            let of_block: Vec<&&Vec<u8>> = datagrams
-                .iter()
-                .filter(|datagram| usize::from(u16::from_be_bytes([datagram[8], datagram[9]])) == base)
-                .collect();
-            let (k, m) = (of_block[0][10] as usize, of_block[0][11] as usize);
-            let mut shards: Vec<Option<Vec<u8>>> = vec![None; k + m];
-            for datagram in of_block {
-                shards[datagram[12] as usize] = Some(datagram[HEAD..].to_vec());
-            }
-            let missing: Vec<usize> = (0..k).filter(|&index| shards[index].is_none()).collect();
-            let spares: Vec<usize> = (0..m).filter(|&spare| shards[k + spare].is_some()).take(missing.len()).collect();
-            if spares.len() < missing.len() {
+        let mut blocks = std::collections::BTreeMap::new();
+        for packet in datagrams {
+            let base = u16::from_be_bytes([packet[8], packet[9]]) as usize;
+            blocks.entry(base).or_insert_with(Vec::new).push(*packet);
+        }
+        for (base, packets) in blocks {
+            let k = packets[0][10] as usize;
+            if packets.len() < k {
                 return None;
             }
-            // Each spare, less what the shards that are there contribute to it, is a sum of the missing ones:
-            // as many equations as unknowns, solved by elimination.
-            let mut sums: Vec<Vec<u8>> = spares
+            // Solve the first k equations, including the identity rows for intact shards.
+            let mut rows: Vec<Vec<u8>> = packets
                 .iter()
-                .map(|&spare| {
-                    let mut sum = shards[k + spare].clone().unwrap();
-                    for index in (0..k).filter(|index| !missing.contains(index)) {
-                        add(&mut sum, shards[index].as_ref().unwrap(), factor(spare, index));
-                    }
-                    sum
+                .take(k)
+                .map(|packet| {
+                    let index = packet[HEAD - 1] as usize;
+                    let mut row: Vec<_> =
+                        (0..k).map(|i| if index < k { u8::from(i == index) } else { factor(index - k, i) }).collect();
+                    row.extend(&packet[HEAD..]);
+                    row
                 })
                 .collect();
-            let mut factors: Vec<Vec<u8>> =
-                spares.iter().map(|&spare| missing.iter().map(|&index| factor(spare, index)).collect()).collect();
-            for column in 0..missing.len() {
-                let pivot = (column..missing.len()).find(|&row| factors[row][column] != 0).unwrap();
-                factors.swap(column, pivot);
-                sums.swap(column, pivot);
-                let scale = FIELD.1[factors[column][column] as usize];
-                factors[column] =
-                    factors[column].iter().map(|&factor| FIELD.0[scale as usize][factor as usize]).collect();
-                sums[column] = sums[column].iter().map(|&byte| FIELD.0[scale as usize][byte as usize]).collect();
-                for row in (0..missing.len()).filter(|&row| row != column) {
-                    let times = factors[row][column];
-                    let (pivot_factors, pivot_sum) = (factors[column].clone(), sums[column].clone());
-                    add(&mut factors[row], &pivot_factors, times);
-                    add(&mut sums[row], &pivot_sum, times);
+            for col in 0..k {
+                let pivot = rows[col..].iter().position(|row| row[col] != 0)?;
+                rows.swap(col, col + pivot);
+                let scale = &FIELD.0[FIELD.1[rows[col][col] as usize] as usize];
+                let (above, rest) = rows.split_at_mut(col);
+                let (pivot, below) = rest.split_first_mut()?;
+                for byte in &mut *pivot {
+                    *byte = scale[*byte as usize];
+                }
+                for row in above.iter_mut().chain(below).filter(|row| row[col] != 0) {
+                    let by = row[col];
+                    add(row, pivot, by);
                 }
             }
-            for (&index, sum) in missing.iter().zip(sums) {
-                shards[index] = Some(sum);
-            }
-            for (index, shard) in shards.into_iter().take(k).enumerate() {
-                piece[(base + index) * length..][..length].copy_from_slice(&shard.unwrap());
+            for (i, row) in rows.iter().enumerate() {
+                piece[(base + i) * length..][..length].copy_from_slice(&row[k..]);
             }
             covered += k;
         }
@@ -265,6 +237,8 @@ mod tests {
         let datagrams = cut(7, &noise(200_000), 1200, 0.05, 0.0);
         let shards = 200_000usize.div_ceil(1200 - HEAD);
         assert_eq!(datagrams.len(), shards + shards.div_ceil(BLOCK) * 12);
+        // A single burst longer than one block's redundancy is spread over all three.
+        assert_eq!(join(&datagrams.iter().skip(30).collect::<Vec<_>>()), Some(noise(200_000)));
     }
 
     #[test]

@@ -3,6 +3,8 @@
 //! long as the stream wants them.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+#[cfg(any(test, not(target_os = "macos")))]
+use std::time::{Duration, Instant};
 
 pub struct Settings {
     pub kbps: u32,
@@ -39,7 +41,10 @@ pub const HEIGHTS: [usize; 4] = [1080, 720, 540, 360];
 pub struct Shared {
     /// The host's screens, where every session's pointer finds them: a capture that looks at them anew says so here.
     pub screens: std::sync::Arc<crate::screen::Layout>,
+    /// Latest move injected for a touch client. Its video echoes the count so drags follow the picture.
+    pub touch_move: AtomicU32,
     pub stop: AtomicBool,
+    pub snapshot: Option<crate::stream::snapshot::Request>,
     /// Set by the session when its client needs a frame it can decode without any before it,
     pub fresh: AtomicBool,
     /// and when it lost frames after the one `confirmed` says: it needs one it can decode from that one on.
@@ -58,7 +63,7 @@ pub struct Shared {
     /// How long the client took to decode a frame lately, in microseconds, as it says once a second; 0 until
     /// it has.
     pub decode_micros: AtomicU32,
-    /// How many frames the bitrate left coarser than they should be, since the session last asked.
+    /// Frames limited by bitrate, including reduced pictures waiting for enough room to grow.
     pub coarse: AtomicU32,
 }
 
@@ -110,9 +115,28 @@ pub enum Output<'a> {
 /// Receives what the capture puts out; returns false once nobody is listening any more.
 pub type Sink = Box<dyn FnMut(Output) -> bool + Send>;
 
+/// Stay on the frame clock. After a missed interval or idle desktop, begin a new interval at capture time so
+/// there is no burst of overdue frames.
+#[cfg(any(test, not(target_os = "macos")))]
+pub fn next_frame(due: Instant, started: Instant, interval: Duration) -> Instant {
+    if started >= due + interval { started + interval } else { due + interval }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_deadlines_follow_the_requested_rate_and_restart_after_a_stall() {
+        let start = Instant::now();
+        let interval = Duration::from_secs(1) / 60;
+        let second = next_frame(start, start, interval);
+        assert_eq!(second, start + interval);
+        let late = Duration::from_micros(800);
+        assert_eq!(next_frame(second, second + late, interval), start + 2 * interval);
+        let resumed = second + Duration::from_secs(1);
+        assert_eq!(next_frame(second, resumed, interval), resumed + interval);
+    }
 
     #[test]
     fn a_shape_gets_its_colours_back_from_under_the_alpha() {

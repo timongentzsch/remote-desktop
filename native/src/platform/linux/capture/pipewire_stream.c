@@ -187,10 +187,22 @@ static void keep_pointer(struct screen *screen, const struct spa_buffer *buffer)
 {
     const struct spa_meta *meta = spa_buffer_find_meta(buffer, SPA_META_Cursor);
     const struct spa_meta_cursor *cursor = meta ? meta->data : NULL;
-    if (!cursor || meta->size < sizeof *cursor || !spa_meta_cursor_is_valid(cursor) || !cursor->bitmap_offset
+    if (!cursor || meta->size < sizeof *cursor || !spa_meta_cursor_is_valid(cursor)
+        || cursor->bitmap_offset < sizeof *cursor
         || (uint64_t)cursor->bitmap_offset + sizeof(struct spa_meta_bitmap) > meta->size)
         return;
     const struct spa_meta_bitmap *bitmap = SPA_PTROFF(cursor, cursor->bitmap_offset, const struct spa_meta_bitmap);
+    /* An absent bitmap is unchanged. A valid bitmap with no image hides the pointer. */
+    if (!spa_meta_bitmap_is_valid(bitmap))
+        return;
+    if (!bitmap->offset) {
+        screen->pointer.width = screen->pointer.height = 0;
+        screen->pointer.hot_x = screen->pointer.hot_y = 0;
+        screen->pointer.fresh = 1;
+        return;
+    }
+    if (bitmap->offset < sizeof *bitmap)
+        return;
     uint32_t width = bitmap->size.width, height = bitmap->size.height;
     int swapped = bitmap->format == SPA_VIDEO_FORMAT_RGBA;
     if (!width || !height || width > POINTER_SIDE || height > POINTER_SIDE || bitmap->stride < (int32_t)width * 4

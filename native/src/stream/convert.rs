@@ -16,8 +16,6 @@ use std::sync::Arc;
 use pic_scale::{ImageSize, ImageStore, ImageStoreMut, Resampling, ResamplingFunction, Scaler};
 use yuv::{BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix};
 
-use super::encode::Plane;
-
 /// Fills the encoder's planes from `pixels` of `width` x `height` (rows of `stride` bytes, four bytes per pixel in
 /// B, G, R, x order, or in R, G, B, x where `red_first`). With `stacked`, a buffer to work in, the encoder's
 /// planes are of twice the height and get the picture with full colour detail packed in (see above).
@@ -25,25 +23,34 @@ pub fn bgrx_to_yuv(
     pixels: &[u8],
     stride: usize,
     (width, height): (usize, usize),
-    planes: [Plane; 3],
+    planes: [&mut [u8]; 3],
     mut stacked: Option<&mut Vec<u8>>,
     red_first: bool,
 ) {
     let [y, u, v] = planes;
     // Stacked, the brightness goes straight to the top half; the colour, at full size, first to `colour`.
-    let (convert, u_plane, v_plane) = match stacked.as_deref_mut() {
+    let (convert, u_plane, v_plane, chroma_stride) = match stacked.as_deref_mut() {
         Some(colour) => {
             colour.resize(2 * width * height, 0);
             let (full_u, full_v) = colour.split_at_mut(width * height);
             let convert = if red_first { yuv::rgba_to_yuv444 } else { yuv::bgra_to_yuv444 };
-            (convert, (full_u, width), (full_v, width))
+            (convert, full_u, full_v, width)
         }
         None => {
             let convert = if red_first { yuv::rgba_to_yuv420 } else { yuv::bgra_to_yuv420 };
-            (convert, (&mut *u.bytes, u.stride), (&mut *v.bytes, v.stride))
+            (convert, &mut *u, &mut *v, width / 2)
         }
     };
-    let mut image = planar((&mut *y.bytes, y.stride), u_plane, v_plane, (width, height));
+    let mut image = YuvPlanarImageMut {
+        y_plane: BufferStoreMut::Borrowed(y),
+        y_stride: width as u32,
+        u_plane: BufferStoreMut::Borrowed(u_plane),
+        u_stride: chroma_stride as u32,
+        v_plane: BufferStoreMut::Borrowed(v_plane),
+        v_stride: chroma_stride as u32,
+        width: width as u32,
+        height: height as u32,
+    };
     convert(&mut image, pixels, stride as u32, YuvRange::Full, YuvStandardMatrix::Bt709, YuvConversionMode::Balanced)
         .expect("the planes were allocated for this picture size");
     if let Some(colour) = stacked {
@@ -51,49 +58,31 @@ pub fn bgrx_to_yuv(
     }
 }
 
-fn planar<'a>(
-    (y, y_stride): (&'a mut [u8], usize),
-    (u, u_stride): (&'a mut [u8], usize),
-    (v, v_stride): (&'a mut [u8], usize),
-    (width, height): (usize, usize),
-) -> YuvPlanarImageMut<'a, u8> {
-    YuvPlanarImageMut {
-        y_plane: BufferStoreMut::Borrowed(y),
-        y_stride: y_stride as u32,
-        u_plane: BufferStoreMut::Borrowed(u),
-        u_stride: u_stride as u32,
-        v_plane: BufferStoreMut::Borrowed(v),
-        v_stride: v_stride as u32,
-        width: width as u32,
-        height: height as u32,
-    }
-}
-
 /// Packs full-size colour planes (`colour` holds U, then V, `width` x `height` each) into a 4:2:0 picture of
 /// twice the height whose top half's brightness is in place already.
-fn stack(colour: &[u8], (width, height): (usize, usize), [y, u, v]: [Plane; 3]) {
+fn stack(colour: &[u8], (width, height): (usize, usize), [y, u, v]: [&mut [u8]; 3]) {
     let (full_u, full_v) = colour.split_at(width * height);
     let (half_width, half_height) = (width / 2, height / 2);
     for row in 0..half_height {
         let (even, odd) = (2 * row * width, (2 * row + 1) * width);
-        let (top, bottom) = (row * u.stride, (half_height + row) * u.stride);
-        let tile = |quarter: usize| (height + quarter * half_height + row) * y.stride;
+        let (top, bottom) = (row * half_width, (half_height + row) * half_width);
+        let tile = |quarter: usize| (height + quarter * half_height + row) * width;
         for column in 0..half_width {
             let (left, right) = (2 * column, 2 * column + 1);
-            u.bytes[top + column] = full_u[even + left];
-            v.bytes[top + column] = full_v[even + left];
-            u.bytes[bottom + column] = full_u[odd + right];
-            v.bytes[bottom + column] = full_v[odd + right];
-            y.bytes[tile(0) + column] = full_u[even + right];
-            y.bytes[tile(0) + half_width + column] = full_u[odd + left];
-            y.bytes[tile(1) + column] = full_v[even + right];
-            y.bytes[tile(1) + half_width + column] = full_v[odd + left];
+            u[top + column] = full_u[even + left];
+            v[top + column] = full_v[even + left];
+            u[bottom + column] = full_u[odd + right];
+            v[bottom + column] = full_v[odd + right];
+            y[tile(0) + column] = full_u[even + right];
+            y[tile(0) + half_width + column] = full_u[odd + left];
+            y[tile(1) + column] = full_v[even + right];
+            y[tile(1) + half_width + column] = full_v[odd + left];
         }
     }
 }
 
 /// A BGRx pixel's size: blue, green, red and a byte that is ignored.
-pub const BYTES_PER_PIXEL: usize = 4;
+const BYTES_PER_PIXEL: usize = 4;
 
 /// Shrinks pictures of BGRx pixels from one size to a smaller one. The work is planned once for the two sizes;
 /// pic-scale does it with the processor's vector instructions.
@@ -101,7 +90,7 @@ pub struct Shrinker {
     plan: Arc<Resampling<u8, BYTES_PER_PIXEL>>,
     scratch: Vec<u8>,
     from: (usize, usize),
-    to: (usize, usize),
+    out: ImageStoreMut<'static, u8, BYTES_PER_PIXEL>,
 }
 
 impl Shrinker {
@@ -113,14 +102,12 @@ impl Shrinker {
         let plan = Scaler::new(ResamplingFunction::Area)
             .plan_rgba_resampling(size(from), size(to), false)
             .map_err(|error| format!("cannot shrink the picture: {error}"))?;
-        Ok(Self { scratch: plan.alloc_scratch(), plan, from, to })
+        Ok(Self { scratch: plan.alloc_scratch(), plan, from, out: ImageStoreMut::alloc(to.0, to.1) })
     }
 
-    /// Shrinks `pixels`, in rows `stride` bytes apart, into `out`, which gets rows of `to.0 * BYTES_PER_PIXEL`
-    /// bytes.
-    pub fn shrink(&mut self, pixels: &[u8], stride: usize, out: &mut Vec<u8>) {
-        let ((width, height), (to_width, to_height)) = (self.from, self.to);
-        out.resize(to_width * to_height * BYTES_PER_PIXEL, 0);
+    /// Returns the resized picture and its stride, reusing the destination on every frame.
+    pub fn shrink(&mut self, pixels: &[u8], stride: usize) -> (&[u8], usize) {
+        let (width, height) = self.from;
         let source = ImageStore::<u8, BYTES_PER_PIXEL> {
             buffer: Cow::Borrowed(pixels),
             channels: BYTES_PER_PIXEL,
@@ -129,11 +116,10 @@ impl Shrinker {
             stride,
             bit_depth: 8,
         };
-        let shrunk = ImageStoreMut::borrow(out, to_width, to_height)
-            .and_then(|mut into| self.plan.resample_with_scratch(&source, &mut into, &mut self.scratch));
-        if let Err(error) = shrunk {
+        if let Err(error) = self.plan.resample_with_scratch(&source, &mut self.out, &mut self.scratch) {
             warn!("could not shrink the picture: {error}");
         }
+        (self.out.as_bytes(), self.out.stride())
     }
 }
 
@@ -154,11 +140,7 @@ mod tests {
                 // A 2x2 picture: 2x4 brightness when stacked, one colour sample a plane in each half.
                 let rows = if stacked { 4 } else { 2 };
                 let (mut y, mut u, mut v) = (vec![0; 2 * rows], vec![0; rows / 2], vec![0; rows / 2]);
-                let planes = [
-                    Plane { bytes: &mut y, stride: 2 },
-                    Plane { bytes: &mut u, stride: 1 },
-                    Plane { bytes: &mut v, stride: 1 },
-                ];
+                let planes = [&mut y[..], &mut u[..], &mut v[..]];
                 let mut colour_buffer = Vec::new();
                 bgrx_to_yuv(&pixels, 8, (2, 2), planes, stacked.then_some(&mut colour_buffer), red_first);
                 assert_eq!((y[0], u[0], v[0]), expected, "{colour:?} stacked={stacked} red_first={red_first}");
@@ -198,11 +180,7 @@ mod tests {
         let (mut y, mut u, mut v) =
             (vec![0; width * 2 * height], vec![0; width / 2 * height], vec![0; width / 2 * height]);
         let mut colour = Vec::new();
-        let planes = [
-            Plane { bytes: &mut y, stride: width },
-            Plane { bytes: &mut u, stride: width / 2 },
-            Plane { bytes: &mut v, stride: width / 2 },
-        ];
+        let planes = [&mut y[..], &mut u[..], &mut v[..]];
         bgrx_to_yuv(&pixels, width * BYTES_PER_PIXEL, (width, height), planes, Some(&mut colour), false);
         let (expected_u, expected_v) = colour.split_at(width * height);
         let (full_u, full_v) = unstack(&y, &u, &v, (width, height));
@@ -221,8 +199,9 @@ mod tests {
             _ => [7; BYTES_PER_PIXEL],
         };
         let pixels: Vec<u8> = (0..height).flat_map(|_| (0..65).flat_map(pixel)).collect();
-        let mut out = Vec::new();
-        Shrinker::new((width, height), (32, 4)).unwrap().shrink(&pixels, stride, &mut out);
+        let mut shrinker = Shrinker::new((width, height), (32, 4)).unwrap();
+        let (out, row_bytes) = shrinker.shrink(&pixels, stride);
+        assert_eq!(row_bytes, 32 * BYTES_PER_PIXEL);
         assert_eq!(out.len(), 32 * 4 * BYTES_PER_PIXEL);
         let row: Vec<u8> = out[..32 * BYTES_PER_PIXEL].iter().step_by(BYTES_PER_PIXEL).copied().collect();
         assert!(row[4..12].iter().all(|&value| value.abs_diff(128) <= 1), "stripes turn grey: {row:?}");

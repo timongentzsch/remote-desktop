@@ -8,7 +8,7 @@ mod ext;
 mod wlr;
 
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_output::WlOutput;
@@ -46,7 +46,7 @@ fn capture(stream: Stream) -> Result<Stream, String> {
     let shm: WlShm = bind(&globals, &queue)?;
     // Buffers on the GPU are made with modifiers, which linux-dmabuf takes from version 3 on.
     let dmabuf = bind_versions::<ZwpLinuxDmabufV1, _>(&globals, &queue, 3..=3).ok();
-    let output = compositor::output(&globals, &queue, stream.settings.screen.as_deref())?;
+    let output = compositor::output(&globals, &queue, &stream)?;
 
     // A sleeping display produces no frames, so it is switched on first where the compositor allows that.
     let power = bind::<ZwlrOutputPowerManagerV1, _>(&globals, &queue)
@@ -68,7 +68,7 @@ fn capture(stream: Stream) -> Result<Stream, String> {
         gpu_refused: false,
         awake: power.is_none(),
         frame_pending: false,
-        requested: Instant::now() - Duration::from_secs(1),
+        due: Instant::now(),
     };
     capture.request_frame(&queue);
     while capture.stream.wanted() {
@@ -130,7 +130,7 @@ struct Capture {
     /// display never arrives, even after it wakes.
     awake: bool,
     frame_pending: bool,
-    requested: Instant,
+    due: Instant,
 }
 
 impl Capture {
@@ -216,21 +216,21 @@ impl Capture {
             return;
         }
         // Hold the request back when the screen changes faster than the wanted frame rate.
-        let due = self.requested + self.stream.frame_interval();
-        let wait = || std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        let wait = || {
+            std::thread::sleep(self.due.saturating_duration_since(Instant::now()));
+            crate::capture::next_frame(self.due, Instant::now(), self.stream.frame_interval())
+        };
         match (&mut self.protocol, &self.pixels) {
-            // The standard protocol first says what buffer it wants; the request follows that.
-            (Protocol::Standard(_), None) => return,
+            (Protocol::Standard(_), None) => return, // wait for the compositor's buffer requirements
             (Protocol::Standard(session), Some(pixels)) => {
-                wait();
+                self.due = wait();
                 session.request(pixels, queue);
             }
             (Protocol::Wlroots(screencopy), _) => {
-                wait();
+                self.due = wait();
                 screencopy.request(queue);
             }
         }
-        self.requested = Instant::now();
         self.frame_pending = true;
     }
 

@@ -20,7 +20,7 @@ const CEILING_LIMIT: i64 = 50000;
 const PATIENCE: i64 = 100;
 const PATIENCES: (i64, i64) = (25, 400);
 /// The panel's values: the pointer painted into the picture, sound, colour detail, size.
-const CURSOR_PAINTED: &str = "yes";
+pub(super) const CURSOR_PAINTED: &str = "yes";
 const SOUND_ON: &str = "on";
 const CHROMA_FULL: &str = "444";
 const CHROMA_REDUCED: &str = "420";
@@ -32,6 +32,7 @@ const SIZE_HOST: &str = "host";
 /// A login as the client sent it.
 pub struct Login {
     pub password: String,
+    pub auto_cursor: bool,
     pub settings: Settings,
     /// The highest bitrate it wants, in kbit/s, and how long it would rather have video fall behind than see
     /// the picture made coarser, in milliseconds.
@@ -69,6 +70,7 @@ impl Login {
             hevc: login["hevc"] == true,
         };
         Self {
+            auto_cursor: login["cursor"] == "auto",
             password: login["password"].as_str().unwrap_or("").to_owned(),
             settings,
             ceiling,

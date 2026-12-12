@@ -21,7 +21,6 @@ struct Raw {
 #[repr(C)]
 struct Ops {
     name: *const c_char,
-    plane: unsafe extern "C" fn(*mut Raw, c_int, *mut c_int) -> *mut u8,
     headers: unsafe extern "C" fn(*mut Raw, *mut *mut u8, *mut c_int) -> c_int,
     encode: unsafe extern "C" fn(*mut Raw, *const Request, *mut *mut u8, *mut c_int, *mut c_int) -> c_int,
     set_rate: unsafe extern "C" fn(*mut Raw, c_int, c_int, c_int) -> c_int,
@@ -41,7 +40,7 @@ unsafe extern "C" {
 /// that stands still and is refined (see stream/mod.rs). A still picture is looked at closely and costs nothing
 /// once it is sharp, so it is made sharper than moving ones, which would cost that much on every frame.
 pub const MOVING_QUALITY: u32 = 20;
-pub const STILL_QUALITY: u32 = 15;
+pub const STILL_QUALITY: u32 = 12;
 
 /// For how many milliseconds of the bitrate cap one frame may take what it allows, at most. A frame that takes
 /// more of the link's time than the client has patience for holds up those behind it, so the stream allows a
@@ -106,6 +105,7 @@ struct Request {
     id: i64,
     kind: c_int,
     confirmed: i64,
+    planes: [*mut u8; 3],
 }
 
 /// What the stream is encoded as, as nal.h numbers it.
@@ -138,12 +138,6 @@ pub struct GpuBuffer {
     pub offset: u32,
     pub pitch: u32,
     pub modifier: u64,
-}
-
-/// One plane of the picture to encode.
-pub struct Plane<'a> {
-    pub bytes: &'a mut [u8],
-    pub stride: usize,
 }
 
 pub struct Encoded<'a> {
@@ -203,6 +197,8 @@ fn gpu_open(setup: &Setup) -> *mut Raw {
 
 pub struct Encoder {
     raw: *mut Raw,
+    // Lazily allocated for CPU capture. A GPU picture needs no staging buffers.
+    picture: Option<[Vec<u8>; 3]>,
     ops: &'static Ops,
     pub width: usize,
     pub height: usize,
@@ -232,20 +228,17 @@ impl Encoder {
         let name = unsafe { CStr::from_ptr(ops.name) }.to_str().unwrap_or("?");
         let codec = if codec == Codec::Hevc as c_int { Codec::Hevc } else { Codec::H264 };
         let (width, height) = (setup.width as usize, setup.height as usize);
-        Some(Self { raw, ops, width, height, gpu, name, codec })
+        Some(Self { raw, picture: Some(Default::default()), ops, width, height, gpu, name, codec })
     }
 
-    /// The Y, U and V planes to fill before calling `encode`.
-    pub fn planes(&mut self) -> [Plane<'_>; 3] {
-        [(0, self.height), (1, self.height / 2), (2, self.height / 2)].map(|(index, rows)| {
-            let mut stride = 0;
-            // The wrapper owns the planes for the encoder's lifetime; each is at least stride * rows bytes.
-            let pointer = unsafe { (self.ops.plane)(self.raw, index, &mut stride) };
-            Plane {
-                bytes: unsafe { slice::from_raw_parts_mut(pointer, stride as usize * rows) },
-                stride: stride as usize,
-            }
-        })
+    /// Tightly packed Y, U and V, kept for refinements until the next capture.
+    pub fn planes(&mut self) -> [&mut [u8]; 3] {
+        let luma = self.width * self.height;
+        let picture = self.picture.get_or_insert_default();
+        for (plane, size) in picture.iter_mut().zip([luma, luma / 4, luma / 4]) {
+            plane.resize(size, 0);
+        }
+        picture.each_mut().map(Vec::as_mut_slice)
     }
 
     /// The decoder configuration record describing this stream (see record.rs).
@@ -291,14 +284,23 @@ impl Encoder {
     /// Takes the picture in that buffer as the next to encode, instead of the planes.
     #[cfg(target_os = "linux")]
     pub fn take_gpu_picture(&mut self) -> bool {
-        self.ops.take_gpu_picture.is_some_and(|take| unsafe { take(self.raw) } == 0)
+        let taken = self.ops.take_gpu_picture.is_some_and(|take| unsafe { take(self.raw) } == 0);
+        if taken {
+            self.picture = None;
+        }
+        taken
     }
 
     /// Encodes the picture in `planes` as frame `id`, which counts up from frame to frame, and as `want` says.
     /// `confirmed` is the latest frame the client is known to have, which tells the encoder what to keep.
     pub fn encode(&mut self, id: u64, want: Want, confirmed: Option<u64>) -> Option<Encoded<'_>> {
         let confirmed = confirmed.map_or(-1, |frame| frame as i64);
-        let request = Request { id: id as i64, kind: want as c_int, confirmed };
+        let planes = match &mut self.picture {
+            None => [ptr::null_mut(); 3],
+            Some(picture) if picture[0].is_empty() => return None,
+            Some(picture) => picture.each_mut().map(Vec::as_mut_ptr),
+        };
+        let request = Request { id: id as i64, kind: want as c_int, confirmed, planes };
         let (mut data, mut keyframe, mut flags) = (ptr::null_mut(), 0, 0);
         let size = unsafe { (self.ops.encode)(self.raw, &request, &mut data, &mut keyframe, &mut flags) };
         // The access unit stays valid until the next call into the encoder, which needs `&mut self`.
@@ -329,6 +331,12 @@ mod tests {
     /// Held by a test while it uses the GPU's encoder, which only one can have at a time.
     static GPU: Mutex<()> = Mutex::new(());
 
+    const VAAPI: &str = "vaapi";
+    const NVENC: &str = "nvenc";
+    fn setup() -> Setup {
+        Setup::new(640, 480, 60, 2000, 0)
+    }
+
     /// The encoders to test: x264 at each effort, and the GPU's if this machine has one.
     fn encoders(width: usize, height: usize, kbps: u32) -> Vec<Encoder> {
         let software = (0..EFFORTS)
@@ -343,9 +351,11 @@ mod tests {
 
     /// Fills the encoder's planes with a picture full of fine detail.
     fn draw_detail(encoder: &mut Encoder) {
+        let width = encoder.width;
         for (index, plane) in encoder.planes().into_iter().enumerate() {
-            for (i, byte) in plane.bytes.iter_mut().enumerate() {
-                let (x, y) = (i % plane.stride, i / plane.stride);
+            let stride = if index == 0 { width } else { width / 2 };
+            for (i, byte) in plane.iter_mut().enumerate() {
+                let (x, y) = (i % stride, i / stride);
                 *byte = ((x * 7) ^ (y * 13) ^ (index * 90)) as u8;
             }
         }
@@ -358,6 +368,7 @@ mod tests {
         let _alone = GPU.lock();
         // The GPU's encoder has a minimum picture size well above x264's.
         for mut encoder in encoders(256, 256, 1000) {
+            assert!(encoder.encode(0, Want::Next, None).is_none(), "no picture yet");
             let configuration = encoder.configuration();
             assert_eq!(configuration[0], 1, "an avcC record");
             // x264 uses the baseline profile at its least effort and the high one above.
@@ -365,7 +376,7 @@ mod tests {
             assert!(profiles.contains(&configuration[1]), "the stream's profile");
             for (frame, expect_keyframe) in [(0, true), (1, false)] {
                 for plane in encoder.planes() {
-                    plane.bytes.fill(100 + frame * 50);
+                    plane.fill(100 + frame * 50);
                 }
                 let encoded = encoder.encode(frame as u64, Want::Next, None).expect("a frame in gives a frame out");
                 let length = u32::from_be_bytes(encoded.unit[..4].try_into().unwrap()) as usize;
@@ -385,8 +396,7 @@ mod tests {
     #[test]
     fn nvenc_encodes_for_one_session_at_a_time() {
         let _alone = GPU.lock();
-        let open =
-            || Encoder::open_on(true, Setup::new(640, 480, 60, 2000, 0)).filter(|encoder| encoder.name == "nvenc");
+        let open = || Encoder::open_on(true, setup()).filter(|encoder| encoder.name == NVENC);
         let Some(first) = open() else { return }; // this machine's GPU has no such encoder
         assert!(open().is_none(), "a second encoder while the first is open");
         drop(first);
@@ -398,7 +408,7 @@ mod tests {
     #[test]
     fn the_gpu_encodes_hevc_for_a_client_that_decodes_it() {
         let _alone = GPU.lock();
-        let setup = Setup { hevc: 1, ..Setup::new(640, 480, 60, 2000, 0) };
+        let setup = Setup { hevc: 1, ..setup() };
         let Some(mut encoder) = Encoder::open_on(true, setup) else { return };
         if encoder.codec != Codec::Hevc {
             return; // this machine's GPU does not encode HEVC
@@ -420,29 +430,12 @@ mod tests {
     #[test]
     fn hevc_recovers_from_a_frame_the_client_has() {
         let _alone = GPU.lock();
-        let setup = Setup { hevc: 1, ..Setup::new(640, 480, 60, 2000, 0) };
-        let vaapi = |encoder: &Encoder| encoder.codec == Codec::Hevc && encoder.name == "vaapi";
-        let Some(mut encoder) = Encoder::open_on(true, setup).filter(vaapi) else {
+        let setup = Setup { hevc: 1, ..setup() };
+        let vaapi = |encoder: &Encoder| encoder.codec == Codec::Hevc && encoder.name == VAAPI;
+        let Some(encoder) = Encoder::open_on(true, setup).filter(vaapi) else {
             return; // this machine's GPU does not encode HEVC through VA-API
         };
-        draw_detail(&mut encoder);
-        let mut encode = |id, want, confirmed| {
-            encoder.planes()[0].bytes[id as usize * 100] ^= 0xFF; // a little changes from frame to frame
-            let encoded = encoder.encode(id, want, confirmed).expect("a frame in gives a frame out");
-            (encoded.unit.len(), encoded.keyframe, encoded.recovered, (encoded.unit[4] >> 1) & 0x3F)
-        };
-        let (first, ..) = encode(0, Want::Next, None);
-        for id in 1..5 {
-            encode(id, Want::Next, None);
-        }
-        // The client has frame 2 but lost 3 and 4.
-        let (size, keyframe, recovered, nal_type) = encode(5, Want::Recover, Some(2));
-        assert_eq!((keyframe, recovered, nal_type), (false, true, 1), "a frame that refers to frame 2");
-        assert!(size * 4 < first, "and is far smaller than a keyframe: {size} against {first}");
-        assert!(!encode(6, Want::Next, Some(2)).1, "the stream goes on from it");
-        // Nothing before frame 2 was kept, as the client had that one.
-        let (_, keyframe, recovered, nal_type) = encode(7, Want::Recover, Some(1));
-        assert_eq!((keyframe, recovered, nal_type), (true, false, 19), "an IDR");
+        recovers(encoder);
     }
 
     /// x264, and NVIDIA's encoder where there is one, in H.264 and in HEVC, recover the same way, from any of the
@@ -450,11 +443,11 @@ mod tests {
     #[test]
     fn the_last_frames_are_kept_to_recover_from() {
         let _alone = GPU.lock();
-        let setup = Setup::new(640, 480, 60, 2000, 0);
+        let setup = setup();
         let x264 = Encoder::open_on(false, setup).expect("x264 opens");
         recovers(x264);
         for hevc in [0, 1] {
-            let nvenc = |encoder: &Encoder| encoder.name == "nvenc" && (encoder.codec == Codec::Hevc) == (hevc == 1);
+            let nvenc = |encoder: &Encoder| encoder.name == NVENC && (encoder.codec == Codec::Hevc) == (hevc == 1);
             if let Some(encoder) = Encoder::open_on(true, Setup { hevc, ..setup }).filter(nvenc) {
                 recovers(encoder);
             }
@@ -463,24 +456,33 @@ mod tests {
 
     fn recovers(mut encoder: Encoder) {
         let name = format!("{} {}", encoder.name, encoder.codec.name());
+        let vaapi = encoder.name == VAAPI;
         draw_detail(&mut encoder);
         let mut encode = |id, want, confirmed| {
-            encoder.planes()[0].bytes[id as usize * 100] ^= 0xFF; // a little changes from frame to frame
+            encoder.planes()[0][id as usize * 100] ^= 0xFF; // a little changes from frame to frame
             let encoded = encoder.encode(id, want, confirmed).expect("a frame in gives a frame out");
-            (encoded.unit.len(), encoded.keyframe, encoded.recovered)
+            (encoded.unit.len(), encoded.keyframe, encoded.recovered, (encoded.unit[4] >> 1) & 0x3F)
         };
         let (first, ..) = encode(0, Want::Next, None);
         for id in 1..5 {
             encode(id, Want::Next, None);
         }
-        let (size, keyframe, recovered) = encode(5, Want::Recover, Some(2));
+        let (size, keyframe, recovered, nal_type) = encode(5, Want::Recover, Some(2));
         assert_eq!((keyframe, recovered), (false, true), "{name}: a frame that refers to frame 2");
         assert!(size * 4 < first, "{name}: and is far smaller than a keyframe: {size} against {first}");
         println!("{name}: a frame that goes on from frame 2 takes {size} bytes, a keyframe {first}");
+        if vaapi {
+            assert_eq!(nal_type, 1, "HEVC TRAIL_R");
+            assert!(!encode(6, Want::Next, Some(2)).1, "the stream goes on from it");
+            // Nothing before frame 2 was kept, as the client had that one.
+            let (_, keyframe, recovered, nal_type) = encode(7, Want::Recover, Some(1));
+            assert_eq!((keyframe, recovered, nal_type), (true, false, 19), "an IDR");
+            return;
+        }
         for id in 6..40 {
             encode(id, Want::Next, Some(id - 1));
         }
-        let (_, keyframe, recovered) = encode(40, Want::Recover, Some(10));
+        let (_, keyframe, recovered, _) = encode(40, Want::Recover, Some(10));
         assert_eq!((keyframe, recovered), (true, false), "{name}: frame 10 is no longer kept");
     }
 

@@ -146,10 +146,8 @@ impl Outbox {
             return Next::Closed;
         } else if let Some(packet) = pending.audio.pop_front() {
             Next::Sound(packet)
-        } else if let Some(piece) = (!(pending.bulk_last && video && pending.video.is_some()))
-            .then(|| pending.bulk.pop_front())
-            .flatten()
-            .map(|(_, piece)| piece)
+        } else if !(pending.bulk_last && video && pending.video.is_some())
+            && let Some((_, piece)) = pending.bulk.pop_front()
         {
             pending.bulk_last = true;
             Next::Send(piece)

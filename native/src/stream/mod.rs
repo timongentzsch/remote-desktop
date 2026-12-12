@@ -10,13 +10,14 @@ mod convert;
 mod encode;
 mod flv;
 mod record;
+pub mod snapshot;
 
 pub use encode::{PROBE, probe};
 pub use flv::resume;
 
 use crate::capture::{self, HEIGHTS, Output, Settings, Shape, Shared, Sink};
 use convert::Shrinker;
-use encode::{Codec, EFFORTS, Encoded, Encoder, LONGEST_BUFFER, MOVING_QUALITY, STILL_QUALITY, Setup, Want};
+use encode::{EFFORTS, Encoded, Encoder, LONGEST_BUFFER, MOVING_QUALITY, STILL_QUALITY, Setup, Want};
 use flv::Packet;
 
 /// How many times a second a still picture is encoded again to bring it up to the quality target. Far fewer
@@ -57,7 +58,7 @@ impl Still {
 
     /// The share of a bitrate in kbit/s that one refinement may take, in bytes.
     pub fn share(kbps: u32) -> usize {
-        kbps as usize * 125 / REFINE_FPS as usize
+        crate::rate::bytes_per_second(kbps) as usize / REFINE_FPS as usize
     }
 
     /// Takes the size of the picture's latest frame, the share it could have taken and whether the cap's budget
@@ -140,6 +141,11 @@ impl Rest {
     }
 }
 
+/// Budget for a larger picture at the same cadence, with room for motion and a new keyframe.
+/// A renewed link may bypass the cooldown only after its video budget has doubled.
+const GROWTH_SHARE: f64 = 0.8;
+const RECOVERY_GAIN: u32 = 2;
+
 /// The next height for a moving picture. Step down when most frames are poor at a settled bitrate,
 /// and up after a rest when they are fine.
 fn next_height(height: Option<usize>, screen_height: usize, poor: bool, fine: bool, rested: bool) -> Option<usize> {
@@ -170,9 +176,18 @@ struct Weighed {
     coarse: u32,
     poor: u32,
     time: Duration,
+    bytes: u64,
     /// Of the gaps between those frames, how many came at the wanted rate, and how many at `STEADY_FPS`.
     quick: u32,
     steady: u32,
+}
+
+impl Weighed {
+    fn fits(&self, height: usize, next: usize, fps: u32, kbps: u32) -> bool {
+        let growth = (next as f64 / height as f64).powi(2);
+        let per_second = self.bytes as f64 * fps as f64 / self.frames as f64;
+        per_second * growth <= crate::rate::bytes_per_second(kbps) as f64 * GROWTH_SHARE
+    }
 }
 
 /// Whether more frames a second than `STEADY_FPS` keep their pace: each is encoded within its interval, and the
@@ -220,7 +235,6 @@ pub struct Stream {
     asked: bool,
     /// The height that poor motion had come down to before a still picture went back to the screen's own.
     settled: Option<usize>,
-    scaled: Vec<u8>,
     encoder: Option<Encoder>,
     /// How much work the software encoder puts into a frame and the most it may (see `EFFORT_FRAMES`).
     effort: u32,
@@ -231,12 +245,13 @@ pub struct Stream {
     /// With colour detail left to the stream: when full colour may be tried again, and the rest after the
     /// next time it has to be given up.
     chroma_rest: Rest,
-    size_rest: Rest,
+    /// Each step remembers the rate at which the next larger picture failed.
+    sizes: [(Rest, u32); HEIGHTS.len()],
+    needs_rate: bool,
     /// Whether the open encoder's pictures carry full colour detail stacked in twice the height, and the
     /// full-size colour planes they are packed from (see convert.rs).
     stacked: bool,
     colour: Vec<u8>,
-    codec: Codec,
     /// The bitrate cap in kbit/s, the frames a second, the quality target and the buffer in milliseconds that
     /// the encoder was last told.
     rate: (u32, u32, u32, u32),
@@ -247,10 +262,11 @@ pub struct Stream {
     /// When the latest frame, new or refined, was encoded, and the id the next one gets (see `capture::Frame`).
     encoded: Instant,
     next_id: u64,
+    /// Sample before conversion and encoding, keeping the same move on refinements of this picture.
+    touch_move: u32,
     /// How many encoders were opened, which tells a buffer on the GPU of an encoder gone (see `gpu_picture`).
     opened: u64,
     started: Instant,
-    wrote_header: bool,
     /// The pointer's shape as the session last heard of it.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     pointer: Option<Shape>,
@@ -271,33 +287,47 @@ impl Stream {
             reopen: false,
             asked: false,
             settled: None,
-            scaled: Vec::new(),
             encoder: None,
             effort: FIRST_EFFORT,
             most_effort: EFFORTS - 1,
             weighed: Weighed::default(),
             last_picture: None,
             chroma_rest: Rest::new(now),
-            size_rest: Rest::new(now),
+            sizes: std::array::from_fn(|_| (Rest::new(now), u32::MAX)),
+            needs_rate: false,
             stacked: false,
             colour: Vec::new(),
-            codec: Codec::H264,
             rate: (0, 0, 0, 0),
             refinements_left: 0,
             still: Still::default(),
             encoded: now,
             next_id: 0,
+            touch_move: 0,
             opened: 0,
             started: now,
-            wrote_header: false,
             pointer: None,
             ended: None,
         }
     }
 
+    /// An agent may only see the display the user selected. Interactive viewers can fall back.
+    pub fn choose<'a>(
+        &self,
+        screens: &'a [crate::screen::Screen],
+    ) -> Result<Option<&'a crate::screen::Screen>, String> {
+        let wanted = self.settings.screen.as_deref();
+        let selected = crate::screen::choose(screens, wanted);
+        if self.shared.snapshot.is_some() && selected.map(|s| s.name.as_str()) != wanted {
+            return Err(snapshot::CHANGED.into());
+        }
+        Ok(selected)
+    }
+
     /// Whether the capture should go on: nobody asked it to stop and the stream has not ended.
     pub fn wanted(&self) -> bool {
-        !self.shared.stop.load(Ordering::Relaxed) && self.ended.is_none()
+        !self.shared.stop.load(Ordering::Relaxed)
+            && self.ended.is_none()
+            && self.shared.snapshot.as_ref().is_none_or(|shot| !shot.expired())
     }
 
     /// The time between two frames at the wanted frame rate.
@@ -319,19 +349,21 @@ impl Stream {
     /// Encodes a new picture of the screen. `pixels` holds its rows, `stride` bytes apart, each pixel as blue,
     /// green, red and a fourth byte that is ignored.
     pub fn picture(&mut self, pixels: &[u8], stride: usize, width: usize, height: usize) {
+        if let Some(shot) = &self.shared.snapshot {
+            self.ended = Some(shot.save(pixels, stride, width, height, self.red_first));
+            return;
+        }
         let started = Instant::now();
+        let movement = self.shared.touch_move.load(Ordering::Relaxed);
         if !self.ready(width, height) {
             return;
         }
         let Some(encoder) = &mut self.encoder else { return };
-        let (mut source, mut stride) = (pixels, stride);
-        if let Some(shrinker) = &mut self.shrinker {
-            shrinker.shrink(source, stride, &mut self.scaled);
-            (source, stride) = (&self.scaled, encoder.width * convert::BYTES_PER_PIXEL);
-        }
+        let (source, stride) = self.shrinker.as_mut().map_or((pixels, stride), |plan| plan.shrink(pixels, stride));
         let size = (encoder.width, if self.stacked { encoder.height / 2 } else { encoder.height });
         let stacked = self.stacked.then_some(&mut self.colour);
         convert::bgrx_to_yuv(source, stride, size, encoder.planes(), stacked, self.red_first);
+        self.touch_move = movement;
         self.encode_picture(started);
     }
 
@@ -353,7 +385,7 @@ impl Stream {
     /// memory (`picture`).
     #[cfg(target_os = "linux")]
     pub fn gpu_buffer(&mut self, width: usize, height: usize) -> Option<(encode::GpuBuffer, u64)> {
-        if !self.ready(width, height) || self.stacked {
+        if self.shared.snapshot.is_some() || !self.ready(width, height) || self.stacked {
             return None;
         }
         let buffer = self.encoder.as_mut()?.gpu_buffer(width, height)?;
@@ -369,6 +401,7 @@ impl Stream {
         if opened != self.opened || self.reopen || !self.encoder.as_mut().is_some_and(Encoder::take_gpu_picture) {
             return false;
         }
+        self.touch_move = self.shared.touch_move.load(Ordering::Relaxed);
         self.encode_picture(started);
         true
     }
@@ -376,9 +409,8 @@ impl Stream {
     fn encode_picture(&mut self, started: Instant) {
         let gap = self.last_picture.replace(started).map(|previous| started - previous);
         self.refine_anew();
-        if let Some((took, coarse, poor)) = self.encode(started, Frame::New)
-            && !self.shared.climbing.load(Ordering::Relaxed)
-        {
+        if let Some((took, coarse, poor, bytes)) = self.encode(started, Frame::New) {
+            self.weighed.bytes += bytes as u64;
             self.weigh_effort(gap, took, coarse, poor);
         }
     }
@@ -390,11 +422,15 @@ impl Stream {
         let steady = Duration::from_secs(1) / STEADY_FPS;
         self.weighed.quick += gap.is_some_and(|gap| gap < steady * 3 / 4) as u32;
         self.weighed.steady += gap.is_some_and(|gap| gap >= steady * 3 / 4 && gap < steady * 5 / 4) as u32;
+        let climbing = self.shared.climbing.load(Ordering::Relaxed);
+        if climbing {
+            self.needs_rate = false;
+        }
         self.weighed.frames += 1;
-        self.weighed.coarse += coarse as u32;
-        self.weighed.poor += poor as u32;
+        self.weighed.coarse += (coarse && !climbing) as u32;
+        self.weighed.poor += (poor && !climbing) as u32;
         self.weighed.time += took;
-        if self.weighed.frames < EFFORT_FRAMES {
+        if self.weighed.frames < EFFORT_FRAMES.min(self.settings.fps) {
             return;
         }
         let weighed = std::mem::take(&mut self.weighed);
@@ -405,11 +441,18 @@ impl Stream {
             self.settings.fps = STEADY_FPS;
             return;
         }
+        self.needs_rate = false;
+        let decode = Duration::from_micros(self.shared.decode_micros.load(Ordering::Relaxed).into());
+        let cost = average.max(decode);
         if self.settings.auto_chroma {
-            // A frame is late if either end is slow with it, and full colour detail costs the decoder as well.
-            let decode = Duration::from_micros(self.shared.decode_micros.load(Ordering::Relaxed).into());
             let full = self.settings.full_chroma;
-            let wanted = next_chroma(full, average.max(decode), budget, mostly_coarse, self.chroma_rest.over(now));
+            let wanted = next_chroma(
+                full,
+                cost,
+                budget,
+                mostly_coarse,
+                !climbing && self.settings.height.is_none() && self.chroma_rest.over(now),
+            );
             if wanted != full {
                 if full {
                     self.chroma_rest.begin(now);
@@ -419,22 +462,11 @@ impl Stream {
                 return;
             }
         }
-        if self.settings.auto_size {
-            let poor = weighed.poor * 2 > weighed.frames; // measured after the bitrate settled
-            let height = self.settings.height;
-            // Motion that is poor again after a still picture goes straight back to the size it had: one
-            // keyframe, not one for every step, and no longer rest, as nothing new was given up.
-            let back = self.settled.take_if(|_| poor);
-            let wanted =
-                back.or_else(|| next_height(height, self.screen.1, poor, !mostly_coarse, self.size_rest.over(now)));
-            if wanted != height {
-                if back.is_none() && wanted.unwrap_or(usize::MAX) < height.unwrap_or(usize::MAX) {
-                    self.size_rest.begin(now);
-                }
-                self.settings.height = wanted;
-                self.reopen = true;
-                return;
-            }
+        if climbing {
+            return;
+        }
+        if self.settings.auto_size && self.adapt_size(now, &weighed, cost, mostly_coarse) {
+            return;
         }
         if self.encoder.as_ref().is_none_or(|encoder| encoder.gpu) {
             return;
@@ -444,6 +476,42 @@ impl Stream {
             self.reopen = true;
         }
         (self.effort, self.most_effort) = (effort, most);
+    }
+
+    /// A size change or a request for more bandwidth takes priority over tuning the encoder.
+    fn adapt_size(&mut self, now: Instant, sample: &Weighed, cost: Duration, coarse: bool) -> bool {
+        let poor = sample.poor * 2 > sample.frames || cost > self.frame_interval();
+        // Resume motion at its previous size in one step after a still-picture refinement.
+        let back = self.settled.take_if(|_| poor);
+        let (height, rate) = (self.settings.height, self.settings.kbps);
+        let step = |height| HEIGHTS.iter().position(|&h| Some(h) == height);
+        let rested = cost < self.frame_interval() / 2
+            && step(height).is_some_and(|i| {
+                let (rest, previous) = &self.sizes[i];
+                rest.over(now) || rate >= previous.saturating_mul(RECOVERY_GAIN)
+            });
+        let native = self.display_height();
+        let wanted = back.or_else(|| next_height(height, native, poor, !coarse, rested));
+        if wanted == height {
+            return false;
+        }
+        let (from, to) = (height.unwrap_or(native), wanted.unwrap_or(native));
+        if to > from {
+            // A small picture can look good without using the available rate. Probe before enlarging it.
+            if !sample.fits(from, to, self.settings.fps, rate) {
+                self.needs_rate = true;
+                return true;
+            }
+        } else if back.is_none()
+            && let Some(i) = step(wanted)
+        {
+            let (rest, previous) = &mut self.sizes[i];
+            rest.begin(now);
+            *previous = rate;
+        }
+        self.settings.height = wanted;
+        self.reopen = true;
+        true
     }
 
     /// Starts refining the latest picture from the beginning: it is new, or a client begins with it.
@@ -483,10 +551,21 @@ impl Stream {
         false
     }
 
+    /// Apply the browser display cap before choosing steps, so each step changes the picture.
+    fn display_height(&self) -> usize {
+        let (width, height) = self.screen;
+        let longest = width.max(height);
+        self.settings.longest.filter(|&limit| limit < longest).map_or(height, |limit| height * limit / longest)
+    }
+
     /// Opens the encoder for a screen of this size and sends the stream's header and decoder configuration.
     fn open(&mut self, width: usize, height: usize) -> Result<(), String> {
         // Release the old hardware session before asking for a new one; some encoders admit just one.
         self.encoder = None;
+        // A slow stacked picture says nothing about decoding the new format.
+        self.shared.decode_micros.store(0, Ordering::Relaxed);
+        self.needs_rate = false;
+        self.weighed = Weighed::default();
         if self.screen != (width, height) {
             self.screen = (width, height);
             self.put_out(Output::ScreenSize(width, height));
@@ -518,7 +597,6 @@ impl Stream {
         };
         let mut encoder = Encoder::open(setup).ok_or("could not open the encoder")?;
         self.opened += 1;
-        self.codec = encoder.codec;
         self.rate = (kbps, fps, MOVING_QUALITY, buffer);
         let how = match (encoder.gpu, self.effort) {
             (true, _) => format!("as {} on the GPU with {}", encoder.codec.name(), encoder.name),
@@ -526,23 +604,23 @@ impl Stream {
         };
         let colour = if self.stacked { "4:4:4, stacked in 4:2:0," } else { "4:2:0" };
         warn!("encoding {width}x{height} {colour} {how}");
-        if !self.wrote_header {
+        if self.opened == 1 {
             self.put_out(Output::Video(flv::HEADER.to_vec(), None));
-            self.wrote_header = true;
         }
-        let configuration = encoder.configuration();
-        self.send_tag(Packet::Configuration { stacked: self.stacked }, &configuration, None);
+        let configuration = flv::configuration(&mut encoder, self.stacked, self.started);
+        self.put_out(Output::Video(configuration, None));
         self.encoder = Some(encoder);
         Ok(())
     }
 
     /// Encodes the picture currently in the encoder's planes, as `frame` says to, and sends it.
     /// Says how long that took since `started`, sending apart, and whether the frame came out coarse, and poor.
-    fn encode(&mut self, started: Instant, frame: Frame) -> Option<(Duration, bool, bool)> {
+    fn encode(&mut self, started: Instant, frame: Frame) -> Option<(Duration, bool, bool, usize)> {
+        let recover = self.shared.recover.swap(false, Ordering::Acquire);
         let confirmed = self.shared.confirmed.load(Ordering::Relaxed).checked_sub(1);
         let want = if self.shared.fresh.swap(false, Ordering::Relaxed) {
             Want::Keyframe
-        } else if self.shared.recover.swap(false, Ordering::Relaxed) {
+        } else if recover {
             if confirmed.is_some() { Want::Recover } else { Want::Keyframe }
         } else {
             Want::Next
@@ -566,39 +644,36 @@ impl Stream {
         }
         let id = self.next_id;
         self.next_id += 1;
+        let codec = encoder.codec;
         let Encoded { unit, keyframe, coarse, held_back, poor, recovered } = encoder.encode(id, want, confirmed)?;
-        let unit = unit.to_vec();
+        let size = unit.len();
+        let time = self.started.elapsed().as_millis() as u32;
+        let tag = flv::tag(Packet::Frame { keyframe, movement: self.touch_move }, codec, time, unit);
         // A client that lost its place in the stream is told again how to decode, and begins anew with this frame,
         // unless the frame goes on from one it has.
         if want != Want::Next && !recovered {
-            let configuration = encoder.configuration();
-            self.send_tag(Packet::Configuration { stacked: self.stacked }, &configuration, None);
+            let configuration = flv::configuration(encoder, self.stacked, self.started);
+            self.put_out(Output::Video(configuration, None));
         }
         let took = started.elapsed();
         self.shared.encode_micros.store(took.as_micros() as u32, Ordering::Relaxed);
         // Only a new picture says whether the bitrate holds the video back: a refined one aims higher than that.
         if frame == Frame::New {
-            self.shared.coarse.fetch_add(coarse as u32, Ordering::Relaxed);
+            self.shared.coarse.fetch_add((coarse || self.needs_rate) as u32, Ordering::Relaxed);
         }
-        if self.still.finished(unit.len(), Still::share(self.rate.0), held_back) {
+        if self.still.finished(size, Still::share(self.rate.0), held_back) {
             self.refinements_left = 0;
         }
         self.encoded = Instant::now();
         let after = if recovered { confirmed } else { None };
-        self.send_tag(Packet::Frame { keyframe }, &unit, Some(capture::Frame { id, after }));
-        Some((took, coarse, poor))
-    }
-
-    /// Sends one video tag, timed from the stream's start, and the frame it carries, if it carries one.
-    fn send_tag(&mut self, packet: Packet, payload: &[u8], frame: Option<capture::Frame>) {
-        let tag = flv::tag(packet, self.codec, self.started.elapsed().as_millis() as u32, payload);
-        self.put_out(Output::Video(tag, frame));
+        self.put_out(Output::Video(tag, Some(capture::Frame { id, after })));
+        Some((took, coarse, poor, size))
     }
 
     /// Passes the pointer's shape on, unless it is the one passed on last.
     #[cfg_attr(target_os = "macos", allow(dead_code))] // macOS tells the client no pointer shapes yet
     pub fn pointer(&mut self, shape: &Shape) {
-        if self.pointer.as_ref() != Some(shape) {
+        if !self.settings.cursor && self.pointer.as_ref() != Some(shape) {
             self.put_out(Output::Pointer(shape));
             self.pointer = Some(shape.clone());
         }
@@ -685,6 +760,28 @@ mod tests {
     }
 
     #[test]
+    fn recovery_respects_each_failed_size_and_the_cost_of_more_pixels() {
+        let mut stream = Stream::new(auto_size_settings(), Arc::new(Shared::default()), Box::new(|_| true));
+        stream.screen = (1920, 1080);
+        let mut motion = |rate, poor, bytes| {
+            stream.settings.kbps = rate;
+            for _ in 0..EFFORT_FRAMES {
+                stream.weighed.bytes += bytes;
+                stream.weigh_effort(None, Duration::from_millis(1), poor, poor);
+            }
+            stream.settings.height
+        };
+        assert_eq!(motion(15_000, true, 0), Some(720));
+        assert_eq!(motion(1_500, true, 0), Some(540));
+        assert_eq!(motion(500, true, 0), Some(360));
+        assert_eq!(motion(2_000, false, 3_000), Some(360), "not enough room for 540p");
+        assert_eq!(motion(6_000, false, 3_000), Some(540));
+        assert_eq!(motion(12_000, false, 6_000), Some(720));
+        assert_eq!(motion(16_000, false, 8_000), Some(720), "1080p failed at a similar rate");
+        assert_eq!(motion(30_000, false, 8_000), None);
+    }
+
+    #[test]
     fn fixed_cap_shrinks_poor_motion_and_restores_native_idle_detail_once() {
         let settings = auto_size_settings();
         let (sizes, observed) = std::sync::mpsc::channel();
@@ -729,7 +826,7 @@ mod tests {
         stream.encoded = Instant::now() - REFINE_INTERVAL;
         assert!(!stream.refine(), "a short pause keeps the current size");
         stream.last_picture = Some(Instant::now() - RESTORE_NATIVE_AFTER);
-        assert!(!stream.size_rest.over(Instant::now()));
+        assert!(!stream.sizes.last().unwrap().0.over(Instant::now()));
         assert!(stream.refine(), "ask capture for native pixels without any desktop changes");
         assert!(!stream.refine(), "only one request until capture supplies those pixels");
         picture(&mut stream);
@@ -737,10 +834,10 @@ mod tests {
         assert_eq!(stream.opened, 4, "one encoder per resolution");
         assert_eq!(observed.try_iter().collect::<Vec<_>>(), [(width, height)], "the pointer keeps its native scale");
 
-        let rest = stream.size_rest.until;
+        let rest = stream.sizes.last().unwrap().0.until;
         poor_motion(&mut stream);
         assert_eq!(stream.settings.height, Some(360), "poor motion again: straight back to the size it had");
-        assert_eq!(stream.size_rest.until, rest, "which is no reason for a longer rest");
+        assert_eq!(stream.sizes.last().unwrap().0.until, rest, "which is no reason for a longer rest");
     }
 
     #[test]

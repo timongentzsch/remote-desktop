@@ -1,11 +1,13 @@
 [package]
 name = "remote-desktop"
-version = "0.15.1"
+version = "0.16.0"
 edition = "2024"
 license = "GPL-2.0-or-later"
 
 [dependencies]
+base64 = "0.23"
 bytes = "1"
+jpeg-encoder = "0.7.1"
 pic-scale = { version = "0.7.12", default-features = false, features = ["neon", "sse", "avx"] }
 quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring"] }
 rcgen = "0.14"

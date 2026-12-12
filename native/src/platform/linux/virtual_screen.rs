@@ -10,25 +10,19 @@ mod kwin;
 mod mode;
 mod sway;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::{compositor, display_config, hyprland, kwin as kde, sway as sway_ipc, wait_for};
+use crate::platform::unix::DisplayGuard;
 use crate::screen::{self, Window};
 
-/// How long a session that ends may take to give the screen back to the next, as when the client reconnects
-/// with other settings.
-const HANDOVER: Duration = Duration::from_secs(5);
 /// How long the desktop may take to show the made screen alone.
 const APPEARING: Duration = Duration::from_secs(3);
-/// One client at a time has the machine's screens changed for it.
-static IN_USE: AtomicBool = AtomicBool::new(false);
-
 /// The screen while it is the client's. Dropping it gives the machine its own back.
 pub struct VirtualScreen {
     made: Made,
     /// Let go once `made` has put things back: fields go in this order.
-    _turn: Turn,
+    _turn: DisplayGuard,
 }
 
 enum Made {
@@ -39,23 +33,11 @@ enum Made {
     Mode(Box<mode::Fitted>),
 }
 
-/// This host's one client with a screen of its own.
-struct Turn;
-
-impl Turn {
-    fn take() -> Result<Self, String> {
-        let taken = || IN_USE.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok();
-        if wait_for(HANDOVER, taken) { Ok(Self) } else { Err("another client has the screen made for it".into()) }
-    }
-}
-
-impl Drop for Turn {
-    fn drop(&mut self) {
-        IN_USE.store(false, Ordering::SeqCst);
-    }
-}
-
 impl VirtualScreen {
+    pub fn kind() -> &'static str {
+        if compositor::available() { "virtual" } else { "x11" }
+    }
+
     pub fn name(&self) -> &str {
         match &self.made {
             Made::Headless(_) => headless::NAME,
@@ -64,11 +46,6 @@ impl VirtualScreen {
             Made::Gnome(_) => gnome::NAME,
             Made::Mode(fitted) => fitted.name(),
         }
-    }
-
-    /// The screen is made at the client's own scale: there is none the desktop chose to tell.
-    pub fn scale_percent(&self) -> Option<u32> {
-        None
     }
 
     /// The window whose size the capture makes a screen of, where the desktop makes one only for a screen cast.
@@ -80,7 +57,7 @@ impl VirtualScreen {
     }
 
     pub fn create(window: Window, fps: u32, _screen: Option<&str>) -> Result<Self, String> {
-        let turn = Turn::take()?;
+        let turn = DisplayGuard::take("another client has the screen made for it")?;
         let made = if hyprland::running() {
             Made::Headless(headless::Output::create(window, fps)?)
         } else if sway_ipc::running() {

@@ -6,12 +6,31 @@
 
 use std::collections::HashMap;
 
+/// evdev pointer buttons in wire order: left, right, middle, back and forward.
+pub const BTN_LEFT: u16 = 0x110;
+pub const BUTTONS: u16 = 5;
+
+pub fn button(code: u16) -> bool {
+    (BTN_LEFT..BTN_LEFT + BUTTONS).contains(&code)
+}
+
 /// evdev's codes of Shift and of the keys that make a shortcut of what is typed with them: Ctrl, Alt and Super,
 /// left and right.
 pub const SHIFT: u16 = 42;
 pub const ALT_GR: u16 = 100;
 #[cfg(not(target_os = "macos"))]
-pub const MODIFIERS: [u16; 6] = [29, 97, 56, 100, 125, 126];
+pub fn modifier(held: &std::sync::atomic::AtomicU8, code: u16, down: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const KEYS: [u16; 6] = [29, 97, 56, ALT_GR, 125, 126];
+    if let Some(index) = KEYS.iter().position(|&key| key == code) {
+        if down {
+            held.fetch_or(1 << index, Relaxed);
+        } else {
+            held.fetch_and(!(1 << index), Relaxed);
+        }
+    }
+}
+
 /// The most characters taken from one message.
 pub const MOST: usize = 500;
 

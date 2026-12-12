@@ -3,6 +3,12 @@
 //! macOS and Windows. The rest of the host (the server and sessions, the bitrate, QUIC, the stream and its
 //! encoders, and the client) is the same everywhere. What Linux and macOS do alike is in unix/.
 
+/// Both poll and WSAPoll take whole milliseconds. Round up so the last fraction never spins.
+fn poll_millis(limit: std::time::Duration) -> i32 {
+    const NANOS_PER_MS: u128 = 1_000_000;
+    limit.as_nanos().div_ceil(NANOS_PER_MS).min(i32::MAX as u128) as i32
+}
+
 pub mod clip;
 pub mod tcp;
 #[cfg(unix)]
@@ -32,14 +38,37 @@ compile_error!("there is no platform module for this operating system yet: see p
 // The screen: its picture for a session (`capture(settings, shared, sink)`, see capture.rs), the screens there
 // are (`screens()`), waking those that sleep (`wake_displays(&input)`), a screen made to the client's window
 // where the desktop supports it (`virtual_screen::VirtualScreen`, for a screen::Window), the desktop's pointer
-// hidden while a client draws its own where the picture would show it too (`hide_pointer()`), and undoing
+// shared between viewers where the desktop forces it (`pointer_mode`), and undoing
 // what a host that crashed left changed (`restore_leftovers()`).
 #[cfg(not(target_os = "linux"))]
-pub use display::{capture, hide_pointer, restore_leftovers, wake_displays};
+pub use display::{capture, pointer_mode, restore_leftovers, shared_pointer, wake_displays};
 #[cfg(target_os = "linux")]
-pub use linux::{capture::run as capture, displays::wake_displays, pointer::hide as hide_pointer, restore_leftovers};
+pub use linux::{
+    capture::run as capture,
+    displays::wake_displays,
+    pointer::{mode as pointer_mode, shared as shared_pointer},
+    restore_leftovers,
+};
 pub use os::screens;
 pub use os::virtual_screen;
+
+#[cfg(unix)]
+impl virtual_screen::VirtualScreen {
+    pub fn scale_percent(&self) -> Option<u32> {
+        None // made at the client's scale
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl virtual_screen::VirtualScreen {
+    pub fn kind() -> &'static str {
+        if cfg!(windows) { "windows" } else { "mirror" }
+    }
+
+    pub fn made_by_capture(&self) -> Option<crate::screen::Window> {
+        None // only GNOME creates the screen during capture
+    }
+}
 
 #[cfg(not(target_os = "linux"))]
 mod display {
@@ -67,7 +96,10 @@ mod display {
 
     // Only Linux has displays to wake by a key and a desktop whose pointer has to be hidden.
     pub fn wake_displays(_input: &super::Input) {}
-    pub fn hide_pointer() -> Option<()> {
+    pub fn shared_pointer() -> bool {
+        false
+    }
+    pub fn pointer_mode(_streamed: &mut bool) -> Option<()> {
         None
     }
     /// A Windows display keeps the mode and scale a client gave it when the host ends without undoing them.

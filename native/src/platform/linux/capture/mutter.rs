@@ -44,8 +44,7 @@ pub fn run(stream: Stream) -> Result<(), String> {
         // name stands for the primary monitor.
         None => {
             let screens = screen::list();
-            let connector =
-                screen::choose(&screens, stream.settings.screen.as_deref()).map_or("", |screen| &screen.name);
+            let connector = stream.choose(&screens)?.map_or("", |screen| &screen.name);
             let options = vec![("cursor-mode", cursor.into())];
             mutter.call(&session, SESSION, "RecordMonitor", &[connector.into(), gnome::options(options)])?;
             None

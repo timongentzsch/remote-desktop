@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::screen::{POINTER_RANGE, bounds};
-use crate::typing;
+use crate::typing::{self, BTN_LEFT, BUTTONS};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -51,9 +51,6 @@ const CLICK_STATE: u32 = 1;
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 /// Each button's events: (down, up, dragged), as CGEventType numbers them for the left, right and other buttons.
 const BUTTON_EVENTS: [(u32, u32, u32); 3] = [(1, 2, 6), (3, 4, 7), (25, 26, 27)];
-/// The evdev codes of the pointer's buttons, left, right, middle and on, as index.html sends them.
-const BTN_LEFT: u16 = 0x110;
-const BUTTONS: u16 = 5;
 
 /// Shift's flag: with it alone held, what is typed is still text.
 const SHIFT_FLAG: u64 = 0x20000;
@@ -132,7 +129,7 @@ impl Input {
 
     pub fn key(&self, code: u16, down: bool) {
         let mut held = self.held.lock().unwrap();
-        if (BTN_LEFT..BTN_LEFT + BUTTONS).contains(&code) {
+        if typing::button(code) {
             let button = code - BTN_LEFT;
             let (pressed, released, _) = BUTTON_EVENTS[(button as usize).min(2)];
             held.buttons = if down { held.buttons | 1 << button } else { held.buttons & !(1 << button) };

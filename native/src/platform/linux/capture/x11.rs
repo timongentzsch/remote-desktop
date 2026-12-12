@@ -1,7 +1,7 @@
 //! Screen capture on X11. The server copies the root window into shared memory when asked, and its damage
 //! extension says when the screen has changed, so a still screen costs nothing here either.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
@@ -11,9 +11,8 @@ use x11rb::protocol::xfixes::{ConnectionExt as _, CursorNotifyMask, GetCursorIma
 use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask, ImageFormat, ImageOrder};
 
 use super::memory::Memory;
-use crate::capture::Shape;
+use crate::capture::{Shape, next_frame};
 use crate::platform::linux::xserver::{self, Events};
-use crate::screen;
 use crate::stream::Stream;
 
 pub fn run(mut stream: Stream) -> Result<(), String> {
@@ -38,7 +37,7 @@ fn capture(stream: &mut Stream) -> Result<Ended, Box<dyn std::error::Error>> {
     // The server's screen spans all monitors. The chosen one is a part of it; where the server lists none, the
     // whole is captured.
     let monitors = xserver::screens().unwrap_or_default();
-    let (left, top, width, height) = match screen::choose(&monitors, stream.settings.screen.as_deref()) {
+    let (left, top, width, height) = match stream.choose(&monitors)? {
         Some(monitor) => (monitor.x as i16, monitor.y as i16, monitor.width as u16, monitor.height as u16),
         None => (0, 0, whole.0, whole.1),
     };
@@ -79,7 +78,7 @@ fn capture(stream: &mut Stream) -> Result<Ended, Box<dyn std::error::Error>> {
 
     // The picture in the stream is out of date: at first because there is none.
     let mut stale = true;
-    let mut captured = Instant::now() - Duration::from_secs(1);
+    let mut due = Instant::now();
     let mut pointer = None;
     let mut events = Events::default();
     while stream.wanted() {
@@ -103,7 +102,6 @@ fn capture(stream: &mut Stream) -> Result<Ended, Box<dyn std::error::Error>> {
                 .is_none_or(|before: &GetCursorImageReply| (before.x, before.y, before.cursor_serial) != seen);
             pointer = Some(now);
         }
-        let due = captured + stream.frame_interval();
         let started = Instant::now();
         if stale && started >= due {
             x.damage_subtract(damage, x11rb::NONE, x11rb::NONE)?;
@@ -122,7 +120,8 @@ fn capture(stream: &mut Stream) -> Result<Ended, Box<dyn std::error::Error>> {
             }
             stream.picture(memory.bytes(), width as usize * 4, width as usize, height as usize);
             // Capture and encoding are part of this frame's interval.
-            (stale, captured) = (false, started);
+            stale = false;
+            due = next_frame(due, started, stream.frame_interval());
         }
         stale |= stream.refine();
 

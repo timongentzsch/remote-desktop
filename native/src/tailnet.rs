@@ -28,12 +28,17 @@ fn certificate_name(status: &Value) -> Result<String, String> {
     Ok(name.to_string())
 }
 
-/// Whether the device at `peer` belongs to the user this machine is logged in to Tailscale as. A tagged device
-/// belongs to no user, and an address Tailscale does not know to nobody.
-pub fn owner(peer: IpAddr) -> bool {
+/// The owner's untagged device. Both Tailscale addresses identify the same node.
+pub fn owner_device(peer: IpAddr) -> Option<String> {
     let me = tailscale(&["status", "--json"]).ok().and_then(|status| status["Self"]["UserID"].as_u64());
-    let them = tailscale(&["whois", "--json", &peer.to_canonical().to_string()]);
-    them.is_ok_and(|them| same_user(me, &them))
+    let them = tailscale(&["whois", "--json", &peer.to_canonical().to_string()]).ok()?;
+    same_user(me, &them).then(|| {
+        them["Node"]["StableID"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| peer.to_string())
+    })
 }
 
 fn same_user(me: Option<u64>, them: &Value) -> bool {

@@ -8,7 +8,7 @@ await withPage(process.argv[2], async ({ command, connect, evaluate }) => {
   await command('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
   await command('Page.reload');
   await sleep(1500);
-  await connect();
+  await connect("window.WebTransport = undefined; settings.cursor.value='no'");
   await sleep(4000);
   await evaluate(`window.sent = []; socket.send = data => { typeof data === 'string' && !/^\\["(ping|decode)"/.test(data) && sent.push(data); }; true`);
   const pad = JSON.parse(await evaluate(`JSON.stringify((r => [r.left, r.top, r.width, r.height])($('pad').getBoundingClientRect()))`));
@@ -33,6 +33,8 @@ await withPage(process.argv[2], async ({ command, connect, evaluate }) => {
   let r;
   r = JSON.parse(await evaluate(`JSON.stringify([getComputedStyle(document.body).touchAction, getComputedStyle($('pad')).userSelect, getComputedStyle(document.querySelector('.typing')).userSelect])`));
   say('the browser neither zooms the page nor marks its text, and the field typed into takes text', r, r.join() === 'none,none,text');
+  r = await gesture([[[150, padY]]]);
+  say('first tap positions the host pointer before clicking', r, r.kinds.join() === 'move,key' && r.keys.join() === '272:1,272:0');
   r = await gesture(pinch(pictureY, 30, 100)); say('picture, pinch out: zooms here, sends nothing', r, r.zoom > 2 && !r.kinds.length && r.page === 1);
   const zoomed = r.zoom;
   r = await gesture(drag2(pictureY, 120)); say('picture, two fingers dragged: nothing', r, r.zoom === zoomed && !r.kinds.length);
@@ -115,7 +117,50 @@ await withPage(process.argv[2], async ({ command, connect, evaluate }) => {
   const after = await evaluate(`Math.round(zoom * 100) / 100`);
   await touch('touchEnd', []);
   say('picture, three fingers then two, moved a pixel: the zoom does not jump', { zoom: after }, Math.abs(after - 3.33) < .05);
-  // The arrow that stands in for the host's pointer is 24 of the host's pixels high, whatever the zoom.
-  r = JSON.parse(await evaluate(`JSON.stringify([1, 4].map(times => { zoom = times; place(); return parseFloat(document.documentElement.style.getPropertyValue('--point-size')) / (canvas.getBoundingClientRect().width / sourceSize.width); }))`));
-  say('the arrow is 24 of the host\'s pixels high at every zoom', r, r.every(height => Math.abs(height - 24) < .01));
+  r = await evaluate(`(() => {
+    pointer.reset();
+    const point = $('point');
+    const heights = [1, 4].map(times => { zoom = times; place(); return point.offsetHeight; });
+    pointer.reset(true);
+    return [...heights, getComputedStyle(point).display];
+  })()`);
+  say('readable local arrow at both zooms, no overlay in Streamed', r, r.join() === '24,24,none');
+  // Model a delayed frame, a missing frame and a resolution change during a fine drag.
+  r = await evaluate(`(async () => {
+    pointer.reset();
+    aim = shownAt = CENTRE;
+    place();
+    const error = ({x, y}) => {
+      const p = $('point').getBoundingClientRect(), r = canvas.getBoundingClientRect();
+      return Math.hypot(p.left - r.left - x * r.width, p.top - r.top - y * r.height);
+    };
+    key(BUTTONS[0], true);
+    const finger = { pointerId: 1, isPrimary: true, clientX: 140, clientY: ${padY}, preventDefault() {} };
+    fingerDown(finger);
+    const step = () => {
+      finger.clientX += 2;
+      finger.clientY += 1;
+      fingerMove(finger);
+      return { id: moves & MASK24, position: aim };
+    };
+    const first = step(), lost = step(), last = step();
+    const waiting = error(CENTRE);
+    followDrag(first.id);
+    const during = error(first.position);
+    canvas.width /= 2; canvas.height /= 2; place();
+    key(BUTTONS[0], false);
+    fingerUp({ ...finger, type: 'pointerup' });
+    followDrag(last.id);
+    followDrag(lost.id);
+    const drop = error(last.position);
+    key(BUTTONS[0], true);
+    fingerDown(finger);
+    const still = step();
+    await new Promise(resolve => setTimeout(resolve, dragWait + 30));
+    key(BUTTONS[0], false);
+    fingerUp({ ...finger, type: 'pointercancel' });
+    return { moved: first.position.x > CENTRE.x, waiting, during, drop, stalled: error(still.position), pending: drag.size };
+  })()`);
+  say('zoomed drag follows presented frames, survives skipped frames and falls back on a still screen', r,
+    r.moved && !r.pending && Math.max(r.waiting, r.during, r.drop, r.stalled) < 1);
 });

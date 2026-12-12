@@ -8,15 +8,14 @@ use std::time::Duration;
 
 use windows::Win32::Networking::WinSock::{POLLRDNORM, SOCKET, WSAPOLLFD, WSAPoll};
 
-/// Waits until one of `sockets` can be read, for up to `limit`, and says which can. A limit is rounded up to
-/// the next millisecond, so that a waiting loop does not spin through the last fraction of one.
+/// Waits until one of `sockets` can be read, for up to `limit`, and says which can.
 fn wait_readable<const N: usize>(sockets: [RawSocket; N], limit: Duration) -> [bool; N] {
     let mut polled = sockets.map(|socket| WSAPOLLFD {
         fd: SOCKET(socket as usize),
         events: POLLRDNORM,
         revents: Default::default(),
     });
-    let millis = limit.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
+    let millis = crate::platform::poll_millis(limit);
     unsafe { WSAPoll(polled.as_mut_ptr(), N as u32, millis) };
     polled.map(|polled| polled.revents.0 != 0)
 }

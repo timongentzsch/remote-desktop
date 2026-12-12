@@ -55,7 +55,7 @@ pub fn run(stream: &mut Stream) -> Result<(), String> {
     if !may_record() {
         return Err(NOT_RECORDING.into());
     }
-    let display = super::display(stream.settings.screen.as_deref())?;
+    let display = super::display(stream)?;
     let size = pixels(display);
     // A display being made has no number or no size yet.
     if display == 0 || size == (0, 0) {
@@ -68,8 +68,7 @@ pub fn run(stream: &mut Stream) -> Result<(), String> {
     })
     .map_err(|reason| format!("display {display} cannot be captured: {reason}"))?;
     let mut ended = Ok(());
-    let unchanged =
-        |stream: &Stream| super::display(stream.settings.screen.as_deref()) == Ok(display) && pixels(display) == size;
+    let unchanged = |stream: &Stream| super::display(stream) == Ok(display) && pixels(display) == size;
     while stream.wanted() && unchanged(stream) {
         let millis = stream.patience().as_millis().min(c_int::MAX as u128) as c_int;
         let (mut frame, mut pixels, mut stride, mut width, mut height) =

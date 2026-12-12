@@ -19,6 +19,8 @@ struct encode_request {
     int64_t id;
     int kind;
     int64_t confirmed;
+    /* Tightly packed I420 planes borrowed for this call, or NULL for a picture already on the GPU. */
+    uint8_t *planes[3];
 };
 
 /* A buffer on the GPU the screen can be copied into, shared between devices as Linux does (a DMA-BUF), whose file
@@ -31,8 +33,6 @@ struct gpu_buffer {
 
 struct encoder_ops {
     const char *name;
-    /* A plane of the picture to encode, for the caller to fill; it stays valid while the encoder is open. */
-    uint8_t *(*plane)(struct encoder *encoder, int index, int *stride);
     /* The parameter sets, raw (without start code or length), in the order the codec's decoder configuration
        lists them: H.264's SPS and PPS, HEVC's VPS, SPS and PPS. Returns how many, or -1. */
     int (*headers)(struct encoder *encoder, uint8_t **sets, int *sizes);
@@ -45,8 +45,7 @@ struct encoder_ops {
     void (*close)(struct encoder *encoder);
     /* Where the encoder takes its pictures on the GPU, NULL where it does not: makes, or makes anew for another
        size, the one buffer for a screen of `width` x `height`, 0 on success; and takes the picture in it as the
-       next to encode, at the encoder's size, 0 on success. Pictures in the planes count again once the planes
-       are asked for. */
+       next to encode, at the encoder's size, 0 on success. */
     int (*gpu_buffer)(struct encoder *encoder, int width, int height, struct gpu_buffer *buffer);
     int (*take_gpu_picture)(struct encoder *encoder);
 };

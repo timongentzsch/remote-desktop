@@ -104,13 +104,14 @@ pub fn screens() -> Result<Vec<Screen>, String> {
 
 /// The number of the display a session asked for by name, else the first. The virtual display's is 0 while it is
 /// being made; where there is none, the first stands in for it.
-fn display(wanted: Option<&str>) -> Result<u32, String> {
+fn display(stream: &crate::stream::Stream) -> Result<u32, String> {
+    let wanted = stream.settings.screen.as_deref();
     let made = virtual_screen::DISPLAY.load(Ordering::SeqCst);
-    if wanted == Some(virtual_screen::NAME) && virtual_screen::in_use() {
+    if wanted == Some(virtual_screen::NAME) && super::unix::DisplayGuard::in_use() {
         return Ok(made);
     }
     let screens = screens()?;
-    let chosen = crate::screen::choose(&screens, wanted).ok_or("there is no display")?;
+    let chosen = stream.choose(&screens)?.ok_or("there is no display")?;
     // Every display is named by its number but the virtual one, which another session's may be the first.
     Ok(chosen.name.parse().unwrap_or(made))
 }

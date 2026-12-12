@@ -28,6 +28,7 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::core::{Interface, factory};
 
 use super::outputs;
+use crate::capture::next_frame;
 use crate::screen::Screen;
 use crate::stream::Stream;
 use cursor::LocalCursor;
@@ -39,17 +40,11 @@ const CHECK_DISPLAYS: Duration = Duration::from_millis(250);
 const FIRST_PICTURE: Duration = Duration::from_secs(2);
 const LONGEST_WAIT: Duration = Duration::from_millis(50);
 
-/// Stay on the frame clock. After a missed interval or idle desktop, begin a new interval at capture time so
-/// there is no burst of overdue frames.
-fn next_frame(due: Instant, started: Instant, interval: Duration) -> Instant {
-    if started >= due + interval { started + interval } else { due + interval }
-}
-
 /// Whether `screen` is still the display to capture. Looking tells every session's pointer where the displays
 /// now are.
 fn same_display(stream: &Stream, screen: &Screen) -> Result<bool, String> {
     let current = stream.shared.screens.refresh()?;
-    Ok(crate::screen::choose(&current, stream.settings.screen.as_deref()) == Some(screen))
+    Ok(stream.choose(&current)? == Some(screen))
 }
 
 /// Says what of the capture failed, and how.
@@ -61,7 +56,7 @@ fn failed(what: &'static str) -> impl Fn(windows::core::Error) -> String {
 pub fn run(stream: &mut Stream) -> Result<(), String> {
     let outputs = outputs().map_err(failed("no display"))?;
     let names: Vec<_> = outputs.iter().map(|(screen, ..)| screen.clone()).collect();
-    let chosen = crate::screen::choose(&names, stream.settings.screen.as_deref()).ok_or("there is no display")?;
+    let chosen = stream.choose(&names)?.ok_or("there is no display")?;
     let (screen, adapter, output) = outputs.into_iter().find(|(screen, ..)| screen == chosen).unwrap();
 
     let (mut device, mut context) = (None::<ID3D11Device>, None::<ID3D11DeviceContext>);
@@ -240,21 +235,4 @@ fn take(
     }
     unsafe { context.Unmap(staging, 0) };
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn frame_deadlines_follow_the_requested_rate_and_restart_after_a_stall() {
-        let start = Instant::now();
-        let interval = Duration::from_secs(1) / 60;
-        let second = next_frame(start, start, interval);
-        assert_eq!(second, start + interval);
-        let late = Duration::from_micros(800);
-        assert_eq!(next_frame(second, second + late, interval), start + 2 * interval);
-        let resumed = second + Duration::from_secs(1);
-        assert_eq!(next_frame(second, resumed, interval), resumed + interval);
-    }
 }

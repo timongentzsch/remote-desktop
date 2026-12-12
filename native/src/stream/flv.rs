@@ -1,7 +1,7 @@
 //! FLV, the container the video reaches the page in (index.html reads it): a header, then one tag for each
 //! decoder configuration and each frame. Over UDP a tag of another type may come between them (see `resume`).
 
-use super::encode::Codec;
+use super::encode::{Codec, Encoder};
 use crate::ws;
 
 /// The stream's header: "FLV", version 1, video only, the header's length (9), and the size of the tag before
@@ -29,7 +29,7 @@ pub enum Packet {
     /// composition offset, which a configuration has no use for.
     Configuration { stacked: bool },
     /// One frame, and whether it is a keyframe.
-    Frame { keyframe: bool },
+    Frame { keyframe: bool, movement: u32 },
 }
 
 /// The tag in front of a frame that refers to none after piece `after` (see session/datagrams.rs): a client
@@ -44,11 +44,20 @@ pub fn resume(after: u32) -> Vec<u8> {
     tag
 }
 
+pub fn configuration(encoder: &mut Encoder, stacked: bool, started: std::time::Instant) -> Vec<u8> {
+    tag(
+        Packet::Configuration { stacked },
+        encoder.codec,
+        started.elapsed().as_millis() as u32,
+        &encoder.configuration(),
+    )
+}
+
 /// One video tag of a stream in `codec`, at `time` milliseconds into the stream.
 pub fn tag(packet: Packet, codec: Codec, time: u32, payload: &[u8]) -> Vec<u8> {
-    let (kind, packet_type, stacked) = match packet {
-        Packet::Configuration { stacked } => (KEYFRAME, 0, stacked),
-        Packet::Frame { keyframe } => (if keyframe { KEYFRAME } else { INTERFRAME }, 1, false),
+    let (kind, packet_type, stacked, movement) = match packet {
+        Packet::Configuration { stacked } => (KEYFRAME, 0, stacked, 0),
+        Packet::Frame { keyframe, movement } => (if keyframe { KEYFRAME } else { INTERFRAME }, 1, false, movement),
     };
     let kind = kind | if codec == Codec::Hevc { HEVC } else { AVC };
     let size = payload.len() as u32 + VIDEO_HEAD;
@@ -56,7 +65,9 @@ pub fn tag(packet: Packet, codec: Codec, time: u32, payload: &[u8]) -> Vec<u8> {
     let mut tag = Vec::with_capacity(payload.len() + (TAG_HEAD + VIDEO_HEAD + 4) as usize);
     tag.push(VIDEO);
     tag.extend(&size.to_be_bytes()[1..]);
-    tag.extend([time[1], time[2], time[3], time[0], 0, 0, 0]); // the time's lower 24 bits, its top 8, the stream
+    tag.extend([time[1], time[2], time[3], time[0]]);
+    // Only touch clients opt into using the otherwise zero stream ID for the low 24 bits of the move count.
+    tag.extend(&movement.to_be_bytes()[1..]);
     tag.extend([kind, packet_type, stacked as u8, 0, 0]); // frames are shown as they come, with no composition offset
     tag.extend(payload);
     tag.extend((size + TAG_HEAD).to_be_bytes());
@@ -69,13 +80,17 @@ mod tests {
 
     #[test]
     fn a_tag_has_its_head_its_data_and_its_size_behind() {
-        let tag = tag(Packet::Frame { keyframe: false }, Codec::H264, 0x0102_0304, b"abc");
+        let tag = tag(Packet::Frame { keyframe: false, movement: 0 }, Codec::H264, 0x0102_0304, b"abc");
         assert_eq!(tag[..11], [9, 0, 0, 8, 2, 3, 4, 1, 0, 0, 0]);
         assert_eq!(tag[11..19], [0x27, 1, 0, 0, 0, b'a', b'b', b'c']);
         assert_eq!(tag[19..], 19u32.to_be_bytes());
         assert_eq!(super::tag(Packet::Configuration { stacked: false }, Codec::H264, 0, b"")[11..14], [0x17, 0, 0]);
         assert_eq!(super::tag(Packet::Configuration { stacked: true }, Codec::H264, 0, b"")[11..14], [0x17, 0, 1]);
-        assert_eq!(super::tag(Packet::Frame { keyframe: true }, Codec::Hevc, 0, b"")[11..13], [0x1C, 1], "HEVC is 12");
+        assert_eq!(
+            super::tag(Packet::Frame { keyframe: true, movement: 0x1234_5678 }, Codec::Hevc, 0, b"")[8..13],
+            [0x34, 0x56, 0x78, 0x1C, 1],
+            "touch move and HEVC"
+        );
     }
 
     #[test]

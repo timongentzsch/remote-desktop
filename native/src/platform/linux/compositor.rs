@@ -214,17 +214,22 @@ pub fn screens() -> Result<Vec<Screen>, String> {
     Ok(outputs()?.into_iter().map(|(_, screen)| screen).collect())
 }
 
-/// Binds the output called `wanted`, or the compositor's first where none is wanted or none is called that.
-pub fn output<State>(globals: &GlobalList, queue: &QueueHandle<State>, wanted: Option<&str>) -> Result<WlOutput, String>
+/// Bind the chosen display. Only interactive sessions can fall back to the first.
+pub fn output<State>(
+    globals: &GlobalList,
+    queue: &QueueHandle<State>,
+    stream: &crate::stream::Stream,
+) -> Result<WlOutput, String>
 where
     State: Dispatch<WlOutput, ()> + 'static,
 {
-    let number = match wanted {
+    let number = match stream.settings.screen.as_deref() {
         Some(wanted) => outputs()?.into_iter().find(|(_, screen)| screen.name == wanted).map(|(number, _)| number),
         None => None,
     };
     match number {
         Some(number) => Ok(globals.registry().bind(number, 1, queue, ())),
+        None if stream.shared.snapshot.is_some() => Err(crate::stream::snapshot::CHANGED.into()),
         None => bind(globals, queue),
     }
 }

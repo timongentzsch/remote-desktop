@@ -1,10 +1,10 @@
 //! Displays that went to sleep: capture gets no frames from one, and a key press wakes it.
 
 use std::fs;
-
 use std::time::Duration;
 
-use super::input::{Input, KEY_LEFTSHIFT};
+use super::input::Input;
+use crate::typing::SHIFT;
 
 /// The kernel's displays, whose power state says whether one sleeps, and how long one may take to wake.
 const DISPLAYS: &str = "/sys/class/drm";
@@ -26,8 +26,8 @@ pub fn wake_displays(input: &Input) {
         }))
     };
     if asleep() {
-        input.key(KEY_LEFTSHIFT, true);
-        input.key(KEY_LEFTSHIFT, false);
+        input.key(SHIFT, true);
+        input.key(SHIFT, false);
         super::wait_for(WAKING, || !asleep());
     }
 }
