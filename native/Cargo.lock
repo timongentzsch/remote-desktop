@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "remote-desktop"
-version = "0.16.1-rc.2"
+version = "0.16.1-rc.3"
 dependencies = [
  "base64",
  "bytes",

@@ -382,13 +382,14 @@ impl Controller {
         if !backed_up && !late && !dropping && !congested {
             return;
         }
-        // Frames held up means the connection took no more than it did, so what was written is what the link
-        // carries. Use delivery counts on UDP. A burst of loss on a nearly idle desktop says little
-        // about capacity, so halve at most unless a queue or blocked frames confirm congestion.
+        // TCP writes measure backpressure. UDP can stop writing while earlier packets drain.
+        // Trust the first usable delivery sample, but halve at most on an ACK drought or
+        // a second cut while the previous one is still settling.
+        let busy = backed_up || congested || written >= USED * self.kbps as f64;
+        let trust_udp = reading.lost.is_some() && busy && !(settling && self.limited);
         let (link_rate, least) = match arrived {
-            Some(arrived) if !backed_up && !congested && written < USED * self.kbps as f64 => (arrived, self.halved()),
-            Some(arrived) if reading.lost.is_some() => (arrived, LOWEST),
-            _ if backed_up => (written, LOWEST),
+            Some(rate) if trust_udp && rate >= LOWEST as f64 => (rate, LOWEST),
+            _ if backed_up && reading.lost.is_none() => (written, LOWEST),
             _ => (arrived.unwrap_or(0.0), self.halved()),
         };
         let was = self.kbps;
@@ -609,6 +610,31 @@ mod tests {
             if !udp {
                 assert_eq!(c.window.since, at, "TCP drops even a short sample while settling");
             }
+        }
+    }
+
+    #[test]
+    fn udp_ack_gap_after_a_cut_does_not_pin_the_encoder_to_the_floor() {
+        let start = Instant::now();
+        for delivered in [None, Some(0), Some(16), Some(16_000)] {
+            let mut c = Controller::new(start, HIGHEST, 0);
+            c.step(&reading(start));
+            let blocked = |now, received| Reading {
+                round_trip: Some(ROUND_TRIP + QUEUE_LIMIT),
+                lost: Some(0.0),
+                held_up: SHORTEST_WINDOW,
+                received,
+                ..reading(now)
+            };
+            c.step(&blocked(start, Some((start, 0))));
+            let cut = start + SHORTEST_WINDOW;
+            let sample = blocked(cut, Some((cut, 50_000)));
+            let first = c.step(&sample).kbps;
+            assert_eq!(first, (SHARE * kbps(50_000, SHORTEST_WINDOW)) as u32);
+            c.step(&sample); // the next blocked write starts a fresh measurement
+            let at = cut + SHORTEST_WINDOW;
+            let next = c.step(&blocked(at, delivered.map(|bytes| (at, 50_000 + bytes)))).kbps;
+            assert_eq!(next, if delivered.is_some() { first / 2 } else { first }, "{delivered:?}");
         }
     }
 

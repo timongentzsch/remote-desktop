@@ -96,6 +96,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
     let login = Login::read(&login);
     let others_barred = host.tailnet_only && host.password.is_empty();
     if owner.is_none() && (others_barred || !login::admitted(login.password.as_bytes(), &host.password)) {
+        let _ = connection.write(&ws::json(&json!(["refused"])));
         return;
     }
     // A display query must not wake the desktop, alter its layout or start capture.

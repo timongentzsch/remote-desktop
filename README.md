@@ -117,8 +117,8 @@ Start with **Auto** for bitrate, size and colour detail. The host checks deliver
 decoder load before increasing picture size. It can refine a still picture. The selected frame rate
 is a target. Capture, encoding, the network and the browser's refresh rate all affect how often you see a new frame.
 
-- **Dragging feels slow.** Move the slider toward **Response**. Even with a Local pointer, the window
-  needs a round trip. Check `tailscale ping <machine>` for a relay.
+- **Dragging feels slow.** Move the slider toward **Response**. This can reduce text detail.
+  Even with a Local pointer, the window needs a round trip. Check `tailscale ping <machine>` for a relay.
 - **Text looks soft.** Try **Full** colour detail or move toward **Quality**. Both can cost bandwidth.
 - **The picture stalls.** Check the transport in the session statistics. WebTransport uses UDP with
   recovery packets. If UDP is unavailable, video uses the WebSocket over TCP, where a lost packet can
@@ -158,7 +158,8 @@ outside the tailnet. Run `remote-desktop install` to migrate them. For manual te
 
 Anyone who signs in can control the desktop and access its clipboard and files. Limit tailnet access
 accordingly. Devices owned by the same Tailscale user can sign in without a password. Tagged
-devices need the shared password. The browser stores it locally after a successful login.
+devices need the shared password. The browser stores it locally after a successful login and
+clears it if the host rejects the login. A network interruption keeps the saved password.
 
 On Linux, the udev rule grants local applications running as the user access to virtual input devices.
 With systemd and a supported display manager, the login service can share the graphical login screen

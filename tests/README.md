@@ -95,7 +95,7 @@ pixel changes in the video. With input available, expect pointer pixels only in 
 Run `node fingers-check.mjs https://HOST/` for mobile Chrome emulation. It checks gestures and
 models delayed, skipped and missing frames during a zoomed drag. It intercepts input in the browser.
 
-Other browser checks cover [decoder recovery and fallback](decoder-check.mjs),
+Other browser checks cover [connection failures](startup-check.mjs), [decoder recovery and fallback](decoder-check.mjs),
 [clipboard](clipboard-check.mjs), [files](files-check.mjs) and [pointer latency](delay-check.mjs).
 
 ## Linux containers

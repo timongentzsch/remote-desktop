@@ -603,8 +603,8 @@ function videoPlayer(failed) {
       presenting = true;
       try {
         while (pending.length) {
-          // A stable touch drag already follows the video. Waiting another refresh delays both.
-          const pace = !drag.size || jitter > jitterFloor;
+          // A stable drag can reach the next paint without another refresh of buffering.
+          const pace = jitter > jitterFloor || (!drag.size && !buttonHeld());
           if (!stacked && pace && pending[0].arrived - last < 2 * interval) await new Promise(requestAnimationFrame);
           if (!pending.length) break;  // reconfigured or closed
           if (pending.length > 1 && performance.now() - pending[0].arrived > interval + Math.max(jitterFloor, jitter)) drop();
@@ -763,10 +763,11 @@ function pieceJoiner(use, ask) {
   const has = number => number >= base && number <= used && !skipped.some(([first, end]) => number >= first && number < end);
   const starts = bytes => begins(bytes) || (missing !== NOTHING && base !== null && after(bytes) !== null && has(after(bytes)));
   function watchGap() {
-    if (!timer && due !== null && missing === NOTHING) timer = setTimeout(lose, grace);
+    if (!timer && missing === NOTHING) timer = setTimeout(lose, grace);
   }
   function lose() {
-    [timer, missing] = [0, due];
+    // Even before the first configuration, a later frame tells us where the gap starts.
+    [timer, missing] = [0, due ?? from];
     ask();
     advance();
   }
@@ -836,7 +837,7 @@ function pieceJoiner(use, ask) {
       const k = datagram[10], index = datagram[12], size = datagram.length - HEAD;
       if (number < from || number < (missing !== NOTHING ? missing : due ?? 0)) return;
       if (open.size > MOST_OPEN) open.clear();
-      if (number > due) watchGap();
+      if (number > (due ?? from)) watchGap();
       let piece = open.get(number);
       if (piece?.bytes && !(index & PAIRED)) return;
       // A small update fits in the original datagram. Keep its view until the decoder takes it.
@@ -867,6 +868,7 @@ function pieceJoiner(use, ask) {
       clearTimeout(timer);
       open.clear();
       previous = undefined;
+      base = null;
       [from, due, missing, timer, grace] = [number, null, NOTHING, 0, MIN_GRACE];
     },
     // The last piece handed on and the first that is missing, as the host wants to know them.
@@ -1455,7 +1457,7 @@ addEventListener('resize', resizeWindow);
 
 const openSocket = () => new WebSocket('/ws');
 // Opens a session with the current settings, replacing any existing one.
-function connect() {
+function connect(retrying = false) {
   stop?.();
   moveKind = FIRST_MOVE;
   aim = shownAt = CENTRE;
@@ -1475,7 +1477,7 @@ function connect() {
     else undecoded = true;
     ws.close();
   }), sound = soundPlayer();
-  let live = false;  // whether the stream has begun, which is what shows that the login was accepted
+  let live = false, refused = false;
   greeted = false;
   const utf8 = new TextEncoder();
   let bytes = 0, received = 0, roundTrip = 0;  // `received` counts all that arrived
@@ -1543,6 +1545,7 @@ function connect() {
 
   // What the host says in text messages, which are [kind, ...values], and what it sends besides video.
   const told = {
+    refused() { refused = true; },
     cursor: pointer.reset,
     size(width, height) { sourceSize = { width, height }; place(); },
     scale(percent) { windowsScale = percent; },
@@ -1663,19 +1666,21 @@ function connect() {
   ws.onclose = () => {
     if (ws !== socket) return;  // connect() already ended this session
     end();
+    // Retry once if the socket failed before login. A live session gets the full reconnect window.
     if (live && !leaving) retryUntil = performance.now() + RETRY;
-    if (!leaving && !undecoded && performance.now() < retryUntil) {
+    const retry = (!greeted && !retrying) || performance.now() < retryUntil;
+    if (retry && !leaving && !refused && !undecoded) {
       $('pill-text').textContent = 'Reconnecting';
       document.body.classList.add('waiting');
-      return setTimeout(() => ws === socket && !leaving && connect(), RECONNECT);
+      return setTimeout(() => ws === socket && !leaving && connect(true), RECONNECT);
     }
     retryUntil = 0;
-    // Losing the connection before the login was sent tells us nothing about the password.
-    const refused = greeted && !live && !leaving && !ended;
+    // An interrupted stream, including before its first picture, says nothing about the password.
     if (refused) try { localStorage.removeItem('password'); } catch {}
     // What the host said is wrong with it stays under the login, all of it.
     const said = [ended, ...problems].filter(Boolean).join('\n');
-    const problem = undecoded ? 'This browser cannot decode the video.' : refused ? 'Could not connect. Is the password right?' : said || 'Disconnected';
+    const problem = undecoded ? 'This browser cannot decode the video.' : refused ? 'Could not connect. Is the password right?' :
+      said || (greeted && !live && !leaving ? 'Could not connect. Check the connection and password.' : 'Disconnected');
     [problems, ended] = [[], ''];
     showProblems();
     setConnected(false, problem, !!said);
@@ -2190,6 +2195,7 @@ settings.onchange = event => {
 $('pill').onclick = () => showPanel(settings.hidden);
 $('leave').onclick = () => {
   leaving = true;
+  retryUntil = 0;
   socket.close();
   setConnected(false, 'Disconnected');  // also when no session is up, between tries
 };

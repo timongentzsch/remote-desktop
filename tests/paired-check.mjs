@@ -104,6 +104,24 @@ assert.equal(asked, 1);
 for (const p of [...A, ...A]) waiting.take(Uint8Array.from(p));
 assert.deepEqual(late, fixturesById.slice(0, 3).map(([data]) => data));
 waiting.close();
+// Losing the configuration on a new UDP path should cost one reorder window, not a host timeout.
+for (const first of [0, 1]) {
+  let requests = 0;
+  const shown = [];
+  const joining = pieceJoiner(bytes => shown.push([...bytes]), () => requests++);
+  joining.take(Uint8Array.from(config[0]));
+  joining.restart(first);
+  for (const packet of B) joining.take(Uint8Array.from(packet));
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(requests, 1);
+  assert.equal(joining.status()[1], first);
+  assert.equal(shown.length, 1);
+  const header = Uint8Array.from(config[0]);
+  new DataView(header.buffer).setUint32(1, 1);
+  joining.take(header);
+  assert.deepEqual(shown.slice(1), [fixturesById[0][0], fixturesById[2][0]]);
+  joining.close();
+}
 // Both browser APIs must set the receive queue and carry status. A late read after close is stale.
 for (const modern of [true, false]) {
   const sent = [], received = [];

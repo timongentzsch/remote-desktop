@@ -1,5 +1,18 @@
 # v0.16.1 streaming checks
 
+## RC3
+
+On a sharp slowdown, the UDP sender can receive almost no acknowledgements while the
+queue drains. It now limits a follow-up cut to half the current rate during that interval.
+The browser asks for a missing initial configuration when later frames arrive. A late
+configuration can still start playback. Stable mouse drags use the same low-delay
+presentation as touch drags.
+
+The browser retries once if the socket fails before sending the login. A rejected login
+ends retries. Run the [startup check](../tests/startup-check.mjs) against a local page
+and the [packet recovery tests](../tests/paired-check.mjs) before comparing builds.
+Movement tags still record input at the host. An application can repaint later.
+
 ## RC2
 
 RC2 limits queued WebSocket video using the browser's byte count and starts more slowly
