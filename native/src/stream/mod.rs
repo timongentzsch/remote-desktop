@@ -776,7 +776,7 @@ mod tests {
             return;
         }
         let shared = Arc::new(Shared::default());
-        shared.touch_move.store(42, Ordering::Relaxed);
+        shared.moved(42);
         let (send, receive) = std::sync::mpsc::channel();
         let sink: Sink = Box::new(move |output| {
             if let Output::Video(tag, Some(_)) = output {
@@ -804,9 +804,9 @@ mod tests {
                 true
             }),
         );
-        shared.touch_move.store(1, Ordering::Relaxed);
+        shared.moved(1);
         let captured = shared.movement();
-        shared.touch_move.store(2, Ordering::Relaxed);
+        shared.moved(2);
         stream.picture(&[90; 64 * 64 * 4], 64 * 4, 64, 64, captured);
         shared.fresh.store(true, Ordering::Relaxed);
         stream.refine();

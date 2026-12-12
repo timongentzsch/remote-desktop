@@ -256,7 +256,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
                 let (x, y) = shown.map_or((x, y), |screen| screen::place(screen, &screens, x, y));
                 host.input.move_to(x, y);
                 if touch {
-                    shared.touch_move.store(count, Ordering::Relaxed);
+                    shared.moved(count);
                 }
             }
         }

@@ -11,7 +11,9 @@ presentation as touch drags.
 The browser retries once if the socket fails before sending the login. A rejected login
 ends retries. Run the [startup check](../tests/startup-check.mjs) against a local page
 and the [packet recovery tests](../tests/paired-check.mjs) before comparing builds.
-Movement tags still record input at the host. An application can repaint later.
+Movement tags record input at the host. On X11 a touch move can precede a window
+repaint. Capture allows up to 650 µs from injection for that repaint, once per
+frame. Applications can still paint later.
 
 ## RC2
 

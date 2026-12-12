@@ -37,6 +37,14 @@ pub struct Settings {
 pub const HEIGHTS: [usize; 4] = [1080, 720, 540, 360];
 
 impl Shared {
+    pub fn moved(&self, count: u32) {
+        #[cfg(target_os = "linux")]
+        {
+            *self.moved_at.lock().unwrap() = Some(Instant::now());
+        }
+        self.touch_move.store(count, Ordering::Relaxed);
+    }
+
     /// Sample when acquiring the frame. A move injected during a copy belongs to a later picture.
     pub fn movement(&self) -> u32 {
         self.touch_move.load(Ordering::Relaxed)
@@ -50,6 +58,9 @@ pub struct Shared {
     pub screens: std::sync::Arc<crate::screen::Layout>,
     /// Latest move injected for a touch client. Its video echoes the count so drags follow the picture.
     pub touch_move: AtomicU32,
+    /// X11 can report damage for the preceding move while the next one is being processed.
+    #[cfg(target_os = "linux")]
+    pub moved_at: std::sync::Mutex<Option<Instant>>,
     pub stop: AtomicBool,
     pub snapshot: Option<crate::stream::snapshot::Request>,
     /// Set by the session when its client needs a frame it can decode without any before it,
