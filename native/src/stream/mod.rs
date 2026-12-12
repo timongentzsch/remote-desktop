@@ -494,6 +494,13 @@ impl Stream {
         let native = self.display_height();
         let wanted = back.or_else(|| next_height(height, native, poor, !coarse, rested));
         if wanted == height {
+            // Sustained motion at a reduced size can look fine while using very few bits.
+            // Keep testing capacity during cooldown, without reopening the encoder early.
+            self.needs_rate = height.is_some()
+                && !poor
+                && !rested
+                && cost < self.frame_interval() / 2
+                && sample.quick + sample.steady > sample.frames / 2;
             return false;
         }
         let (from, to) = (height.unwrap_or(native), wanted.unwrap_or(native));
@@ -804,6 +811,23 @@ mod tests {
         shared.fresh.store(true, Ordering::Relaxed);
         stream.refine();
         assert_eq!(frames.try_iter().collect::<Vec<_>>(), [[0, 0, 1]; 2]);
+    }
+
+    #[test]
+    fn only_sustained_motion_requests_capacity_during_a_size_cooldown() {
+        let mut stream = Stream::new(auto_size_settings(), Arc::new(Shared::default()), Box::new(|_| true));
+        stream.screen = (1920, 1080);
+        let now = Instant::now();
+        let cost = Duration::from_millis(1);
+        let mut sample = Weighed { frames: EFFORT_FRAMES, poor: EFFORT_FRAMES, ..Weighed::default() };
+        assert!(stream.adapt_size(now, &sample, cost, true));
+        sample.poor = 0;
+        for quick in [0, EFFORT_FRAMES, 0] {
+            sample.quick = quick;
+            assert!(!stream.adapt_size(now, &sample, cost, false));
+            assert_eq!(stream.settings.height, Some(720));
+            assert_eq!(stream.needs_rate, quick > 0);
+        }
     }
 
     #[test]

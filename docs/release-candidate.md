@@ -8,6 +8,17 @@ realign a drag after local pointer fallback. On UDP, the host spaces large frame
 and retries sooner after a steep capacity drop. Auto sizing estimates the extra cost of
 a larger frame between linear and area growth and still checks encoding and decoding time.
 
+During sustained motion at reduced resolution the encoder can request a bandwidth
+probe before its size cooldown expires. If the UDP writer is blocked, the host
+compares delivery with the target rate. It still requires both a queue and a low
+delivery sample to interrupt settling.
+
+An [intermediate build](https://github.com/timongentzsch/remote-desktop/commit/387df64)
+reduced p95 drift on two additional burst-loss seeds from 37.7 to 0.9 CSS px.
+Updates fell from 49 and 54 per second to 45 and 42. One of the two capacity
+runs stayed at 360p, prompting the cooldown change. Compare the latest results
+in [the draft PR](https://github.com/timongentzsch/remote-desktop/pull/4).
+
 The [test guide](../tests/README.md) covers browser reassembly, touch interaction and
 the native capture smoke test. The [first native Windows run](https://github.com/timongentzsch/remote-desktop/actions/runs/49028131984)
 passed all 107 tests, including both installer checks that failed under Wine below.

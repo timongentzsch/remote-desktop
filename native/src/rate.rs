@@ -60,7 +60,7 @@ const USED: f64 = 0.7;
 /// A probe offers this many times the current rate, or the rate before lag where that is more.
 const STEP: f64 = 2.0;
 /// When quality is poor but the encoder leaves bandwidth unused, try a smaller increase first.
-const QUALITY_STEP: f64 = 1.25;
+const QUALITY_STEP: f64 = 1.2;
 /// A probe runs for this long plus eight round trips on TCP, where an idle connection needs to pick up speed again.
 const PROBE_TIME: Duration = Duration::from_millis(600);
 const PROBE_LIMIT: Duration = Duration::from_secs(3);
@@ -344,13 +344,16 @@ impl Controller {
         }
         let arrived = carried(self.window.arrived, reading.received);
         let written = kbps(reading.written.saturating_sub(self.window.written), lasted);
-        // Only act on a short sample if the queue is growing AND less than half the
-        // offered rate is arriving. Old loss reports alone cannot override settling.
+        // Once the writer is blocked its send rate can fall to zero. Use the target
+        // as demand in that case, still requiring a growing queue and a delivery sample.
+        let backed_up = self.window.held_up > reading.patience;
+        let demand = if backed_up { self.kbps as f64 } else { written.min(self.kbps as f64) };
         let queued = |limit| {
-            reading.lost.is_some() && self.window.frames > 0 && rose(reading.round_trip, self.fastest.get(), limit)
+            reading.lost.is_some()
+                && (self.window.frames > 0 || backed_up)
+                && rose(reading.round_trip, self.fastest.get(), limit)
         };
-        let collapse =
-            queued(QUEUE_LIMIT / 2) && arrived.is_some_and(|rate| rate < written.min(self.kbps as f64) / 2.0);
+        let collapse = queued(QUEUE_LIMIT / 2) && arrived.is_some_and(|rate| rate < demand / 2.0);
         if !collapse {
             if lasted < SHORTEST_WINDOW {
                 return;
@@ -360,7 +363,6 @@ impl Controller {
                 return;
             }
         }
-        let backed_up = self.window.held_up > reading.patience;
         let congested = collapse
             || (queued(QUEUE_LIMIT) && arrived.is_some_and(|rate| rate < written * SHARE && rate < self.kbps as f64));
         if !backed_up && !congested && lasted < WINDOW {
@@ -396,7 +398,10 @@ impl Controller {
             // The loss is that of a second past, and goes on being told until one has passed at the new rate.
             self.settled_at = reading.now + SETTLING;
         }
-        let blamed_on_raise = self.raised.is_some_and(|at| reading.now.duration_since(at) < TRIAL);
+        // A confirmed collapse below even the pre-probe rate cannot be explained by
+        // a doubling probe alone. Retain the previous capacity for a stepped retry.
+        let collapsed = reading.lost.is_some() && (backed_up || congested) && self.kbps < was / 2;
+        let blamed_on_raise = !collapsed && self.raised.is_some_and(|at| reading.now.duration_since(at) < TRIAL);
         // Remember the last sustainable rate across cuts, except for a raise the link rejected.
         if !blamed_on_raise {
             self.before = Some(self.before.unwrap_or(0).max(was));
@@ -566,7 +571,7 @@ mod tests {
     fn a_coarse_stream_probes_less_when_it_leaves_rate_unused() {
         let start = Instant::now();
         let at = start + FIRST_REST;
-        for (written, target) in [(1, 5000), (bytes_per_second(START), 8000)] {
+        for (written, target) in [(1, 4800), (bytes_per_second(START), 8000)] {
             let mut c = Controller::new(start, HIGHEST, 0);
             c.step(&Reading { written, coarse: 1, received: Some((at, written)), lost: Some(0.0), ..reading(at) });
             assert_eq!(c.probe.unwrap().kbps, target);
@@ -587,6 +592,7 @@ mod tests {
             c.step(&reading(start));
             c.window = Window::new(start, 0, Some((start, 0)));
             c.settled_at = start + SETTLING;
+            c.raised = Some(start);
             let at = start + SHORTEST_MEASURE;
             let verdict = c.step(&Reading {
                 round_trip: Some(rtt),
@@ -596,9 +602,35 @@ mod tests {
                 ..reading(at)
             });
             assert_eq!(verdict.kbps < START, cut);
+            if cut {
+                assert_eq!(c.before, Some(START));
+                assert_eq!(c.resting_until, at + RETRY);
+            }
             if !udp {
                 assert_eq!(c.window.since, at, "TCP drops even a short sample while settling");
             }
+        }
+    }
+
+    #[test]
+    fn a_blocked_udp_sender_can_detect_a_collapse_without_a_new_frame() {
+        let start = Instant::now();
+        let at = start + SHORTEST_MEASURE;
+        for (rtt, expected) in [(ROUND_TRIP, START), (ROUND_TRIP + QUEUE_LIMIT, 850)] {
+            let mut c = Controller::new(start, HIGHEST, 0);
+            c.step(&reading(start));
+            c.settled_at = start + SETTLING;
+            let blocked = |now, bytes, held_up| Reading {
+                lost: Some(0.0),
+                frames: 0,
+                held_up,
+                received: Some((now, bytes)),
+                round_trip: Some(rtt),
+                ..reading(now)
+            };
+            c.step(&blocked(start, 0, TICK));
+            let delivered = bytes_per_second(1000) * SHORTEST_MEASURE.as_millis() as u64 / 1000;
+            assert_eq!(c.step(&blocked(at, delivered, PATIENCE)).kbps, expected);
         }
     }
 
