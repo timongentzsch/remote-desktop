@@ -10,7 +10,7 @@ Use the [test guide](../tests/README.md) for commands.
   saved password. A dropped connection keeps it. Test interrupted login and reconnect during a drag.
 - **Video recovery.** Drop a configuration, reorder frames and switch between UDP and TCP.
   Over UDP, deliver a decoder reset with its first picture. Check recovery using that picture
-  as a reference and compatibility with hosts that send the two separately.
+  as a reference. Reload the browser tab after changing host versions.
 - **Input.** Measure move-to-refresh time alongside the match count and longest gap. At 3× zoom,
   compare the pointer, window and intended target after release. A host movement tag records
   injected input. A window manager can still paint later.

@@ -56,7 +56,7 @@ function check(packets, count) {
 }
 const A = original(a), B = original(b), C = original(c);
 stream.restart(0);
-feed([...A, config[0], ...B]);  // first frame overtook the configuration
+feed([...A, config[0], ...B]);  // a delta frame overtook the reset
 assert.deepEqual(seen, fixturesById.slice(0, 3).map(([data]) => data));
 check([...A, shared(b), ...B.slice(1)], 3);
 check([...A, ...B.slice(1), shared(b)], 3);  // previous piece already delivered
@@ -128,18 +128,11 @@ for (const first of [0, 1]) {
   feed([packet(1)]);
   assert.deepEqual(seen.slice(1), [fixturesById[0][0], fixturesById[2][0]]);
 }
-// A new configuration invalidates frame 1 even if no pieces were missing at the reset.
+// A reset invalidates earlier frames and is itself a valid recovery reference.
 const reset = await gap([...A, packet(2), ...C, packet(5, 1)], 4);
 assert.equal(reset.seen.length, 4);
-reset.feed([packet(6, 3)]);
+reset.feed([packet(6, 2)]);
 assert.equal(reset.seen.length, 5);
-// A reset carrying a picture can itself serve as the recovery reference.
-const combined = Uint8Array.from([...packet(2), ...packet(3).subarray(HEAD)]);
-combined[7] = combined.length - HEAD;
-combined.set([0, 0, 1], HEAD + 1);
-const restarted = await gap([...A, combined, packet(4, 1)], 3);
-restarted.feed([packet(5, 2)]);
-assert.equal(restarted.seen.length, 4);
 // Two incomplete neighbours cannot unlock each other.
 assert.equal((await gap([...A.slice(1), shared(b), ...B.slice(1)], 1)).seen.length, 1);
 // Both browser APIs must set the receive queue and carry status. A late read after close is stale.

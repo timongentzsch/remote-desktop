@@ -168,6 +168,7 @@ before sign-in. Disable it with `sudo systemctl disable --now remote-desktop-log
 
 ## Updates
 
+Reload open browser tabs after updating the host. The page and host use the same protocol version.
 The installed host checks GitHub daily for stable releases. Test candidates are manual downloads.
 The updater verifies the signed release list and the binary's SHA-256 hash.
 Automatic updates run as the user on Windows and as root on Linux. Remove the `update`

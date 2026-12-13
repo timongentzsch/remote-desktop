@@ -428,7 +428,6 @@ const PADDING = 0, POINTER = 7, SOUND = 8, VIDEO = 9, CLIPBOARD = 10, FILE = 11;
 const FLV_SIGNATURE = 0x46, FLV_HEADER = 13, TAG_HEAD = 11, TAG_TAIL = 4, VIDEO_HEAD = 5;
 const MASK24 = 0xFFFFFF;
 const read24 = (bytes, at) => bytes[at] << 16 | bytes[at + 1] << 8 | bytes[at + 2];
-const tagEnd = (bytes, at) => at + TAG_HEAD + read24(bytes, at + 1);
 // A video tag's codec, in its first byte's low four bits: H.264, or HEVC (stream/flv.rs).
 const AVC = 7, HEVC = 12;
 // Sound as audio.rs encodes it, and the range pointer positions are told in (screen.rs's POINTER_RANGE).
@@ -635,7 +634,7 @@ function videoPlayer(failed) {
     // script). Video tag data is [frame type | codec, packet type, composition time:3, payload].
     feed(stream) {
       for (let at = stream[0] === FLV_SIGNATURE ? FLV_HEADER : 0; at < stream.length;) {
-        const end = tagEnd(stream, at);
+        const end = at + TAG_HEAD + read24(stream, at + 1);
         const data = stream.subarray(at + TAG_HEAD, end);
         if (stream[at] === VIDEO && data[1] === 0) {         // the decoder configuration: avcC or hvcC
           discard();
@@ -690,15 +689,14 @@ function videoPlayer(failed) {
 // and adds m spares to each block (see fec.rs in the host); any k of a block's k + m datagrams give it back.
 // A datagram is: 9, the piece's number (4 bytes), its length (3), how many of the piece's shards come before
 // this block (2), k, m, which of the block's k + m this is, then the shard.
-// Negotiated paired repair uses the index high bit on the first spare. Row 64
+// Paired repair uses the index high bit on the first spare. Row 64
 // follows all ordinary spare rows, even when probing (see fec::pair).
 const PAIRED = 0x80, EXTRA_ROW = 64;
 const HEAD = 13, NOTHING = 0xFFFFFFFF, DATAGRAM_BACKLOG = 4096;
 // Datagrams to the host, as quic.rs reads them: the token, a kind, and 8 bytes for what that kind tells.
-const TOKEN_LENGTH = 16, STATUS_KIND = 0, FIRST_MOVE = 2, DATAGRAM_LENGTH = TOKEN_LENGTH + 1 + 8;
+const TOKEN_LENGTH = 16, STATUS_KIND = 0, FIRST_MOVE = STATUS_KIND + 1, DATAGRAM_LENGTH = TOKEN_LENGTH + 1 + 8;
 
-// Kind 1 is the original unsequenced move. Change the kind on each button event so a UDP move
-// cannot overtake a press or release still on the WebSocket. See Link::button in quic.rs.
+// Change the kind on each button event so UDP moves cannot overtake a press or release on the WebSocket.
 let moveKind = FIRST_MOVE;
 
 // The spares are sums of the shards, each times a factor, calculated byte by byte in the field of 256 elements,
@@ -794,13 +792,9 @@ function pieceJoiner(use, ask) {
     if (!open.get(due)?.bytes) return;
     for (let piece; (piece = open.get(due))?.bytes; due++) {
       open.delete(due);
-      const reset = begins(piece.bytes);
-      if (reset) references.clear();
-      // New hosts include the first frame in the reset. Older hosts send it separately.
-      if (!reset || piece.bytes.length > tagEnd(piece.bytes, 0) + TAG_TAIL) {
-        if (references.size === MOST_OPEN) references.delete(references.values().next().value);
-        references.add(due);
-      }
+      if (begins(piece.bytes)) references.clear();
+      if (references.size === MOST_OPEN) references.delete(references.values().next().value);
+      references.add(due);
       previous = piece.k ? piece : undefined;
       use(piece.bytes);
     }
@@ -1620,7 +1614,6 @@ function connect(retrying = false) {
     const hevc = await decodesHevc;
     if (socket !== ws || ws.readyState !== WebSocket.OPEN) return;
     const hello = {
-      pairedRepair: true,
       password: login.password.value, window: windowSize(), hevc, touch: TOUCH,
       // The display's longer side in device pixels: the host sends no larger a picture than it shows.
       display: Math.round(Math.max(screen.width, screen.height) * devicePixelRatio),
@@ -1818,7 +1811,7 @@ function fingerDown(event) {
   else if (touch) Object.assign(touch, { most: fingers.size, two: apart(), does: null });
 }
 // Send every move immediately. During a drag only pan and draw the pointer when presenting the
-// corresponding picture. Static desktops and older hosts may never send a matching frame.
+// corresponding picture. A static desktop may never send a matching frame.
 const DRAG_LIMIT = 256, DRAG_TRIPS = 3, DRAG_WAIT = 250, MAX_DRAG_WAIT = 1000;  // ms
 const drag = new Map();
 let dragTimer, dragWait = DRAG_WAIT;

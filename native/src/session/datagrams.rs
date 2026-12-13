@@ -72,7 +72,6 @@ impl Carried {
 /// The session's video on its way over UDP.
 pub(super) struct Datagrams<'a> {
     pub(super) link: &'a Link,
-    paired_repair: bool,
     pair_until: Instant,
     previous: Vec<u8>,
     configuration: Option<Vec<u8>>,
@@ -102,11 +101,10 @@ pub(super) struct Datagrams<'a> {
 }
 
 impl<'a> Datagrams<'a> {
-    pub(super) fn new(link: &'a Link, paired_repair: bool) -> Self {
+    pub(super) fn new(link: &'a Link) -> Self {
         let now = Instant::now();
         Self {
             link,
-            paired_repair,
             pair_until: now,
             previous: Vec::new(),
             configuration: None,
@@ -135,7 +133,7 @@ impl<'a> Datagrams<'a> {
             pieces: self.pieces,
             written: self.written,
             spoken: std::mem::take(&mut self.spoken),
-            ..Self::new(self.link, self.paired_repair)
+            ..Self::new(self.link)
         };
         if let Some(fared) = self.link.fared(now) {
             self.counted = (now, fared.sent, fared.lost);
@@ -173,7 +171,7 @@ impl<'a> Datagrams<'a> {
         }
         self.carried.note(self.pieces, id);
         let mut datagrams = fec::cut(self.pieces, &piece, self.link.room(), self.loss.max(LEAST_LOSS), surplus);
-        if !standalone && self.paired_repair && Instant::now() < self.pair_until {
+        if !standalone && Instant::now() < self.pair_until {
             fec::pair(&mut self.previous, &mut datagrams);
         } else {
             self.previous.clear();

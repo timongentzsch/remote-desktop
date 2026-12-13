@@ -116,8 +116,7 @@ pub fn cut(number: u32, piece: &[u8], room: usize, loss: f64, least: f64) -> Vec
     datagrams
 }
 
-/// The index high bit is free (at most 64 originals and 64 spares). Only clients
-/// advertising pairedRepair understand this variant of the first spare.
+/// The index high bit marks a shared spare (at most 64 originals and 64 spares).
 const PAIRED: u8 = 1 << 7;
 
 /// XOR one extra equation from the previous piece into the current first spare.

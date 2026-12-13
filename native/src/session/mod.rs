@@ -52,7 +52,6 @@ const DOWNLOAD_DELAY: u32 = 25;
 const MOSTLY_VIDEO: u32 = 2;
 /// What the client's messages tell the session's writer.
 struct FromClient {
-    paired_repair: bool,
     /// The highest bitrate it wants, in kbit/s.
     ceiling: AtomicU32,
     /// The round trip it last measured, in milliseconds; 0 while it has none to report. And the quietest it has
@@ -90,7 +89,6 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
         }
         return;
     }
-    let paired_repair = login["pairedRepair"] == true;
     let touch = login["touch"] == true;
     let listing = login["listScreens"] == true;
     let login = Login::read(&login);
@@ -150,7 +148,6 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
     let shared =
         Arc::new(Shared { patience: login.patience.into(), screens: host.screens.clone(), ..Shared::default() });
     let told = Arc::new(FromClient {
-        paired_repair,
         ceiling: login.ceiling.into(),
         round_trip: 0.into(),
         quietest: u32::MAX.into(),
@@ -254,7 +251,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
         move |count: u32, x: i32, y: i32| {
             // Keep the sequence check and injection together across the TCP and UDP receivers.
             let screens = host.screens.current.lock().unwrap();
-            if count == 0 || last.fetch_max(count, Ordering::Relaxed) < count {
+            if last.fetch_max(count, Ordering::Relaxed) < count {
                 let shown = screen::choose(&screens, selected.as_deref());
                 let (x, y) = shown.map_or((x, y), |screen| screen::place(screen, &screens, x, y));
                 host.input.move_to(x, y);
@@ -419,7 +416,7 @@ fn send(
     let mut controller = Controller::new(Instant::now(), ceiling, 0);
     let (mut written, mut patience) = (0, LOOK);
     let (mut reported, mut frames, mut sending, mut send) = (Instant::now(), 0, Duration::ZERO, 0.0);
-    let mut datagrams = link.map(|link| Datagrams::new(link, told.paired_repair));
+    let mut datagrams = link.map(Datagrams::new);
     let (mut by_udp, mut kbps) = (false, rate::start(ceiling));
     // How many bytes of sound went out since the last report, and the rate that made, in kbit/s.
     let (mut spoken, mut sound) = (0, 0);
@@ -594,12 +591,9 @@ mod tests {
         for invalid in ["{", "null", "true", r#"["ping",1]"#] {
             assert!(read(invalid).is_none());
         }
-        for login in [
-            json!({}),
-            json!({"listScreens": true}),
-            json!({"mcp": "view"}),
-            json!({"touch": true, "chroma": "420", "pairedRepair": true}),
-        ] {
+        for login in
+            [json!({}), json!({"listScreens": true}), json!({"mcp": "view"}), json!({"touch": true, "chroma": "420"})]
+        {
             assert_eq!(read(&login.to_string()), Some(login));
         }
     }

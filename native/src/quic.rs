@@ -67,8 +67,7 @@ const WRAPPING: u64 = 30;
 const TOKEN: usize = 16;
 const TOLD: usize = 8;
 const STATUS: u8 = 0;
-const LEGACY_MOVE: u8 = 1;
-const FIRST_MOVE: u8 = LEGACY_MOVE + 1;
+const FIRST_MOVE: u8 = STATUS + 1;
 pub const NOTHING: u32 = u32::MAX;
 
 /// What a session does with a move of the pointer that came over UDP: its count, x and y.
@@ -470,7 +469,7 @@ impl Client {
             }
             kind => {
                 if let Some((expected, moved)) = &*link.moved.lock().unwrap()
-                    && (kind == LEGACY_MOVE || kind == *expected)
+                    && kind == *expected
                 {
                     moved((value >> 32) as u32, (value >> 16) as u16, value as u16);
                 }
