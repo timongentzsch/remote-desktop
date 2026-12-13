@@ -441,6 +441,7 @@ const connected = () => document.body.classList.contains('connected');
 // A device that is worked with fingers and has no pointer of its own gets the trackpad (see "Fingers").
 const TOUCH = matchMedia('(hover: none) and (pointer: coarse)').matches;
 document.body.classList.toggle('touch', TOUCH);
+const utf8 = new TextEncoder();
 const canSend = (way = socket) => greeted && way === socket && way.readyState === WebSocket.OPEN;
 const send = (...message) => canSend() && socket.send(JSON.stringify(message));
 
@@ -758,10 +759,10 @@ function pieceJoiner(use, ask) {
   let previous;            // last delivered single block, for a later shared spare
   let due = null;          // the number of the piece to hand on next; null until the stream has begun
   let from = 0;            // pieces before this one are from a way the video has left since
-  let used = NOTHING, missing = NOTHING, timer = 0, grace = MIN_GRACE;
-  let base = null, skipped = [];  // where the decoder last began, and the stretches of pieces passed over since
-  const has = number => number >= base && number <= used && !skipped.some(([first, end]) => number >= first && number < end);
-  const starts = bytes => begins(bytes) || (missing !== NOTHING && base !== null && after(bytes) !== null && has(after(bytes)));
+  let missing = NOTHING, timer = 0, grace = MIN_GRACE;
+  // Match the host's bounded history. A decoder reset invalidates even in-order references.
+  const references = new Set();
+  const starts = bytes => begins(bytes) || (missing !== NOTHING && references.has(after(bytes)));
   function watchGap() {
     if (!timer && missing === NOTHING) timer = setTimeout(lose, grace);
   }
@@ -773,7 +774,7 @@ function pieceJoiner(use, ask) {
   }
   function advance() {
     // A late original or shared repair can win the race with a requested recovery frame.
-    if (missing !== NOTHING && open.get(missing)?.bytes) missing = NOTHING;
+    if (missing !== NOTHING && open.get(due)?.bytes) missing = NOTHING;
     if (due === null || missing !== NOTHING) {
       let start = Infinity;
       for (const [number, piece] of open) {
@@ -781,8 +782,6 @@ function pieceJoiner(use, ask) {
       }
       // A complete frame may overtake its configuration or recovery point. Keep it in the bounded queue.
       if (!Number.isFinite(start)) return;
-      if (begins(open.get(start).bytes)) [base, skipped] = [start, []];
-      else if (skipped.push([missing, start]) > MOST_OPEN) skipped.shift();  // the host names none that old
       [due, missing] = [start, NOTHING];
       for (const number of open.keys()) if (number < due) open.delete(number);
     }
@@ -790,7 +789,11 @@ function pieceJoiner(use, ask) {
     if (!open.get(due)?.bytes) return;
     for (let piece; (piece = open.get(due))?.bytes; due++) {
       open.delete(due);
-      used = due;
+      if (begins(piece.bytes)) references.clear();
+      else {
+        if (references.size === MOST_OPEN) references.delete(references.values().next().value);
+        references.add(due);
+      }
       previous = piece.k ? piece : undefined;
       use(piece.bytes);
     }
@@ -816,7 +819,7 @@ function pieceJoiner(use, ask) {
   function repair(number) {
     const next = open.get(number);
     if (!next?.pair) return;
-    const prior = number - 1 === used ? previous : open.get(number - 1);
+    const prior = number === due ? previous : open.get(number - 1);
     if (!prior?.k || prior.size > next.size || !!prior.bytes === !!next.bytes) return;
     const [known, target, row, index] = prior.bytes
       ? [prior, next, EXTRA_ROW, next.k]
@@ -835,9 +838,10 @@ function pieceJoiner(use, ask) {
       const view = new DataView(datagram.buffer, datagram.byteOffset);
       const number = view.getUint32(1), length = view.getUint32(4) & MASK24, base = view.getUint16(8);
       const k = datagram[10], index = datagram[12], size = datagram.length - HEAD;
-      if (number < from || number < (missing !== NOTHING ? missing : due ?? 0)) return;
+      const expected = due ?? from;
+      if (number < expected) return;
       if (open.size > MOST_OPEN) open.clear();
-      if (number > (due ?? from)) watchGap();
+      if (number > expected) watchGap();
       let piece = open.get(number);
       if (piece?.bytes && !(index & PAIRED)) return;
       // A small update fits in the original datagram. Keep its view until the decoder takes it.
@@ -868,11 +872,11 @@ function pieceJoiner(use, ask) {
       clearTimeout(timer);
       open.clear();
       previous = undefined;
-      base = null;
+      references.clear();
       [from, due, missing, timer, grace] = [number, null, NOTHING, 0, MIN_GRACE];
     },
     // The last piece handed on and the first that is missing, as the host wants to know them.
-    status: () => [used, missing],
+    status: () => [due === null ? NOTHING : due - 1, missing],
     close: () => clearTimeout(timer),
   };
 }
@@ -914,11 +918,12 @@ function datagramPath(port, fingerprint, token, take, failed) {
   // What goes to the host (quic.rs) begins with the token, which says who this is, and a byte for what follows;
   // `fill` writes the rest.
   const write = (kind, fill) => {
+    if (!writer || closed) return;
     const message = new Uint8Array(DATAGRAM_LENGTH);
     message.set(identity);
     message[TOKEN_LENGTH] = kind;
     fill(new DataView(message.buffer, TOKEN_LENGTH + 1));
-    writer?.write(message).catch(() => {});
+    writer.write(message).catch(() => {});
   };
   return {
     // How the video fares: the last piece used and the first missing.
@@ -1092,10 +1097,11 @@ async function offerClipboard() {
     const [item] = await navigator.clipboard.read();
     if (item.types.includes('text/plain')) {
       const text = await (await item.getType('text/plain')).text();
-      const length = new TextEncoder().encode(JSON.stringify(['clipboard', text])).length;
-      if (!canSend(way) || !text || text === clipboard || length > LONGEST_MESSAGE) return;
+      if (!canSend(way) || !text || text === clipboard || text.length > LONGEST_MESSAGE) return;
+      const message = JSON.stringify(['clipboard', text]);
+      if (utf8.encode(message).length > LONGEST_MESSAGE) return;
+      way.send(message);
       clipboard = text;
-      send('clipboard', text);
     } else if (item.types.includes(PNG)) {
       const image = await item.getType(PNG), seen = await hash(image);
       if (image.size > IMAGE_LIMIT || seen === clipboard) return;
@@ -1428,7 +1434,8 @@ function place() {
   pointer.resize();
 }
 // No layout reads on the motion path. Move the picture and pointer together, clamping at the edges.
-function pan() {
+function pan(position = shownAt) {
+  shownAt = position;
   const { width, height, top, scale, w, h } = viewport;
   const begin = (room, size, tip) => size <= room ? (room - size) / 2 : Math.min(0, Math.max(room - size, room / 2 - tip));
   const px = shownAt.x * w, py = shownAt.y * h;
@@ -1479,7 +1486,6 @@ function connect(retrying = false) {
   }), sound = soundPlayer();
   let live = false, refused = false;
   greeted = false;
-  const utf8 = new TextEncoder();
   let bytes = 0, received = 0, roundTrip = 0;  // `received` counts all that arrived
   let host = { encode: 0, send: 0, kbps: 0, heldBack: false };  // what the host reports once a second
   // Video comes over the WebSocket until the host is reached over UDP, and from then on as datagrams. When it
@@ -1642,7 +1648,8 @@ function connect(retrying = false) {
     show(piece);
   };
   // Closing can take a while on a congested link, so a replaced session is silenced at once rather than in onclose.
-  const end = stop = () => {
+  stop = () => {
+    stop = null;
     clearTimeout(resizing);
     clearInterval(ping);
     clearInterval(report);
@@ -1665,7 +1672,7 @@ function connect(retrying = false) {
   };
   ws.onclose = () => {
     if (ws !== socket) return;  // connect() already ended this session
-    end();
+    stop();
     // Retry once if the socket failed before login. A live session gets the full reconnect window.
     if (live && !leaving) retryUntil = performance.now() + RETRY;
     const retry = (!greeted && !retrying) || performance.now() < retryUntil;
@@ -1825,21 +1832,15 @@ function waitForDrag() {
     if (touch && !touch.immediate) {
       // Keep the IDs through the fallback so a delayed first picture can still anchor the pointer.
       touch.immediate = true;
-      shownAt = aim;
-      pan();
+      pan(aim);
       dragTimer = setTimeout(finishDrag, MAX_DRAG_WAIT);
     } else finishDrag();
   }, synced ? MAX_DRAG_WAIT + dragWait : dragWait);
 }
 function finishDrag() {
-  if (drag.size) {
-    drag.clear();
-    clearTimeout(dragTimer);
-  }
-  if (shownAt !== aim) {
-    shownAt = aim;
-    pan();
-  }
+  clearTimeout(dragTimer);
+  drag.clear();
+  if (shownAt !== aim) pan(aim);
 }
 function resetFingers() {
   fingers.clear();
@@ -1855,8 +1856,7 @@ function followDrag(move) {
     drag.delete(id);
     if (id === move) break;
   }
-  shownAt = position;
-  pan();
+  pan(position);
   waitForDrag();
 }
 function touchPosition() {
@@ -1864,10 +1864,7 @@ function touchPosition() {
   positioned = true;
   if (!buttonHeld() || shownAt === aim) return finishDrag();
   // While video is stalled, move locally but keep tracking IDs so the next frame can resync.
-  if (touch?.immediate) {
-    shownAt = aim;
-    pan();
-  }
+  if (touch?.immediate) pan(aim);
   if (drag.size === DRAG_LIMIT) drag.delete(drag.keys().next().value);
   drag.set(moves & MASK24, aim);  // the tag holds the low 24 bits
   if (drag.size === 1) waitForDrag();

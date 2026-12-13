@@ -58,13 +58,13 @@ const browsers = [
   ['fails on everything', '', standIn('() => true'), [false, '', 1, 'This browser cannot decode the video.']],
 ];
 for (const [browser, beforeLoading, prepared, expected] of browsers) {
-  await withPage(process.argv[2], async ({ command, connect, evaluate }) => {
+  await withPage(process.argv[2], async ({ command, connect, evaluate, wait }) => {
     if (beforeLoading) {
       await command('Page.enable', {});
       await command('Page.addScriptToEvaluateOnNewDocument', { source: beforeLoading });
       await command('Page.reload', {});
       await sleep(1000);
-      while (!await evaluate("document.readyState === 'complete'")) await sleep(100);
+      await wait("document.readyState === 'complete'");
     }
     await evaluate(prepared);
     await connect('settings.chroma.value = "444"');

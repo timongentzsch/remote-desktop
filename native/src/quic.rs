@@ -325,7 +325,8 @@ impl Link {
 
     /// How what was sent has fared. `None` while no client is bound.
     pub fn fared(&self, now: Instant) -> Option<Fared> {
-        let counts = self.counts.lock().unwrap().clone()?;
+        let guard = self.counts.lock().unwrap();
+        let counts = guard.as_ref()?;
         let (sent, acknowledged) = (counts.sent.load(Ordering::Relaxed), counts.acknowledged.load(Ordering::Relaxed));
         let lost = counts.lost.load(Ordering::Relaxed);
         let under_way = self.queued.load(Ordering::Relaxed) + counts.flight.load(Ordering::Relaxed);

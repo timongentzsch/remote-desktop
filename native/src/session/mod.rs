@@ -164,7 +164,11 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
         thread::spawn({
             let (outbox, connection, shared, told) = (outbox.clone(), connection.clone(), shared.clone(), told.clone());
             let (link, host) = (link.clone(), host.clone());
-            move || send(&outbox, &connection, &shared, &told, link.as_deref(), &host.input)
+            move || {
+                let _ = send(&outbox, &connection, &shared, &told, link.as_deref(), &host.input);
+                outbox.close();
+                connection.close(); // wake the reader even on a failed write
+            }
         }),
         thread::spawn({
             let (outbox, shared) = (outbox.clone(), shared.clone());
@@ -407,10 +411,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
     }
 }
 
-/// The session's writer: sends what the outbox holds until the session is over or the client is gone. It sees
-/// how well everything gets through, so it also sets the bitrate (see rate.rs), sends the padding that probing
-/// for a higher one takes, and tells the client once a second how the stream is doing. Video goes over the
-/// link while the client can be reached that way, and over the connection otherwise.
+/// Drain the outbox, adapt the rate and report stream statistics on the active path.
 fn send(
     outbox: &Outbox,
     connection: &Connection,
@@ -418,13 +419,15 @@ fn send(
     told: &FromClient,
     link: Option<&Link>,
     input: &Input,
-) {
+) -> std::io::Result<()> {
+    let write = |frame: &[u8]| connection.write(frame).map(|()| ws::payload_len(frame));
     let mut congestion = connection.congestion();
-    let mut controller = Controller::new(Instant::now(), told.ceiling.load(Ordering::Relaxed), 0);
+    let ceiling = told.ceiling.load(Ordering::Relaxed);
+    let mut controller = Controller::new(Instant::now(), ceiling, 0);
     let (mut written, mut patience) = (0, LOOK);
     let (mut reported, mut frames, mut sending, mut send) = (Instant::now(), 0, Duration::ZERO, 0.0);
     let mut datagrams = link.map(|link| Datagrams::new(link, told.paired_repair));
-    let (mut by_udp, mut kbps) = (false, rate::start(told.ceiling.load(Ordering::Relaxed)));
+    let (mut by_udp, mut kbps) = (false, rate::start(ceiling));
     // How many bytes of sound went out since the last report, and the rate that made, in kbit/s.
     let (mut spoken, mut sound) = (0, 0);
     let mut surplus = 0.0; // what a probe offers beyond the rate (see `rate::Verdict`)
@@ -441,24 +444,16 @@ fn send(
         let in_sight = report.is_some_and(|(at, _)| at.elapsed() < IN_SIGHT);
         let up = datagrams.as_ref().is_some_and(|datagrams| datagrams.link.is_up(in_sight));
         let switched = up != by_udp;
-        if switched {
+        if let Some(path) = datagrams.as_mut().filter(|_| switched) {
             by_udp = up;
-            if let Some(datagrams) = &mut datagrams {
-                datagrams.begin(Instant::now());
-                // The client is told when video is back on the connection, and where over UDP it would go on.
-                let back = json!(["path", datagrams.pieces]);
-                if !by_udp {
-                    let message = ws::json(&back);
-                    if connection.write(&message).is_err() {
-                        break;
-                    }
-                    written += ws::payload_len(&message);
-                }
+            path.begin(Instant::now());
+            if !up {
+                written += write(&ws::json(&json!(["path", path.pieces])))?;
             }
             shared.fresh.store(true, Ordering::Relaxed);
         }
         // Let capture skip frames while the network is behind. Control and sound still go through.
-        let mut udp = datagrams.as_mut().filter(|_| by_udp); // the link, while video takes it
+        let mut udp = datagrams.as_mut().filter(|_| by_udp);
         let patient = Duration::from_millis(shared.patience.load(Ordering::Relaxed).into());
         let room = match &mut udp {
             Some(udp) => udp.has_room(Instant::now(), kbps, patient),
@@ -482,34 +477,24 @@ fn send(
                 }
             }
             (Next::Sound(packet), Some(udp)) => {
-                let before = udp.written;
-                udp.sound(&packet, kbps);
-                spoken += udp.written - before;
+                spoken += udp.sound(&packet, kbps);
                 None
             }
             (Next::Sound(packet), None) => {
-                let message = ws::frame(ws::BINARY, &packet);
-                spoken += message.len() as u64;
-                Some(message)
+                spoken += packet.len() as u64;
+                Some(ws::frame(ws::BINARY, &packet))
             }
             (Next::Send(message), _) => Some(message),
         };
         if let Some(message) = message {
-            if connection.write(&message).is_err() {
-                break;
-            }
-            written += ws::payload_len(&message);
+            written += write(&message)?;
         }
         frames += left;
         let now = Instant::now();
         congestion.review(now);
         let (coarse, held_up) = (shared.coarse.swap(0, Ordering::Relaxed), outbox.take_held_up());
-        if let Some(udp) = &mut udp {
-            udp.measure(now);
-        }
         let ceiling = told.ceiling.load(Ordering::Relaxed);
-        // Over UDP the connection itself says what arrived and how long the way is; over TCP the client does.
-        let fared = udp.as_ref().and_then(|udp| Some((udp.written, udp.link.fared(now)?)));
+        let fared = udp.as_mut().and_then(|udp| udp.measure(now));
         let (sent, received, round_trip) = match fared {
             Some((sent, fared)) => (sent, Some(fared.arrived), fared.round_trip),
             None => {
@@ -581,19 +566,12 @@ fn send(
                     let size = udp.link.room();
                     udp.send((0..due.div_ceil(size)).map(|_| padding(size)).collect(), kbps);
                 }
-                None => {
-                    let piece = ws::frame(ws::BINARY, &padding(due));
-                    if connection.write(&piece).is_err() {
-                        break;
-                    }
-                    written += due as u64;
-                }
+                None => written += write(&ws::frame(ws::BINARY, &padding(due)))?,
             }
             patience = Duration::ZERO; // more may be due, but what the outbox holds by now goes first
         }
     }
-    outbox.close();
-    connection.close(); // makes the session's read loop finish
+    Ok(())
 }
 
 /// Tells the client which scale the desktop gave the screen made for it, where the desktop says.
@@ -618,12 +596,7 @@ mod tests {
 
     #[test]
     fn only_a_complete_login_object_starts_a_session() {
-        let read = |text: &str| {
-            let mut frame = ws::frame(ws::TEXT, text.as_bytes());
-            frame[1] |= 0x80;
-            frame.splice(2..2, [0; 4]); // Short client frame with an all-zero mask.
-            handshake(&mut frame.as_slice())
-        };
+        let read = |text: &str| handshake(&mut ws::client_frame(text.as_bytes()).as_slice());
         assert!(handshake(&mut &[][..]).is_none());
         assert!(handshake(&mut &[0x88, 0x80, 0, 0, 0, 0][..]).is_none());
         for invalid in ["{", "null", "true", r#"["ping",1]"#] {

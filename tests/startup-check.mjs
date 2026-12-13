@@ -35,6 +35,7 @@ await withPage(process.argv[2], async ({ evaluate, wait }) => {
       true
     `);
     await wait("!login.querySelector('.primary').disabled");
+    assert.equal(await evaluate('stop'), null, failure);
     assert.equal(await evaluate('attempts'), expected, failure);
     assert.equal(await evaluate('localStorage.password'), failure === 'refused' ? undefined : 'example', failure);
   }

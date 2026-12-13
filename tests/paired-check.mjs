@@ -9,9 +9,9 @@ const page = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
 const section = (a, b) => page.slice(page.indexOf(a), page.indexOf(b, page.indexOf(a)));
 let transport;
 const browser = { WebTransport: class { constructor() { return transport; } } };
-const { pieceJoiner, PAIRED, datagramPath, DATAGRAM_BACKLOG } = Function('window', 'location', 'WebTransport',
+const { pieceJoiner, PAIRED, datagramPath, DATAGRAM_BACKLOG, HEAD, DATA, TAG_HEAD, MAX_GRACE } = Function('window', 'location', 'WebTransport',
   section('const PADDING =', 'const AVC =') + section('const PAIRED =', '// ---- Sound')
-  + '\nreturn { pieceJoiner, PAIRED, datagramPath, DATAGRAM_BACKLOG }')(browser, { hostname: 'test' }, browser.WebTransport);
+  + '\nreturn { pieceJoiner, PAIRED, datagramPath, DATAGRAM_BACKLOG, HEAD, DATA, TAG_HEAD, MAX_GRACE }')(browser, { hostname: 'test' }, browser.WebTransport);
 
 function fixtures() {
   const dir = mkdtempSync(join(tmpdir(), 'paired-check-'));
@@ -94,34 +94,47 @@ stream.restart(5);
 feed([...a, ...b, ...c]);
 assert.equal(seen.length, 1);
 stream.close();
-// A delayed original can still complete the sequence after we have reported a gap.
-const late = [];
-let asked = 0;
-const waiting = pieceJoiner(bytes => late.push([...bytes]), () => asked++);
-for (const p of [config[0], ...B]) waiting.take(Uint8Array.from(p));
-await new Promise(resolve => setTimeout(resolve, 30));
-assert.equal(asked, 1);
-for (const p of [...A, ...A]) waiting.take(Uint8Array.from(p));
-assert.deepEqual(late, fixturesById.slice(0, 3).map(([data]) => data));
-waiting.close();
-// Losing the configuration on a new UDP path should cost one reorder window, not a host timeout.
-for (const first of [0, 1]) {
-  let requests = 0;
-  const shown = [];
-  const joining = pieceJoiner(bytes => shown.push([...bytes]), () => requests++);
-  joining.take(Uint8Array.from(config[0]));
-  joining.restart(first);
-  for (const packet of B) joining.take(Uint8Array.from(packet));
-  await new Promise(resolve => setTimeout(resolve, 30));
-  assert.equal(requests, 1);
-  assert.equal(joining.status()[1], first);
-  assert.equal(shown.length, 1);
-  const header = Uint8Array.from(config[0]);
-  new DataView(header.buffer).setUint32(1, 1);
-  joining.take(header);
-  assert.deepEqual(shown.slice(1), [fixturesById[0][0], fixturesById[2][0]]);
-  joining.close();
+// Give each joiner one reorder deadline. The same fixture tests both sides of a path reset.
+function packet(number, after) {
+  const bytes = Uint8Array.from(config[0]);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(1, number);
+  if (after !== undefined) {
+    bytes[HEAD] = DATA;
+    view.setUint32(HEAD + TAG_HEAD, after);
+  }
+  return bytes;
 }
+async function gap(packets, expected, restart) {
+  const seen = [];
+  let requests = 0;
+  const joiner = pieceJoiner(bytes => seen.push([...bytes]), () => requests++);
+  const feed = packets => packets.forEach(p => joiner.take(Uint8Array.from(p)));
+  feed([config[0]]);
+  if (restart !== undefined) joiner.restart(restart);
+  feed(packets);
+  await new Promise(resolve => setTimeout(resolve, MAX_GRACE * 2));
+  assert.equal(requests, 1);
+  assert.equal(joiner.status()[1], expected);
+  joiner.close();
+  return { seen, feed };
+}
+const late = await gap(B, 1);
+late.feed([...A, ...A]);
+assert.deepEqual(late.seen, fixturesById.slice(0, 3).map(([data]) => data));
+for (const first of [0, 1]) {
+  const { seen, feed } = await gap(B, first, first);
+  assert.equal(seen.length, 1);
+  feed([packet(1)]);
+  assert.deepEqual(seen.slice(1), [fixturesById[0][0], fixturesById[2][0]]);
+}
+// A new configuration invalidates frame 1 even if no pieces were missing at the reset.
+const reset = await gap([...A, packet(2), ...C, packet(5, 1)], 4);
+assert.equal(reset.seen.length, 4);
+reset.feed([packet(6, 3)]);
+assert.equal(reset.seen.length, 5);
+// Two incomplete neighbours cannot unlock each other.
+assert.equal((await gap([...A.slice(1), shared(b), ...B.slice(1)], 1)).seen.length, 1);
 // Both browser APIs must set the receive queue and carry status. A late read after close is stale.
 for (const modern of [true, false]) {
   const sent = [], received = [];
@@ -141,15 +154,4 @@ for (const modern of [true, false]) {
   await new Promise(setImmediate);
   assert.deepEqual(received, []);
 }
-// Two incomplete neighbours cannot unlock each other. The usual recovery request must still fire.
-await new Promise((resolve, reject) => {
-  const timeout = setTimeout(() => reject(Error('Missing gap report')), 1000);
-  const stalled = pieceJoiner(() => {}, () => {
-    clearTimeout(timeout);
-    assert.deepEqual(stalled.status(), [0, 1]);
-    stalled.close();
-    resolve();
-  });
-  for (const p of [config[0], ...A.slice(1), shared(b), ...B.slice(1)]) stalled.take(Uint8Array.from(p));
-});
 console.log('Paired repair and fallback passed');

@@ -77,43 +77,23 @@ impl Still {
     }
 }
 
-/// The software encoder can put more work into a frame, which makes it look better at the same size. It is
-/// asked to where that shows and fits: when the bitrate cap, not the quality target, decided how good most
-/// of the last `EFFORT_FRAMES` new frames were, and a frame would still be done in half the time until the
-/// next if it took `STEP_COST` times as long. Frames made while the bitrate is still climbing do not count:
-/// they are coarse on any link. When frames take longer than that half, it goes a step back and does not try
-/// again; so a screen too large for the first effort is soon given the least.
+/// Raise software effort only if the estimated cost still fits half a frame interval.
+/// Exclude startup and probes when judging quality. A missed budget lowers the effort ceiling.
 const EFFORT_FRAMES: u32 = 60;
 const STEP_COST: u32 = 2;
 
-/// More frames a second than this are kept only where they fit (see `keeps_pace`): the rate otherwise falls back
-/// to it.
+/// Fallback for high refresh rates the display or encoder cannot sustain.
 const STEADY_FPS: u32 = 60;
 /// The effort a stream begins at: superfast, whose fewer bits are worth its little more time where that fits.
 const FIRST_EFFORT: u32 = 1;
 
-/// Full colour detail (4:4:4) keeps coloured text and thin lines crisp, for twice the samples of 4:2:0 to
-/// convert, encode, send and decode, stacked in a picture of twice the height (see convert.rs), which the page
-/// unpacks after decoding it, so the client's time counts as well.
-/// Where the client leaves the choice to the host, the stream begins with it and weighs it with the effort: it
-/// gives full colour up first, when new frames take longer than the budget or the bitrate cap decided most of
-/// them, since a coarse picture loses more than colour detail does. It tries again when frames are done in a
-/// `FULL_CHROMA_COST`th of the budget and fine as they are, after a `Rest`.
+/// Stacked 4:4:4 doubles the sample count. Allow headroom at both encoder and decoder.
 const FULL_CHROMA_COST: u32 = 2;
-/// The largest picture, in pixels, that full colour detail is sent for: stacked at twice the height it must fit a
-/// decoder at H.264's level 5.1 (36864 blocks of 16x16), or HEVC's at 5.0 and 5.1, which every decoder the page
-/// uses takes.
+/// Pixel limits for stacked H.264 level 5.1 and HEVC levels 5.0/5.1.
 const STACKED_MOST: usize = 36864 * 256;
 const STACKED_MOST_HEVC: usize = 8912896;
 
-/// Where the client leaves the picture's size to the host, a settled bitrate cap at which most new
-/// frames come out poor (see encoder.h) makes the picture a step smaller (see `capture::HEIGHTS`): fewer pixels,
-/// each given more of the bits. Merely coarse frames at the screen's own size show text better than fine ones
-/// of a smaller picture. After a `Rest`, motion that encodes well can gain a step. A still picture
-/// that has finished refining can go straight back to native detail.
-///
-/// The rest before something given up is tried again, which doubles each time it has to be given up anew up to
-/// the limit, so that a link it does not suit is not put through a keyframe again and again.
+/// Back off after repeated size or colour reductions to avoid costly keyframes.
 const REST: Duration = Duration::from_secs(30);
 const REST_LIMIT: Duration = Duration::from_secs(600);
 /// How long a reduced desktop must stay still before restoring the screen's native text detail.
@@ -463,10 +443,7 @@ impl Stream {
                 return;
             }
         }
-        if climbing {
-            return;
-        }
-        if self.settings.auto_size && self.adapt_size(now, &weighed, cost, mostly_coarse) {
+        if climbing || (self.settings.auto_size && self.adapt_size(now, &weighed, cost, mostly_coarse)) {
             return;
         }
         if self.encoder.as_ref().is_none_or(|encoder| encoder.gpu) {
@@ -486,7 +463,8 @@ impl Stream {
         let back = self.settled.take_if(|_| poor);
         let (height, rate) = (self.settings.height, self.settings.kbps);
         let step = |height| HEIGHTS.iter().position(|&h| Some(h) == height);
-        let rested = cost < self.frame_interval() / 2
+        let affordable = cost < self.frame_interval() / 2;
+        let rested = affordable
             && step(height).is_some_and(|i| {
                 let (rest, previous) = &self.sizes[i];
                 rest.over(now) || rate as f64 >= *previous as f64 * RECOVERY_GAIN
@@ -496,11 +474,8 @@ impl Stream {
         if wanted == height {
             // Sustained motion at a reduced size can look fine while using very few bits.
             // Keep testing capacity during cooldown, without reopening the encoder early.
-            self.needs_rate = height.is_some()
-                && !poor
-                && !rested
-                && cost < self.frame_interval() / 2
-                && sample.quick + sample.steady > sample.frames / 2;
+            self.needs_rate =
+                height.is_some() && !poor && !rested && affordable && sample.quick + sample.steady > sample.frames / 2;
             return false;
         }
         let (from, to) = (height.unwrap_or(native), wanted.unwrap_or(native));
@@ -666,8 +641,8 @@ impl Stream {
         let took = started.elapsed();
         self.shared.encode_micros.store(took.as_micros() as u32, Ordering::Relaxed);
         // Only a new picture says whether the bitrate holds the video back: a refined one aims higher than that.
-        if frame == Frame::New {
-            self.shared.coarse.fetch_add((coarse || self.needs_rate) as u32, Ordering::Relaxed);
+        if frame == Frame::New && (coarse || self.needs_rate) {
+            self.shared.coarse.fetch_add(1, Ordering::Relaxed);
         }
         if self.still.finished(size, Still::share(self.rate.0), held_back) {
             self.refinements_left = 0;

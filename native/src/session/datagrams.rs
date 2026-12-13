@@ -9,38 +9,26 @@ use crate::fec;
 use crate::quic::{self, Link};
 use crate::stream;
 
-/// Over UDP a piece of video gets spare datagrams for what the link loses (see fec.rs). The link is taken to
-/// lose at least this share, however little it lost lately: loss comes in runs.
+/// Budget for occasional bursts even on a clean link.
 const LEAST_LOSS: f64 = 0.01;
-/// A confirmed hole despite FEC indicates clustered loss. Temporarily budget extra parity, decaying
-/// with the loss estimate. Only the real loss goes to congestion control.
+/// Raise parity on a confirmed gap without inflating measured loss.
 const BURST_STEP: f64 = 0.10;
 const BURST_LIMIT: f64 = 0.20;
-/// Over UDP the link has room for more when all that it was given up to a round trip and the client's patience
-/// ago has arrived or is given up as lost. The round trip is the shortest of late: one that a queue has made
-/// longer would make room for that queue. What the rate sends in this many milliseconds may be older and
-/// still under way: packets that are lost count as under way until the connection gives them up, which it
-/// takes its time over.
+/// Allow this many milliseconds of unacknowledged packets awaiting loss detection.
 const STRAGGLERS: u64 = 30;
-/// On a way whose round trip swings by itself, the patience is at least this many times the usual swing: a
-/// round trip of 45 to 210 ms, as a relay showed, would else look like a full link most of the time.
+/// Jitter allowance in multiples of measured RTT variation.
 const SWINGS: u32 = 4;
-/// How long a client that is behind but misses nothing it knows of may stand still, a round trip apart, before
-/// it is given a frame to begin with: the latest piece may have been lost, which nothing after it shows.
+/// Extra wait beyond one RTT for a lost tail or an unanswered repair request.
 const STUCK: Duration = Duration::from_millis(150);
-/// How long a client that says it misses a piece may wait, a round trip apart, for what was asked for it before
-/// it is asked for again: the answer itself may have been lost.
 const ASKED: Duration = Duration::from_millis(100);
 
-/// How much the spares' share keeps of what it was with each piece, so that it follows the last few dozen;
+/// Per-piece decay of the measured payload and wire sizes.
 const KEPT: f64 = 0.95;
-/// how often the loss is worked out, and how much of a higher loss each new measure keeps.
 const MEASURE: Duration = Duration::from_secs(1);
 const LOSS_KEPT: f64 = 0.8;
-/// A missed piece despite ordinary parity is evidence of a burst. Try shared
-/// repair for three measurement windows, then return to independent blocks.
+/// Try shared repair briefly after ordinary parity failed.
 const PAIR_WINDOW: Duration = MEASURE.saturating_mul(3);
-/// How many of the frames sent last are remembered with the piece that carried each.
+/// Match the browser’s recovery history (MOST_OPEN).
 const MOST_CARRIED: usize = 512;
 
 /// What a client that lost its place in the stream needs.
@@ -88,7 +76,7 @@ pub(super) struct Datagrams<'a> {
     pair_until: Instant,
     previous: Vec<u8>,
     /// How many bytes were handed to the link, and the number of the next piece.
-    pub(super) written: u64,
+    written: u64,
     pub(super) pieces: u32,
     /// Of the pieces sent lately, how many bytes they had and how many their datagrams took, spares included.
     plain: f64,
@@ -137,16 +125,16 @@ impl<'a> Datagrams<'a> {
         }
     }
 
-    /// Video changes its way. What the link counted so far, perhaps while nothing got through, is left behind,
-    /// and a frame to begin with is on its way.
+    /// Across path changes keep sequence numbers, byte totals and audio continuity.
+    /// Start a new video reference chain and discard old congestion samples.
     pub(super) fn begin(&mut self, now: Instant) {
-        (self.fresh_from, self.since, self.loss, self.lately) = (self.pieces, now, 0.0, 0.0);
-        self.recovering = None;
-        self.plain = 1.0;
-        self.cut = 1.0;
-        self.given.clear();
-        self.pair_until = now;
-        self.previous.clear();
+        *self = Self {
+            fresh_from: self.pieces,
+            pieces: self.pieces,
+            written: self.written,
+            spoken: std::mem::take(&mut self.spoken),
+            ..Self::new(self.link, self.paired_repair)
+        };
         if let Some(fared) = self.link.fared(now) {
             self.counted = (now, fared.sent, fared.lost);
         }
@@ -158,12 +146,8 @@ impl<'a> Datagrams<'a> {
         bytes
     }
 
-    /// Sends a piece of video. While a probe offers the link a `surplus` beyond the rate, as a share of it,
-    /// the piece gets that many more spares, which take the place of the probe's padding: where the link
-    /// drops what it does not carry, the probe then costs fewer of the frames sent during it. They are the
-    /// probe's, and do not count towards the spares' share of the rate.
-    /// A frame that goes on from an earlier one carries in front, in the same piece, which piece that was: a
-    /// client that lost pieces since that one goes on from there.
+    /// Substitute parity for probe padding. Exclude it from the normal repair budget.
+    /// Prefix recovery frames with the piece number of their reference.
     pub(super) fn piece(&mut self, piece: &[u8], frame: Option<Frame>, kbps: u32, surplus: f64) {
         if !self.behind() {
             self.since = Instant::now(); // from here on the client has something to catch up with
@@ -191,16 +175,18 @@ impl<'a> Datagrams<'a> {
         self.pieces += 1;
     }
 
-    /// Sends a packet of sound (a message as the connection carries it: the kind, then the packet) ahead of
-    /// what waits, and the packet before it once more: one datagram lost then costs nothing. A datagram is the
-    /// kind, the packet's number, its length, the packet, and the one before.
-    pub(super) fn sound(&mut self, message: &[u8], kbps: u32) {
+    /// Include the preceding audio packet so a single loss costs no playback time.
+    pub(super) fn sound(&mut self, message: &[u8], kbps: u32) -> u64 {
         let (kind, packet) = message.split_at(1);
         let (number, before) = &mut self.spoken;
         let datagram = [kind, &number.to_be_bytes(), &(packet.len() as u16).to_be_bytes(), packet, before].concat();
-        (*number, *before) = (*number + 1, packet.to_vec());
-        self.written += datagram.len() as u64;
+        *number += 1;
+        before.clear();
+        before.extend_from_slice(packet);
+        let bytes = datagram.len() as u64;
+        self.written += bytes;
         self.link.send_ahead(datagram, kbps);
+        bytes
     }
 
     /// The share of the rate that is left for video itself, beside its spares and what datagrams begin with.
@@ -208,24 +194,27 @@ impl<'a> Datagrams<'a> {
         self.plain / self.cut
     }
 
-    /// Works out anew, once a second, how much the link loses. A rise counts at once; it is forgotten slowly.
-    pub(super) fn measure(&mut self, now: Instant) {
+    /// Use the same snapshot for congestion control and the once-per-second loss estimate.
+    pub(super) fn measure(&mut self, now: Instant) -> Option<(u64, quic::Fared)> {
+        let fared = self.link.fared(now)?;
         let (at, sent, lost) = self.counted;
-        if now.duration_since(at) >= MEASURE
-            && let Some(fared) = self.link.fared(now)
-        {
+        if now.duration_since(at) >= MEASURE {
             // Another connection may have taken the link, whose counts begin anew.
             let (more_sent, more_lost) = (fared.sent.saturating_sub(sent), fared.lost.saturating_sub(lost));
             let lately = more_lost as f64 / (more_sent as f64).max(1.0);
             (self.loss, self.lately) = (lately.max(LOSS_KEPT * self.loss), lately);
             self.counted = (now, fared.sent, fared.lost);
         }
+        Some((self.written, fared))
     }
 
     /// Whether the link has taken what it was given, but for the latest and for stragglers.
     pub(super) fn has_room(&mut self, now: Instant, kbps: u32, patience: Duration) -> bool {
         let Some(fared) = self.link.fared(now) else { return true };
-        self.given.push_back((now, self.written));
+        // Repeated polls while blocked add no new delivery deadline.
+        if self.given.back().is_none_or(|&(_, bytes)| bytes != self.written) {
+            self.given.push_back((now, self.written));
+        }
         // Of the moments noted, the latest that is long enough ago says what should be done with by now.
         // A growing queue also increases measured jitter. Do not let it extend its own deadline indefinitely.
         let slack = patience.max((SWINGS * fared.swing).min(STUCK));
@@ -239,16 +228,12 @@ impl<'a> Datagrams<'a> {
     }
 
     /// Whether the client has not got all that was sent.
-    pub(super) fn behind(&self) -> bool {
+    fn behind(&self) -> bool {
         let (used, missing) = self.status;
         missing != quic::NOTHING || (self.pieces > 0 && used != self.pieces - 1)
     }
 
-    /// What the client needs that has not been asked for yet, if it lost its place in the stream: it says a
-    /// piece is missing, or it is behind and has stood still for too long. That is how it shows when the latest
-    /// piece got lost, after which nothing comes that would show the gap, or the frame asked for itself. It
-    /// goes on from the latest frame it has where one is known, unless that was asked for already and it has
-    /// used nothing since.
+    /// Detect explicit gaps and silent tail loss. Escalate a failed recovery to a keyframe.
     pub(super) fn needs(&mut self, now: Instant, round_trip: Duration) -> Option<Need> {
         let status = self.link.status();
         if status != self.status {

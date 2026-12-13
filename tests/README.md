@@ -19,13 +19,9 @@ Use Node.js 24 and Chrome. Set `CHROME` to the browser executable outside the de
 Replace `https://HOST/` with the test host's address. Set `PASSWORD_FILE` to a file containing the
 password if needed. The runner uses a temporary browser profile and ignores certificate errors.
 
-### Paired video repair
-
-Connect normally. The host negotiates paired repair at login and tries it for three
-seconds after a confirmed UDP video gap. An older browser client gets independent repairs.
-For a [release comparison](../docs/release-candidate.md), run v0.16.0 on a separate port
-with the same display and settings. Confirm UDP in session statistics, repeat with different
-loss patterns and compare gaps as well as frame rate.
+For a [release comparison](../docs/release-candidate.md), run the base and candidate on separate
+ports. Keep display, settings and workload fixed. Alternate builds and confirm the transport
+in session statistics. Repeat across loss patterns and compare stalls as well as frame rate.
 
 ### Scrolling and dragging
 
@@ -60,7 +56,7 @@ per second, gaps and horizontal cursor drift in CSS pixels. At 750 ms and 3 s af
 check the window against both the visible pointer and the intended target. They can be
 aligned with each other while still short of the target.
 Move-to-refresh time covers only moves matched to a sampled window update. Check the match count
-and gaps together, since a freeze can hide slow moves. See the [experiment results](../docs/streaming-experiments.md).
+and gaps together, since a freeze can hide slow moves.
 
 ### Display size and Windows scaling
 
