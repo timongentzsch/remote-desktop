@@ -24,16 +24,17 @@ use flv::Packet;
 /// than the frame rate, so that each of these frames may take a correspondingly larger share of the bitrate cap:
 /// with a frame's ordinary share an encoder soon finds nothing it can add.
 pub const REFINE_FPS: u32 = 10;
-/// For how many seconds at most a still picture is refined.
-const REFINE_SECONDS: u32 = 20;
+/// At most twenty seconds of still-picture refinements.
+const REFINEMENTS: u32 = 20 * REFINE_FPS;
 /// The longest the capture waits for the screen to change before it looks whether it is still wanted.
 const LONGEST_WAIT: Duration = Duration::from_millis(250);
-const REFINE_INTERVAL: Duration = Duration::from_millis(1000 / REFINE_FPS as u64);
+const MILLIS_PER_SECOND: u32 = 1000;
+const REFINE_INTERVAL: Duration = Duration::from_millis((MILLIS_PER_SECOND / REFINE_FPS) as u64);
 /// Bound moving frames to a quarter of the delay budget or at least one frame.
 /// Still pictures can use the entire encoder buffer while refining.
 const BUFFER_SHARE: u32 = 4;
 fn moving_buffer(patience: u32, fps: u32) -> u32 {
-    (patience / BUFFER_SHARE).clamp(1000 / fps, LONGEST_BUFFER)
+    (patience / BUFFER_SHARE).clamp(MILLIS_PER_SECOND.div_ceil(fps), LONGEST_BUFFER)
 }
 
 /// Ignore small fluctuations in repair overhead, which otherwise reconfigure the encoder every frame.
@@ -317,11 +318,17 @@ impl Stream {
         Duration::from_secs(1) / self.settings.fps
     }
 
+    /// Wait one extra interval before spending bits on a still image. A click or keystroke
+    /// during a short pause would otherwise queue behind a large refinement.
+    fn refinement_interval(&self) -> Duration {
+        if self.refinements_left == REFINEMENTS { REFINE_INTERVAL * 2 } else { REFINE_INTERVAL }
+    }
+
     /// How long the capture may wait for the screen to change before it calls `refine` and looks at `wanted`
     /// again: a still screen sends nothing, so not long, and no longer than until the next refinement is due.
     pub fn patience(&self) -> Duration {
         let refinement = if self.refinements_left > 0 {
-            REFINE_INTERVAL.saturating_sub(self.encoded.elapsed())
+            self.refinement_interval().saturating_sub(self.encoded.elapsed())
         } else {
             Duration::MAX
         };
@@ -499,7 +506,7 @@ impl Stream {
 
     /// Starts refining the latest picture from the beginning: it is new, or a client begins with it.
     fn refine_anew(&mut self) {
-        (self.refinements_left, self.still) = (REFINE_SECONDS * REFINE_FPS, Still::default());
+        (self.refinements_left, self.still) = (REFINEMENTS, Still::default());
     }
 
     /// Refines the current picture while idle. Returns true once if capture must supply native pixels
@@ -509,7 +516,7 @@ impl Stream {
         if self.encoder.is_none() {
             return false;
         }
-        let idle = self.encoded.elapsed() >= REFINE_INTERVAL;
+        let idle = self.encoded.elapsed() >= self.refinement_interval();
         if idle
             && self.settings.auto_size
             && self.settings.height.is_some_and(|height| height < self.screen.1)
@@ -674,6 +681,14 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_smallest_moving_buffer_holds_a_whole_frame() {
+        for fps in MILLIS_PER_SECOND.div_ceil(LONGEST_BUFFER)..=MILLIS_PER_SECOND {
+            let buffer = moving_buffer(0, fps);
+            assert!(buffer * fps >= MILLIS_PER_SECOND && (buffer - 1) * fps < MILLIS_PER_SECOND);
+        }
+    }
 
     #[test]
     fn a_still_picture_is_finished_when_its_frames_stop_shrinking() {
@@ -871,12 +886,14 @@ mod tests {
 
         // Quiet alone is not enough while the encoder is still adding detail.
         stream.last_picture = Some(Instant::now() - RESTORE_NATIVE_AFTER);
-        stream.encoded = Instant::now() - REFINE_INTERVAL;
+        assert_eq!(stream.refinement_interval(), REFINE_INTERVAL * 2);
+        stream.encoded = Instant::now() - stream.refinement_interval();
         assert!(!stream.refine());
+        assert_eq!(stream.refinement_interval(), REFINE_INTERVAL);
         picture(&mut stream);
         // Let the ordinary still-picture encoder settle without waiting for the motion cooldown.
         while stream.refinements_left > 0 {
-            stream.encoded = Instant::now() - REFINE_INTERVAL;
+            stream.encoded = Instant::now() - stream.refinement_interval();
             assert!(!stream.refine());
         }
         assert!(stream.still.level_frames >= Still::LEVEL_FRAMES);
