@@ -14,6 +14,9 @@ Use the [test guide](../tests/README.md) for commands.
 - **Input.** Measure move-to-refresh time alongside the match count and longest gap. At 3× zoom,
   compare the pointer, window and intended target after release. A host movement tag records
   injected input. A window manager can still paint later.
+- **Displays.** On a two-monitor GNOME desktop, leave the first screen idle. Verify that the
+  default, second and missing monitor choices show the expected picture with a local pointer.
+  A retry must stay on the selected display. Check the streamed pointer separately.
 - **Capacity.** During sustained motion, step from 20 to 3 and back to 20 Mbit/s. Record visible
   updates, gaps, relative frame age and resolution after recovery. Check text after motion stops.
   Test TCP separately because its delivery feedback comes from the browser.

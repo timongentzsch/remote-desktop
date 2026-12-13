@@ -2,32 +2,46 @@
 //! GNOME and KDE both hand out the screen this way, each after being asked in its own manner.
 
 use std::ffi::c_int;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{ptr, slice};
 
 use crate::capture::Shape;
 use crate::stream::Stream;
 
+/// How long to wait for pixels on a cast that may send only cursor updates.
+const FIRST_PICTURE: Duration = Duration::from_secs(1);
+type Recast<'a> = &'a mut dyn FnMut(&Stream) -> Result<u32, String>;
+
 /// Feeds the pictures of PipeWire node `node` to the stream until the stream is no longer wanted or the
 /// desktop, named for the error message, ends the cast.
-pub fn run(node: u32, mut stream: Stream, desktop: &str) -> Result<(), String> {
+pub fn run(mut node: u32, mut stream: Stream, desktop: &str, mut retry: Option<Recast<'_>>) -> Result<(), String> {
     let size = stream.settings.virtual_window.map_or((0, 0), |window| window.pixels());
-    let open = |fps| Screen::open(node, fps, size).ok_or("could not receive the screen from PipeWire");
-    let mut screen = open(stream.settings.fps)?;
+    let fps = stream.settings.fps;
+    let open = |node| Screen::open(node, fps, size).ok_or("could not receive the screen from PipeWire");
+    let mut screen = open(node)?;
+    let started = Instant::now();
     while stream.wanted() {
         match screen.next(stream.patience()) {
             Ok(Some(picture)) => {
+                retry = None;
                 stream.picture(picture.pixels, picture.stride, picture.width, picture.height, stream.shared.movement())
             }
-            Ok(None) => {}
+            Ok(None) => {
+                if let Some(recast) = retry.take_if(|_| started.elapsed() >= FIRST_PICTURE && stream.wanted()) {
+                    node = recast(&stream)?;
+                    screen = open(node)?;
+                }
+            }
             Err(()) => return Err(format!("{desktop} ended the screen cast")),
         }
-        if let Some(shape) = screen.pointer() {
+        if retry.is_none()
+            && let Some(shape) = screen.pointer()
+        {
             stream.pointer(&shape);
         }
         // Reconnect to the existing cast for one native picture even when there is no damage.
         if stream.refine()
-            && let Ok(again) = open(stream.settings.fps)
+            && let Ok(again) = open(node)
         {
             screen = again;
         }

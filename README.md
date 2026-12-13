@@ -80,7 +80,8 @@ the layout on disconnect. No mode guarantees a black local screen.
 ### Pointer
 
 **Auto** chooses **Local** when you can control the desktop and **Streamed** for view-only sessions.
-Local uses the host's cursor shape when available, otherwise an arrow.
+Local uses the host's cursor shape when available, otherwise an arrow. If GNOME sends cursor
+updates without a picture, the host retries the same display once without shape updates.
 Streamed shows the actual pointer in the video, including movement by someone at the host.
 The session menu shows the active mode. Changing the setting reconnects.
 

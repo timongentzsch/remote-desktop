@@ -23,7 +23,7 @@ pub fn run(stream: Stream) -> Result<(), String> {
         events.blocking_dispatch(&mut said).map_err(lost)?;
     }
     match (said.node, said.failed) {
-        (Some(node), _) => pipewire::run(node, stream, "KDE"),
+        (Some(node), _) => pipewire::run(node, stream, "KDE", None),
         (None, reason) => Err(format!("KDE refused the screen cast: {}", reason.unwrap_or_default())),
     }
 }

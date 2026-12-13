@@ -19,19 +19,34 @@ const APPEARING: Duration = Duration::from_secs(5);
 
 const SERVICE: &str = "org.gnome.Mutter.ScreenCast";
 const SESSION: &str = "org.gnome.Mutter.ScreenCast.Session";
-/// Mutter's cursor modes: left out of the picture, or painted into it.
+/// Cursor modes for a browser-drawn pointer, a streamed pointer or separate shape updates.
+const CURSOR_HIDDEN: u32 = 0;
 const CURSOR_EMBEDDED: u32 = 1;
-/// Not in the picture, but its shape told beside it, for the client to draw.
 const CURSOR_METADATA: u32 = 2;
 
 pub fn run(stream: Stream) -> Result<(), String> {
+    let screens = if stream.settings.virtual_window.is_some() { Vec::new() } else { screen::list() };
+    let connector = stream.choose(&screens)?.map_or("", |screen| screen.name.as_str());
+    let cursor = if stream.settings.cursor { CURSOR_EMBEDDED } else { CURSOR_METADATA };
+    let (mut service, node) = cast(&stream, connector, cursor)?;
+    // Mutter can send only pointer metadata on an idle output. Retry that same named
+    // display without shape updates. Never recreate a virtual monitor or change displays.
+    let mut retry = |stream: &Stream| {
+        let (next, node) = cast(stream, connector, CURSOR_HIDDEN)?;
+        service = next;
+        Ok(node)
+    };
+    let fallback = cursor == CURSOR_METADATA && !connector.is_empty();
+    pipewire::run(node, stream, "GNOME", fallback.then_some(&mut retry))
+}
+
+fn cast(stream: &Stream, connector: &str, cursor: u32) -> Result<(Service, u32), String> {
     let unavailable = "this desktop offers no screen capture this program knows: it needs a Wayland capture protocol, GNOME, KDE or X11";
     let mut mutter = Service::connect(SERVICE).map_err(|_| unavailable)?;
     let session = mutter
         .call("/org/gnome/Mutter/ScreenCast", SERVICE, "CreateSession", &[gnome::options(Vec::new())])
         .map_err(|_| unavailable)?;
     let session = gnome::path(&session)?;
-    let cursor = if stream.settings.cursor { CURSOR_EMBEDDED } else { CURSOR_METADATA };
     let made = match stream.settings.virtual_window {
         // The virtual monitor counts as one of the machine's, not as a remote one beside them.
         Some(window) => {
@@ -43,8 +58,6 @@ pub fn run(stream: Stream) -> Result<(), String> {
         // Mutter knows a monitor by the name of its connector, which is the name its output goes by. An empty
         // name stands for the primary monitor.
         None => {
-            let screens = screen::list();
-            let connector = stream.choose(&screens)?.map_or("", |screen| &screen.name);
             let options = vec![("cursor-mode", cursor.into())];
             mutter.call(&session, SESSION, "RecordMonitor", &[connector.into(), gnome::options(options)])?;
             None
@@ -68,7 +81,7 @@ pub fn run(stream: Stream) -> Result<(), String> {
             }
         });
     }
-    pipewire::run(node, stream, "GNOME")
+    Ok((mutter, node))
 }
 
 /// Waits for the virtual monitor, the one not among those `before`, then makes it the only one, at the scale
