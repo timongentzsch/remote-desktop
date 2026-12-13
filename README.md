@@ -113,17 +113,17 @@ the next session. The saved command contains no password.
 
 ## Picture and responsiveness
 
-Start with **Auto** for bitrate, size and colour detail. The host checks delivery and encoder and
-decoder load before increasing picture size. It can refine a still picture. The selected frame rate
-is a target. Capture, encoding, the network and the browser's refresh rate all affect how often you see a new frame.
+Start with **Auto** for bitrate, size and colour detail. The host adjusts to network capacity
+and encoding and decoding time. A still picture can sharpen after motion stops. The selected
+frame rate is a target. The screen and browser also limit how often you see a new frame.
 
 - **Dragging feels slow.** Move the slider toward **Response**. This can reduce text detail.
   Even with a Local pointer, the window needs a round trip. Check `tailscale ping <machine>` for a relay.
 - **Text looks soft.** Try **Full** colour detail or move toward **Quality**. Both can cost bandwidth.
+- **Other traffic slows the stream.** Try a bitrate ceiling below your available bandwidth.
 - **The picture stalls.** Check the transport in the session statistics. WebTransport uses UDP with
   recovery packets. If UDP is unavailable, video uses the WebSocket over TCP, where a lost packet can
-  hold up later frames. Check that the chosen port allows both transports. If you have to use TCP,
-  try lowering the bitrate ceiling.
+  hold up later frames. Check that the chosen port allows both transports.
 
 Video uses H.264 or HEVC when supported. Linux can use NVENC or VA-API, with x264 as the software
 fallback. NVENC is limited to one hardware session and is unverified on Windows. Audio uses Opus.

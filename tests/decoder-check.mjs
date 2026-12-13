@@ -69,9 +69,9 @@ for (const [browser, beforeLoading, prepared, expected] of browsers) {
     await evaluate(prepared);
     await connect('settings.chroma.value = "444"');
     await sleep(7000);
-    const seen = JSON.parse(await evaluate(`JSON.stringify([
+    const seen = await evaluate(`[
       document.body.classList.contains('connected') && canvas.width > 300,
-      document.body.classList.contains('connected') ? colourDetail : '', opened, $('summary').textContent])`));
+      document.body.classList.contains('connected') ? colourDetail : '', opened, $('summary').textContent]`);
     const good = JSON.stringify(seen) === JSON.stringify(expected);
     console.log(good ? 'ok  ' : 'FAIL', browser, JSON.stringify(seen), good ? '' : `instead of ${JSON.stringify(expected)}`);
     if (!good) process.exitCode = 1;

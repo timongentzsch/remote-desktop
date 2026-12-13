@@ -89,17 +89,18 @@ pub fn cut(number: u32, piece: &[u8], room: usize, loss: f64, least: f64) -> Vec
         let m = spares_needed(k, loss).max((k as f64 * least) as usize);
         let data = piece.get(before * length..).unwrap_or_default().chunks(length).take(k);
         for index in 0..k + m {
-            let mut datagram = Vec::with_capacity(HEAD + length);
+            // Leave room for the WebTransport session byte when QUIC takes ownership.
+            let mut datagram = Vec::with_capacity(1 + HEAD + length);
             datagram.push(ws::VIDEO);
             datagram.extend(number.to_be_bytes());
             datagram.extend(&(piece.len() as u32).to_be_bytes()[1..]);
             datagram.extend((before as u16).to_be_bytes());
             datagram.extend([k as u8, m as u8, index as u8]);
-            datagram.resize(HEAD + length, 0);
             if index < k {
-                let shard = data.clone().nth(index).unwrap_or_default();
-                datagram[HEAD..HEAD + shard.len()].copy_from_slice(shard);
-            } else {
+                datagram.extend_from_slice(data.clone().nth(index).unwrap_or_default());
+            }
+            datagram.resize(HEAD + length, 0);
+            if index >= k {
                 for (i, shard) in data.clone().enumerate() {
                     add(&mut datagram[HEAD..], shard, factor(index - k, i));
                 }

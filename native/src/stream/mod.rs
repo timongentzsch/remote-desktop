@@ -29,14 +29,15 @@ const REFINE_SECONDS: u32 = 20;
 /// The longest the capture waits for the screen to change before it looks whether it is still wanted.
 const LONGEST_WAIT: Duration = Duration::from_millis(250);
 const REFINE_INTERVAL: Duration = Duration::from_millis(1000 / REFINE_FPS as u64);
-/// For how many milliseconds of the bitrate cap one frame may take what it allows (see `encode::LONGEST_BUFFER`).
-/// A refinement has nothing close behind it and may take the longest. A new picture's frame has others close
-/// behind it, which wait while it leaves: it may take half the client's patience, so that on a link that
-/// carries little more than the rate they do not wait for longer than that, and never less than two frames'
-/// worth.
+/// Bound moving frames to a quarter of the delay budget or at least one frame.
+/// Still pictures can use the entire encoder buffer while refining.
+const BUFFER_SHARE: u32 = 4;
 fn moving_buffer(patience: u32, fps: u32) -> u32 {
-    (patience / 2).clamp(2000 / fps, LONGEST_BUFFER)
+    (patience / BUFFER_SHARE).clamp(1000 / fps, LONGEST_BUFFER)
 }
+
+/// Ignore small fluctuations in repair overhead, which otherwise reconfigure the encoder every frame.
+const RATE_GRANULARITY: u32 = 64;
 
 /// Tells when refining a still picture has stopped paying. An encoder goes on spending a little on a picture
 /// that does not change, and how much depends on its settings, the picture's size and the machine's cores, so
@@ -234,9 +235,8 @@ pub struct Stream {
     /// full-size colour planes they are packed from (see convert.rs).
     stacked: bool,
     colour: Vec<u8>,
-    /// The bitrate cap in kbit/s, the frames a second, the quality target and the buffer in milliseconds that
-    /// the encoder was last told.
-    rate: (u32, u32, u32, u32),
+    /// Applied frame rate, quality and buffer. The active bitrate lives in settings.
+    tuning: (u32, u32, u32),
     /// A bitrate cap can force a frame out coarser than wanted. The screen may then stay still, and no further
     /// frame would ever improve it, so the same picture is encoded again until that stops paying.
     refinements_left: u32,
@@ -279,7 +279,7 @@ impl Stream {
             needs_rate: false,
             stacked: false,
             colour: Vec::new(),
-            rate: (0, 0, 0, 0),
+            tuning: (0, 0, 0),
             refinements_left: 0,
             still: Still::default(),
             encoded: now,
@@ -580,7 +580,7 @@ impl Stream {
         };
         let mut encoder = Encoder::open(setup).ok_or("could not open the encoder")?;
         self.opened += 1;
-        self.rate = (kbps, fps, MOVING_QUALITY, buffer);
+        self.tuning = (fps, MOVING_QUALITY, buffer);
         let how = match (encoder.gpu, self.effort) {
             (true, _) => format!("as {} on the GPU with {}", encoder.codec.name(), encoder.name),
             (false, effort) => format!("with x264, effort {effort} of {}", EFFORTS - 1),
@@ -621,8 +621,10 @@ impl Stream {
             }
             Frame::Refined => (REFINE_FPS, STILL_QUALITY, LONGEST_BUFFER),
         };
-        if self.rate != (wanted, fps, quality, buffer) && encoder.set_rate(wanted, fps, quality, buffer) {
-            self.rate = (wanted, fps, quality, buffer);
+        let retune =
+            self.tuning != (fps, quality, buffer) || self.settings.kbps.abs_diff(wanted) > wanted / RATE_GRANULARITY;
+        if retune && encoder.set_rate(wanted, fps, quality, buffer) {
+            self.tuning = (fps, quality, buffer);
             self.settings.kbps = wanted;
         }
         let id = self.next_id;
@@ -644,7 +646,7 @@ impl Stream {
         if frame == Frame::New && (coarse || self.needs_rate) {
             self.shared.coarse.fetch_add(1, Ordering::Relaxed);
         }
-        if self.still.finished(size, Still::share(self.rate.0), held_back) {
+        if self.still.finished(size, Still::share(self.settings.kbps), held_back) {
             self.refinements_left = 0;
         }
         self.encoded = Instant::now();
@@ -742,6 +744,19 @@ mod tests {
         }
     }
 
+    /// Retain only movement tags. A hosted capture stops after the first video frame.
+    fn movement_tags(keep_going: bool) -> (Sink, std::sync::mpsc::Receiver<Vec<u8>>) {
+        let (send, receive) = std::sync::mpsc::channel();
+        let sink: Sink = Box::new(move |output| {
+            if let Output::Video(tag, Some(_)) = output {
+                send.send(tag[8..11].to_vec()).unwrap();
+                return keep_going;
+            }
+            true
+        });
+        (sink, receive)
+    }
+
     #[test]
     #[cfg(not(target_os = "linux"))]
     fn desktop_frame_echoes_input() {
@@ -752,15 +767,7 @@ mod tests {
         }
         let shared = Arc::new(Shared::default());
         shared.moved(42);
-        let (send, receive) = std::sync::mpsc::channel();
-        let sink: Sink = Box::new(move |output| {
-            if let Output::Video(tag, Some(_)) = output {
-                send.send(tag[8..11].to_vec()).unwrap();
-                return false;
-            }
-            true
-        });
-        // Only the movement tag leaves the callback. Never save the desktop image.
+        let (sink, receive) = movement_tags(false);
         crate::platform::capture(auto_size_settings(), shared, sink).unwrap();
         assert_eq!(receive.try_recv().unwrap(), [0, 0, 42]);
     }
@@ -768,17 +775,8 @@ mod tests {
     #[test]
     fn recovery_echoes_the_captured_move_even_if_input_has_advanced() {
         let shared = Arc::new(Shared::default());
-        let (sent, frames) = std::sync::mpsc::channel();
-        let mut stream = Stream::new(
-            auto_size_settings(),
-            shared.clone(),
-            Box::new(move |output| {
-                if let Output::Video(tag, Some(_)) = output {
-                    sent.send(tag[8..11].to_vec()).unwrap();
-                }
-                true
-            }),
-        );
+        let (sink, frames) = movement_tags(true);
+        let mut stream = Stream::new(auto_size_settings(), shared.clone(), sink);
         shared.moved(1);
         let captured = shared.movement();
         shared.moved(2);
@@ -786,6 +784,19 @@ mod tests {
         shared.fresh.store(true, Ordering::Relaxed);
         stream.refine();
         assert_eq!(frames.try_iter().collect::<Vec<_>>(), [[0, 0, 1]; 2]);
+    }
+
+    #[test]
+    fn rate_changes_accumulate_until_they_warrant_reconfiguration() {
+        let shared = Arc::new(Shared::default());
+        let mut stream = Stream::new(auto_size_settings(), shared.clone(), Box::new(|_| true));
+        let start = stream.settings.kbps;
+        let tolerance = start / RATE_GRANULARITY;
+        for (change, expected) in [(0, start), (1, start), (tolerance + 1, start - tolerance - 1)] {
+            shared.kbps.store(start - change, Ordering::Relaxed);
+            stream.picture(&[90; 64 * 64 * 4], 64 * 4, 64, 64, 0);
+            assert_eq!(stream.settings.kbps, expected);
+        }
     }
 
     #[test]

@@ -718,9 +718,9 @@ function add(to, from, by) {
 // what the shards that are there add to it, is a sum of the missing ones: as many equations as unknowns, solved
 // by elimination.
 function rebuild(shards, k) {
+  if (shards.length === k) return;  // all k arrivals were originals
   const missing = [], spares = [];
   for (let index = 0; index < k; index++) if (!shards[index]) missing.push(index);
-  if (!missing.length) return;
   for (let index = k; index < shards.length; index++) if (shards[index]) spares.push(index - k);
   const sums = spares.map(spare => {
     const sum = shards[k + spare];
@@ -862,8 +862,8 @@ function pieceJoiner(use, ask) {
         supply(piece, base, k, index, datagram.subarray(HEAD));
       }
       if (piece.k) {
-        repair(number);
-        repair(number + 1);
+        if (piece.pair) repair(number);
+        if (open.size > 1) repair(number + 1);
       }
       if (piece.bytes || (piece.k && open.get(due)?.bytes)) advance();
     },

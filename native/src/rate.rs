@@ -26,7 +26,9 @@ const FIRST_REST: Duration = Duration::from_secs(1);
 const WINDOW: Duration = Duration::from_millis(750);
 const SHORTEST_WINDOW: Duration = Duration::from_millis(250);
 const LATE_LIMIT: Duration = Duration::from_millis(250);
-const QUEUE_LIMIT: Duration = Duration::from_millis(80);
+/// A busy UDP stream can react before the queue fills and starts losing packets.
+const QUEUE_WARNING: Duration = Duration::from_millis(40);
+const QUEUE_LIMIT: Duration = QUEUE_WARNING.saturating_mul(2);
 const HEAVY_LOSS: f64 = 0.1;
 /// Fraction of measured capacity to use after congestion.
 const SHARE: f64 = 0.85;
@@ -86,6 +88,13 @@ pub struct Reading {
     pub ceiling: u32,
     /// Maximum acceptable delay before reducing the rate.
     pub patience: Duration,
+}
+
+impl Reading {
+    /// UDP has direct acknowledgements. TCP needs room for the browser's reports.
+    fn probe_limit(&self) -> Duration {
+        if self.lost.is_some() { QUEUE_WARNING } else { QUEUE_LIMIT }
+    }
 }
 
 pub struct Verdict {
@@ -171,8 +180,9 @@ impl Fastest {
     }
 
     pub fn note(&mut self, now: Instant, round_trip: Option<Duration>) {
-        if now.duration_since(self.turned) >= self.memory {
-            self.earlier = self.recent.take();
+        let elapsed = now.duration_since(self.turned);
+        if elapsed >= self.memory {
+            self.earlier = self.recent.take().filter(|_| elapsed < 2 * self.memory);
             self.turned = now;
         }
         if let Some(round_trip) = round_trip {
@@ -306,7 +316,8 @@ impl Controller {
                 && (self.window.frames > 0 || backed_up)
                 && rose(reading.round_trip, self.fastest.get(), limit)
         };
-        let collapse = queued(QUEUE_LIMIT / 2) && arrived.is_some_and(|rate| rate < demand / 2.0);
+        let building = queued(QUEUE_WARNING);
+        let collapse = building && arrived.is_some_and(|rate| rate < demand / 2.0);
         if !collapse {
             if lasted < SHORTEST_WINDOW {
                 return;
@@ -316,13 +327,17 @@ impl Controller {
                 return;
             }
         }
+        // A shared link can keep delivering almost the entire stream while the queue grows.
+        // At low utilization require a larger deficit so a single frame cannot trigger a cut.
+        let busy = written >= USED * self.kbps as f64;
+        let contested = busy && building && arrived.is_some_and(|rate| rate < written);
         let congested = collapse
+            || contested
             || (queued(QUEUE_LIMIT) && arrived.is_some_and(|rate| rate < written * SHARE && rate < self.kbps as f64));
         if !backed_up && !congested && lasted < WINDOW {
             return;
         }
         let window = std::mem::replace(&mut self.window, Window::from(reading));
-        let busy = written >= USED * self.kbps as f64;
         self.growth = if busy {
             Some(STEP)
         } else if window.coarse * 2 > window.frames {
@@ -345,7 +360,9 @@ impl Controller {
             _ if backed_up && reading.lost.is_none() => (written, LOWEST),
             _ => (arrived.unwrap_or(0.0), self.halved()),
         };
+        // Leave headroom for competing traffic even when the measured window includes a burst.
         let was = self.kbps;
+        let link_rate = if contested { link_rate.min(was as f64 * SHARE) } else { link_rate };
         self.kbps = ((SHARE * link_rate) as u32).clamp(least, self.kbps);
         self.limited = true;
         if dropping || reading.lost.is_some() && self.kbps < was {
@@ -383,7 +400,7 @@ impl Controller {
     fn begin_probe(&mut self, reading: &Reading) -> Option<Probe> {
         let growth = self.growth?;
         let arrived = reading.received.filter(|(at, _)| reading.now.saturating_duration_since(*at) < STALE)?;
-        let queueing = rose(reading.round_trip, self.fastest.get(), QUEUE_LIMIT);
+        let queueing = rose(reading.round_trip, self.fastest.get(), reading.probe_limit());
         if self.kbps >= reading.ceiling || reading.now < self.resting_until || queueing {
             return None;
         }
@@ -426,8 +443,8 @@ impl Controller {
         // going on would only add delay. So would going on once the padding holds frames up.
         let explained = (pace * (reading.round_trip.unwrap_or_default() + REPORT + QUEUE_LIMIT).as_secs_f64()) as u64;
         let under_way = sent.saturating_sub(arrived.1.saturating_sub(probe.arrived.1));
-        let limit = if reading.lost.is_some() { QUEUE_LIMIT / 2 } else { QUEUE_LIMIT };
-        let full = rose(reading.round_trip, probe.round_trip, limit) || under_way > explained + UNDER_WAY;
+        let full =
+            rose(reading.round_trip, probe.round_trip, reading.probe_limit()) || under_way > explained + UNDER_WAY;
         let clear = !full && self.window.held_up <= reading.patience;
         if elapsed < probe.length && clear {
             if probe.halfway.is_none() && arrived.0 >= probe.since + probe.length / 2 {
@@ -664,12 +681,17 @@ mod tests {
     #[test]
     fn early_udp_cut_needs_both_queue_and_delivery_deficit() {
         let now = Instant::now();
-        for (rtt, delivered, cut) in
-            [(ROUND_TRIP, 20_000, false), (ROUND_TRIP * 6, 100_000, false), (ROUND_TRIP * 6, 20_000, true)]
-        {
+        let growing = ROUND_TRIP + QUEUE_WARNING + TICK;
+        for (rtt, written, delivered, cut) in [
+            (ROUND_TRIP, 100_000, 20_000, false),
+            (growing, 100_000, 100_000, false),
+            (growing, 100_000, 95_000, true),
+            (growing, 20_000, 19_000, false),
+            (ROUND_TRIP * 6, 100_000, 20_000, true),
+        ] {
             let mut c = measured(now);
             let at = now + SHORTEST_WINDOW;
-            c.step(&Reading { round_trip: Some(rtt), written: 100_000, ..udp(at, delivered) });
+            c.step(&Reading { round_trip: Some(rtt), written, ..udp(at, delivered) });
             assert_eq!(c.kbps < START, cut);
         }
     }
@@ -968,6 +990,9 @@ mod tests {
         let start = Instant::now();
         let mut fastest = Fastest::new(start, MEMORY);
         fastest.note(start, Some(Duration::from_millis(20)));
+        let mut idle = fastest;
+        idle.note(start + 2 * MEMORY, Some(Duration::from_millis(300)));
+        assert_eq!(idle.get(), Some(Duration::from_millis(300)), "a route can change while idle");
         fastest.note(start + MEMORY, Some(Duration::from_millis(300)));
         assert_eq!(fastest.get(), Some(Duration::from_millis(20)));
         fastest.note(start + 2 * MEMORY, Some(Duration::from_millis(300)));

@@ -500,23 +500,24 @@ impl Client {
             link.room.store((room as u32).saturating_sub(1), Ordering::Relaxed); // less the byte that names the session
         }
         let mut waiting = link.waiting.lock().unwrap();
-        while let Some(next) = waiting.front() {
+        while !waiting.is_empty() {
             if self.allowance < 0.0 {
                 // The debt is paid off at the pace, a millisecond at the least.
                 let wait = Duration::from_secs_f64(-self.allowance / pace.max(1.0));
                 return Some(now + wait.max(Duration::from_millis(1)));
             }
-            self.allowance -= next.len() as f64;
-            link.queued.fetch_sub(next.len() as u64, Ordering::Relaxed);
-            let datagram: Bytes = [&[SESSION][..], next].concat().into();
+            let mut datagram = waiting.pop_front().unwrap();
+            let size = datagram.len();
+            self.allowance -= size as f64;
+            link.queued.fetch_sub(size as u64, Ordering::Relaxed);
+            datagram.reserve_exact(1); // video already reserved the prefix
+            datagram.insert(0, SESSION);
             // One too large for the path is simply lost.
-            if self.quic.datagrams().send(datagram, true).is_ok() {
-                self.counts.flight.fetch_add(next.len() as u64 + WRAPPING, Ordering::Relaxed);
+            if self.quic.datagrams().send(datagram.into(), true).is_ok() {
+                self.counts.flight.fetch_add(size as u64 + WRAPPING, Ordering::Relaxed);
             }
             // Do not let QUIC pack a small update and its repair shard in the same UDP packet.
-            let small = next.len() * 2 <= link.room();
-            waiting.pop_front();
-            if small && !waiting.is_empty() {
+            if size * 2 <= link.room() && !waiting.is_empty() {
                 return Some(now);
             }
         }

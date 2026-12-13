@@ -6,28 +6,38 @@ import { sleep, withPhone } from './browser.mjs';
 await withPhone(process.argv[2], async ({ command, connect, evaluate }) => {
   await connect("window.WebTransport = undefined; settings.cursor.value='no'");
   await sleep(4000);
-  await evaluate(`window.sent = []; socket.send = data => { typeof data === 'string' && !/^\\["(ping|decode)"/.test(data) && sent.push(data); }; true`);
-  const pad = JSON.parse(await evaluate(`JSON.stringify((r => [r.left, r.top, r.width, r.height])($('pad').getBoundingClientRect()))`));
-  const padY = pad[1] + pad[3] / 2, pictureY = 200;
+  await evaluate(`window.sent = []; socket.send = data => {
+    if (typeof data !== 'string') return;
+    const message = JSON.parse(data);
+    if (!['ping', 'decode'].includes(message[0])) sent.push(message);
+  }; true`);
+  const clear = () => evaluate('sent.length = 0');
+  const kinds = '[...new Set(sent.map(m => m[0]))]';
+  const centre = 'element => { const r = element.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }';
+  const middle = element => evaluate(`(${centre})(${element})`);
+  const [, padY] = await middle("$('pad')"), pictureY = 200;
   // The fingers that are down, as [x, y] or [x, y, which finger]; for touchEnd, those that lift, or none for all.
   const touch = (type, points) => command('Input.dispatchTouchEvent', { type, touchPoints: points.map(([x, y, id], index) => ({ x, y, id: id ?? index })) });
-  // A finger put down on a point and lifted, then a wait in ms; the middle of an element, given as JavaScript.
+  // A finger put down on a point and lifted, then a wait in ms.
   const tap = async (point, wait) => { await touch('touchStart', [point]); await touch('touchEnd', []); await sleep(wait); };
-  const middle = element => evaluate(`JSON.stringify((r => [r.left + r.width / 2, r.top + r.height / 2])(${element}.getBoundingClientRect()))`).then(JSON.parse);
   const gesture = async (frames) => {
-    await evaluate(`sent.length = 0; true`);
+    await clear();
     await touch('touchStart', frames[0]);
     for (const frame of frames.slice(1)) { await touch('touchMove', frame); await sleep(12); }
     await touch('touchEnd', []);
     await sleep(120);
-    return JSON.parse(await evaluate(`JSON.stringify({ zoom: Math.round(zoom * 100) / 100, page: visualViewport.scale, kinds: [...new Set(sent.map(m => JSON.parse(m)[0]))], scrolled: sent.filter(m => m.startsWith('["scroll"')).map(m => JSON.parse(m).slice(1)).reduce((a, b) => [a[0] + b[0], a[1] + b[1]], [0, 0]), keys: sent.filter(m => m.startsWith('["key"')).map(m => JSON.parse(m).slice(1).join(':')).slice(0, 4) })`));
+    return evaluate(`({
+      zoom: Math.round(zoom * 100) / 100, page: visualViewport.scale, kinds: ${kinds},
+      scrolled: sent.filter(m => m[0] === 'scroll').reduce(([x, y], [, dx, dy]) => [x + dx, y + dy], [0, 0]),
+      keys: sent.filter(m => m[0] === 'key').map(m => m.slice(1).join(':')).slice(0, 4)
+    })`);
   };
   const pinch = (y, from, to) => Array.from({ length: 12 }, (_, i) => { const s = from + (to - from) * i / 11; return [[195 - s, y], [195 + s, y]]; });
   const drag2 = (y, by) => Array.from({ length: 12 }, (_, i) => [[150, y + by * i / 11], [240, y + by * i / 11]]);
   const drag1 = (y, by) => Array.from({ length: 12 }, (_, i) => [[150 + by * i / 11, y]]);
   const say = (what, result, good) => { console.log(good ? 'ok  ' : 'FAIL', what, JSON.stringify(result)); if (!good) process.exitCode = 1; };
   let r;
-  r = JSON.parse(await evaluate(`JSON.stringify([getComputedStyle(document.body).touchAction, getComputedStyle($('pad')).userSelect, getComputedStyle(document.querySelector('.typing')).userSelect])`));
+  r = await evaluate(`[getComputedStyle(document.body).touchAction, getComputedStyle($('pad')).userSelect, getComputedStyle(document.querySelector('.typing')).userSelect]`);
   say('the browser neither zooms the page nor marks its text, and the field typed into takes text', r, r.join() === 'none,none,text');
   r = await gesture([[[150, padY]]]);
   say('first tap positions the host pointer before clicking', r, r.kinds.join() === 'move,key' && r.keys.join() === '272:1,272:0');
@@ -43,19 +53,19 @@ await withPhone(process.argv[2], async ({ command, connect, evaluate }) => {
   r = await gesture([[[150, padY]]]); say('trackpad, tap: a click', r, r.keys.join() === '272:1,272:0');
   r = await gesture([[[150, padY], [240, padY]]]); say('trackpad, two-finger tap: nothing', r, !r.kinds.length);
   // A second finger that joins one already resting, and both moved: a scroll all the same.
-  await evaluate(`sent.length = 0; true`);
+  await clear();
   await touch('touchStart', [[150, padY]]);
   await sleep(400);
   await touch('touchStart', [[150, padY], [240, padY]]);
   for (let y = padY; y <= padY + 60; y += 6) await touch('touchMove', [[150, y], [240, y]]);
   await touch('touchEnd', []);
   await sleep(120);
-  r = JSON.parse(await evaluate(`JSON.stringify([...new Set(sent.map(m => JSON.parse(m)[0]))])`));
+  r = await evaluate(kinds);
   say('trackpad, a finger joins a resting one and both move: scrolls, no button', r, r.join() === 'scroll');
   // The buttons along the trackpad's bottom edge: down while a finger is on them.
-  const [left, right] = JSON.parse(await evaluate(`JSON.stringify([...document.querySelectorAll('[data-button]')].map(b => (r => [r.left + r.width / 2, r.top + r.height / 2])(b.getBoundingClientRect())))`));
-  const keys = async () => JSON.parse(await evaluate(`JSON.stringify(sent.map(m => JSON.parse(m)).map(m => m[0] === 'key' ? m.slice(1).join(':') : m[0]))`));
-  await evaluate(`sent.length = 0; true`);
+  const [left, right] = await evaluate(`Array.from(document.querySelectorAll('[data-button]'), ${centre})`);
+  const keys = () => evaluate(`sent.map(m => m[0] === 'key' ? m.slice(1).join(':') : m[0])`);
+  await clear();
   await touch('touchStart', [[...left, 0]]);
   r = await keys(); say('Left button, finger down: the button is down', r, r.join() === '272:1');
   await touch('touchStart', [[...left, 0], [200, padY, 1]]);
@@ -70,7 +80,7 @@ await withPhone(process.argv[2], async ({ command, connect, evaluate }) => {
   await touch('touchEnd', []);
   await sleep(120);
   r = await keys(); say('Left button, finger up: the button is let go', r.slice(-1), r.at(-1) === '272:0' && r.filter(k => k === '272:0').length === 1);
-  await evaluate(`sent.length = 0; true`);
+  await clear();
   await tap(right, 120);
   r = await keys(); say('Right button, pressed and let go: a right click', r, r.join() === '273:1,273:0');
   await sleep(600);
@@ -89,23 +99,23 @@ await withPhone(process.argv[2], async ({ command, connect, evaluate }) => {
   // The key bar, which the keyboard's button brings up with the phone's keyboard: its keys take a tap, Ctrl stays
   // down until a key was typed with it, the field typed into keeps the focus, and every key is in sight.
   const tapKey = async code => {
-    await evaluate(`sent.length = 0; true`);
+    await clear();
     await tap(await middle(`keybar.querySelector('[value="${code}"]')`), 200);
     return keys();
   };
   r = await tapKey(1); say('key bar, Esc tapped: pressed and let go', r, r.join() === '1:1,1:0');
   r = await tapKey(29); say('key bar, Ctrl tapped: held', r, r.join() === '29:1');
   r = await tapKey(103); say('key bar, Up tapped with Ctrl held: pressed, then both let go', r, r.join() === '103:1,103:0,29:0');
-  r = JSON.parse(await evaluate(`JSON.stringify([document.activeElement.id, keybar.scrollWidth <= keybar.clientWidth])`));
+  r = await evaluate(`[document.activeElement.id, keybar.scrollWidth <= keybar.clientWidth]`);
   say('the field typed into kept the focus, and the key bar is as wide as the window', r, r.join() === 'typing,true');
   await tap(await middle(`$('keys')`), 300);
-  await evaluate(`zoom = ${3.33}; place(); true`);
+  await evaluate(`zoom = 3.33; place(); true`);
   // A finger whose end never came must not spoil the next gesture.
   await sleep(300);
   await evaluate(`fingers.set(99, { x: 5, y: 5 }); true`);
   r = await gesture(drag1(padY, 100)); say('trackpad, after a lost finger: still one finger moving the pointer', r, r.kinds.join() === 'move');
   // Three fingers, one lifted: the two that remain do not jump the zoom.
-  await evaluate(`sent.length = 0; true`);
+  await clear();
   await touch('touchStart', [[100, pictureY], [130, pictureY], [330, pictureY]]);
   await touch('touchMove', [[100, pictureY], [130, pictureY], [331, pictureY]]);
   await touch('touchEnd', [[130, pictureY, 1]]);
