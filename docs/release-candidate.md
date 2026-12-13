@@ -15,7 +15,8 @@ Use the [test guide](../tests/README.md) for commands.
 - **Input.** Measure move-to-refresh time alongside the match count and longest gap. At 3× zoom,
   compare the pointer, window and intended target after release. A host movement tag records
   injected input. A window manager can still paint later. Repeat a drag after Auto has restored
-  full colour on an idle desktop.
+  full colour on an idle desktop. During a burst of loss, check that the pointer follows the
+  newest presented position and that it still moves if the desktop stops responding.
 - **Displays.** On a two-monitor GNOME desktop, leave the first screen idle. Verify that the
   default, second and missing monitor choices show the expected picture with a local pointer.
   A retry must stay on the selected display. Check the streamed pointer separately.
@@ -23,7 +24,8 @@ Use the [test guide](../tests/README.md) for commands.
   updates, gaps, relative frame age and resolution after recovery. Check text after motion stops.
   On a high-delay link with a shallow queue, step from 12 to 4 and back to 12 Mbit/s. Check
   the longest gap across the cut even if RTT stays flat. Repeat with 30 fps video at 20, 1.5
-  and 20 Mbit/s. Test TCP separately because its delivery feedback comes from the browser.
+  and 20 Mbit/s. Test TCP separately at 12, 1.5 and 12 Mbit/s. Include the first bitrate
+  probes after the drop when measuring pauses and frame age.
 - **Image quality.** Compare identical crops against the matching source frames while scrolling
   text and playing video. Report receive rate including probes and repairs. A higher PSNR on
   fewer frames can hide stalls.
@@ -33,7 +35,7 @@ Use the [test guide](../tests/README.md) for commands.
 
 ## Publishing
 
-Match the tag to the version in `native/Cargo.toml`. A candidate tag such as `v0.16.1-rc.9`
+Match the tag to the version in `native/Cargo.toml`. A candidate tag such as `v0.16.1-rc.10`
 publishes only the portable binaries as a prerelease. Check that the previous stable release
 still serves the installer and signed update manifest. Run the same checks on the stable build
 before tagging it.

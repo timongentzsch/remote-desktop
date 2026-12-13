@@ -22,6 +22,11 @@ const SWINGS: u32 = 4;
 const STUCK: Duration = Duration::from_millis(150);
 pub(super) const ASKED: Duration = Duration::from_millis(50);
 
+// Allow a repair to leave the pacing queue before timing its round trip.
+fn repair_delay(bytes: usize, kbps: u32) -> Duration {
+    Duration::from_secs_f64(bytes as f64 / rate::bytes_per_second(kbps).max(1) as f64).min(STUCK)
+}
+
 /// Per-piece decay of the measured payload and wire sizes.
 const KEPT: f64 = 0.95;
 const MEASURE: Duration = Duration::from_secs(1);
@@ -155,9 +160,6 @@ impl<'a> Datagrams<'a> {
             return;
         };
         let standalone = self.configuration.is_some() || after.is_some();
-        if standalone || !self.behind() {
-            self.since = Instant::now();
-        }
         let prefix = if let Some(after) = after {
             self.carried.forget_after(after);
             self.carried.piece(after).map(stream::resume)
@@ -179,6 +181,11 @@ impl<'a> Datagrams<'a> {
             self.link.discard_video();
         }
         let took = self.send(datagrams, kbps);
+        if standalone {
+            self.since = Instant::now() + repair_delay(took, kbps);
+        } else if !self.behind() {
+            self.since = Instant::now();
+        }
         if surplus == 0.0 {
             (self.plain, self.cut) = (KEPT * self.plain + piece.len() as f64, KEPT * self.cut + took as f64);
         }
@@ -259,7 +266,7 @@ impl<'a> Datagrams<'a> {
         } else {
             // A lost tail may leave no later packet to reveal the gap.
             let patience = if missing == quic::NOTHING { STUCK } else { ASKED };
-            if !self.behind() || now.duration_since(self.since) <= patience + round_trip {
+            if !self.behind() || now <= self.since + patience + round_trip {
                 return (confirmed, None);
             }
         }
@@ -312,6 +319,12 @@ impl Audio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repair_wait_tracks_the_wire_size_but_has_a_deadline() {
+        assert_eq!(repair_delay(10_000, 1000), Duration::from_millis(80));
+        assert_eq!(repair_delay(100_000, 500), STUCK);
+    }
 
     #[test]
     fn sound_protects_bursts_without_crowding_out_the_current_packet() {

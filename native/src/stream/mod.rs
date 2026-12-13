@@ -167,6 +167,11 @@ impl Weighed {
         (fps >= MIN_MOTION_FPS.min(limit) as f64 && fps.is_finite()).then(|| limit.min(fps.ceil() as u32))
     }
 
+    // Let slower motion spend up to two frame intervals. Ignore idle time.
+    fn motion_fps(&self, limit: u32) -> u32 {
+        self.cadence(limit).unwrap_or(limit).max(limit.div_ceil(2))
+    }
+
     fn fits(&self, height: usize, next: usize, fps: u32, kbps: u32) -> bool {
         // Edges grow with the side, textures with the area. Use their geometric mean.
         let ratio = next as f64 / height as f64;
@@ -375,6 +380,7 @@ impl Stream {
             if height >= from {
                 continue;
             }
+            self.settled = None;
             self.settings.height = Some(height);
             rest.begin(now);
             *failed = rate;
@@ -487,18 +493,21 @@ impl Stream {
             return;
         }
         self.needs_rate = false;
-        let decode = Duration::from_micros(self.shared.decode_micros.load(Ordering::Relaxed).into());
-        let cost = average.max(decode);
-        if climbing || (self.settings.auto_size && self.adapt_size(now, &weighed, cost, mostly_coarse)) {
+        if climbing {
             return;
         }
+        let decode = Duration::from_micros(self.shared.decode_micros.load(Ordering::Relaxed).into());
+        let cost = average.max(decode);
+        let defer_effort = self.settings.auto_size && self.adapt_size(now, &weighed, cost, mostly_coarse);
         if self.encoder.as_ref().is_none_or(|encoder| encoder.gpu) {
             return;
         }
-        // Spend up to two frame shares on a steady low-cadence source. As soon as
-        // rapid updates resume, encode_picture restores the configured cap.
-        let fps = self.settings.fps;
-        self.motion_fps = weighed.cadence(fps).unwrap_or(fps).max(fps.div_ceil(2));
+        // Keep tracking slower sources while waiting for a larger picture.
+        // Rapid updates restore the configured cap in encode_picture.
+        self.motion_fps = weighed.motion_fps(self.settings.fps);
+        if defer_effort {
+            return;
+        }
         let effort = next_effort(self.effort, average, budget, mostly_coarse, self.effort_rest.over(now));
         if effort != self.effort {
             if effort < self.effort {
@@ -511,13 +520,14 @@ impl Stream {
 
     /// A size change or a request for more bandwidth takes priority over tuning the encoder.
     fn adapt_size(&mut self, now: Instant, sample: &Weighed, cost: Duration, coarse: bool) -> bool {
-        let poor = sample.poor * 2 > sample.frames || cost > self.frame_interval();
-        // Resume motion at its previous size in one step after a still-picture refinement.
-        let back = self.settled.take_if(|_| poor);
+        let cadence = sample.cadence(self.settings.fps);
+        let interval = Duration::from_secs(1) / sample.motion_fps(self.settings.fps);
+        let poor = sample.poor * 2 > sample.frames || cost > interval;
+        // Only the first window after a still-picture refinement can restore the old size.
+        let back = self.settled.take().filter(|_| poor);
         let (height, rate) = (self.settings.height, self.settings.kbps);
         let step = |height| HEIGHTS.iter().position(|&h| Some(h) == height);
-        let affordable = cost < self.frame_interval() / 2;
-        let cadence = sample.cadence(self.settings.fps);
+        let affordable = cost < interval / 2;
         let previous = step(height).map(|i| &self.sizes[i]);
         let rested = affordable
             && previous.is_some_and(|(rest, failed)| rest.over(now) || rate as f64 >= *failed as f64 * RECOVERY_GAIN);
@@ -836,6 +846,7 @@ mod tests {
     fn only_large_cuts_shrink_automatic_repairs_and_they_can_skip_steps() {
         let mut stream = Stream::new(auto_size_settings(), Arc::new(Shared::default()), Box::new(|_| true));
         stream.screen = (1920, 1080);
+        stream.settled = Some(720);
         stream.fit_repair(0);
         stream.fit_repair(1500);
         stream.settings.auto_size = false;
@@ -844,6 +855,7 @@ mod tests {
         stream.settings.auto_size = true;
         stream.fit_repair(500);
         assert!(stream.reopen);
+        assert_eq!(stream.settled, None);
         assert_eq!(stream.settings.height, Some(540));
         assert_eq!(stream.settings.kbps, 500);
     }
@@ -944,6 +956,31 @@ mod tests {
     }
 
     #[test]
+    fn healthy_motion_retires_the_size_from_before_idle() {
+        let mut stream = Stream::new(auto_size_settings(), Arc::new(Shared::default()), Box::new(|_| true));
+        stream.screen = (1920, 1080);
+        stream.settled = Some(360);
+        for poor in [false, true] {
+            for _ in 0..EFFORT_FRAMES {
+                stream.weigh_effort(Some(stream.frame_interval()), Duration::ZERO, poor, poor);
+            }
+        }
+        assert_eq!(stream.settings.height, Some(720));
+    }
+
+    #[test]
+    fn waiting_for_a_larger_picture_still_tracks_source_cadence() {
+        let settings = Settings { height: Some(540), ..auto_size_settings() };
+        let mut stream = Stream::new(settings, Arc::new(Shared::default()), Box::new(|_| true));
+        stream.open(128, 720).unwrap();
+        for _ in 0..EFFORT_FRAMES {
+            stream.weigh_effort(Some(Duration::from_millis(34)), Duration::ZERO, true, false);
+        }
+        assert!(stream.needs_rate && !stream.reopen);
+        assert_eq!(stream.motion_fps, if stream.encoder.unwrap().gpu { 60 } else { 30 });
+    }
+
+    #[test]
     fn poor_motion_steps_down_early_but_a_keyframe_alone_does_not() {
         let mut stream = Stream::new(auto_size_settings(), Arc::new(Shared::default()), Box::new(|_| true));
         stream.screen = (1920, 1080);
@@ -957,11 +994,13 @@ mod tests {
     #[test]
     fn size_estimate_uses_video_cadence_but_ignores_idle_gaps() {
         let mut sample = Weighed { frames: 60, bytes: 600_000, span: Duration::from_secs(2), ..Weighed::default() };
-        assert_eq!(sample.cadence(60), Some(30));
+        assert_eq!(sample.motion_fps(60), 30);
+        assert_eq!(sample.motion_fps(120), 60);
         assert!(sample.fits(720, 1080, 30, 6000));
         assert!(!sample.fits(720, 1080, 60, 6000));
         sample.span += Duration::from_secs(2);
         assert_eq!(sample.cadence(60), None);
+        assert_eq!(sample.motion_fps(60), 60);
     }
 
     #[test]

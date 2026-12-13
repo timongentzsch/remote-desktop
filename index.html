@@ -612,7 +612,8 @@ function videoPlayer(failed) {
           const dragging = drag.size || buttonHeld();
           if (!stacked && !dragging && pending[0].arrived - last < 2 * interval) await new Promise(requestAnimationFrame);
           if (!pending.length) break;  // reconfigured or closed
-          if (pending.length > 1 && performance.now() - pending[0].arrived > interval + Math.max(jitterFloor, jitter)) drop();
+          // When a drag catches up in a burst, present its newest complete position.
+          if (pending.length > 1 && (dragging || performance.now() - pending[0].arrived > interval + Math.max(jitterFloor, jitter))) drop();
           const next = pending.shift(), current = generation;
           last = next.arrived;
           if (stacked && unpacker) {
@@ -944,7 +945,7 @@ function datagramPath(port, fingerprint, token, take, failed) {
 // Sound arrives as 20 ms Opus packets, each in a message of its own. It is scheduled CUSHION seconds ahead to
 // ride out uneven arrival; packets that would play more than MAX_AHEAD seconds from now are dropped, so the sound
 // cannot fall behind the picture after a stall.
-const CUSHION = 0.05, MAX_AHEAD = 0.15, PACKET_MICROS = 20000;
+const CUSHION = 0.07, MAX_AHEAD = 0.15, PACKET_MICROS = 20000;
 let speaker;
 
 // Decodes and plays sound packets; null when sound is switched off or the browser cannot decode it.
@@ -954,22 +955,40 @@ function soundPlayer() {
   // page connected by itself, the first click or key is.
   speaker ??= new AudioContext({ sampleRate: SOUND_RATE, latencyHint: 'interactive' });
   speaker.resume();
-  if (speaker.state !== 'running') for (const act of ['pointerdown', 'keydown']) addEventListener(act, () => speaker.resume(), { once: true });
-  let packets = 0, playAt = 0;
+  const session = new AbortController();
+  if (speaker.state !== 'running') for (const act of ['pointerdown', 'keydown']) {
+    addEventListener(act, () => speaker.resume(), { once: true, signal: session.signal });
+  }
+  // Closing the decoder cannot stop sources already scheduled on the shared context.
+  let output, packets = 0, playAt = 0;
+  function silence() {
+    output?.disconnect();
+    output = null;
+    playAt = 0;
+  }
+  speaker.addEventListener('statechange', () => {
+    if (speaker.state !== 'running') silence();
+  }, { signal: session.signal });
   const decoder = new AudioDecoder({
     output(data) {
+      if (speaker.state !== 'running') return data.close();
       const buffer = speaker.createBuffer(data.numberOfChannels, data.numberOfFrames, data.sampleRate);
       for (let channel = 0; channel < data.numberOfChannels; channel++) {
         data.copyTo(buffer.getChannelData(channel), { planeIndex: channel, format: 'f32-planar' });
       }
       data.close();
-      if (playAt > speaker.currentTime + MAX_AHEAD) return;
+      const now = speaker.currentTime;
+      if (playAt > now + MAX_AHEAD) return;
+      if (!output) {
+        output = speaker.createGain();
+        output.connect(speaker.destination);
+      }
       // Only a gap longer than the playback queue needs the full startup cushion.
-      const late = speaker.currentTime - playAt;
-      if (late > 0 || !playAt) playAt = speaker.currentTime + (playAt && late < MAX_AHEAD ? buffer.duration : CUSHION);
+      const late = now - playAt;
+      if (late > 0 || !playAt) playAt = now + (playAt && late < MAX_AHEAD ? buffer.duration / 2 : CUSHION);
       const source = speaker.createBufferSource();
       source.buffer = buffer;
-      source.connect(speaker.destination);
+      source.connect(output);
       source.start(playAt);
       playAt += buffer.duration;
     },
@@ -978,7 +997,11 @@ function soundPlayer() {
   decoder.configure({ codec: 'opus', sampleRate: SOUND_RATE, numberOfChannels: SOUND_CHANNELS });
   return {
     play: packet => decoder.state === 'configured' && decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: packets++ * PACKET_MICROS, data: packet })),
-    close: () => decoder.state !== 'closed' && decoder.close(),
+    close() {
+      session.abort();
+      silence();
+      if (decoder.state !== 'closed') decoder.close();
+    },
   };
 }
 
@@ -1327,8 +1350,7 @@ function showProblems() {
   document.body.classList.toggle('warned', said.length > 0);
 }
 
-const PING = 100;  // ms between pings
-const STATUS = 50;  // ms between words to the host on how video over UDP fares
+const STATUS = 50;  // ms between delivery reports
 
 let sourceSize = canvas;
 const pictureScale = (width, height, source = canvas) => Math.min(width / source.width, height / source.height);
@@ -1490,8 +1512,6 @@ function connect(retrying = false) {
   // After UDP falls back to the WebSocket, wait for a new decoder configuration.
   let byUdp = false, awaited = false;
   const joiner = pieceJoiner(piece => { byUdp = true; show(piece); }, () => path?.say(...joiner.status()));
-  // Hidden tabs throttle timers. Suppress stale feedback so the host can fall back to TCP.
-  const status = setInterval(() => document.hidden || path?.say(...joiner.status()), STATUS);
   // Each UDP audio bundle starts with the oldest packet number. Skip copies already played.
   let heard = -1;
   function hear(datagram) {
@@ -1530,7 +1550,12 @@ function connect(retrying = false) {
 
   // Report RTT and received bytes for rate control while the tab is visible.
   let pixelRatio = devicePixelRatio;
+  let alternate = false;
   const ping = setInterval(() => {
+    // TCP relies on timely byte counts. UDP has independent delivery feedback.
+    if (!document.hidden) path?.say(...joiner.status());
+    alternate = !alternate;
+    if (alternate && (byUdp || document.hidden || !bytes)) return;
     // Moving to another monitor can change pixel density without a window resize event.
     if (pixelRatio !== devicePixelRatio) {
       pixelRatio = devicePixelRatio;
@@ -1538,7 +1563,7 @@ function connect(retrying = false) {
       resizeWindow();
     }
     send('ping', performance.now(), ...(document.hidden ? [0, 0] : [Math.round(roundTrip), received]));
-  }, PING);
+  }, STATUS);
   let reported = performance.now();
   const report = setInterval(() => {
     const now = performance.now(), elapsed = now - reported;
@@ -1630,7 +1655,11 @@ function connect(retrying = false) {
       ...Object.fromEntries(new FormData(settings)),
     };
     if (!unpacker) hello.chroma = REDUCED;
-    if (hello.size === 'client') clientWindow = hello.window;
+    if (hello.size === 'client') {
+      clientWindow = hello.window;
+      // Disabled controls are omitted by FormData. Keep the selected fallback display.
+      hello.screen = settings.screen.value;
+    }
     ws.send(JSON.stringify(hello));
     greeted = true;
     told.problems([]);
@@ -1655,7 +1684,6 @@ function connect(retrying = false) {
     clearTimeout(resizing);
     clearInterval(ping);
     clearInterval(report);
-    clearInterval(status);
     path?.close();
     path = null;
     joiner.close();
@@ -1715,9 +1743,15 @@ const KEYS = { MetaLeft: 125, MetaRight: 126, ContextMenu: 127 };
 
 const held = new Set();  // keys and buttons that are down on the remote side
 function key(code, down) {
+  const button = BUTTONS.includes(code);
+  // Allow a delayed picture after release, but never anchor the next drag to it.
+  if (TOUCH && button && down && !buttonHeld()) {
+    if (drag.size) finishDrag();
+    if (touch) touch.immediate = undefined;
+  }
   if (down) held.add(code);
   else held.delete(code);
-  if (BUTTONS.includes(code)) {
+  if (button) {
     if (TOUCH && down) {
       if (touch) touch.button = true;
       if (!positioned && pointer.local) touchPosition();
@@ -1748,6 +1782,13 @@ function moveTo(x, y) {
   path?.move(moves, x, y);
 }
 
+// Keep desktop drags on the canvas when crossing the controls. Mouse events below handle chords.
+if (!TOUCH) {
+  canvas.onpointerdown = event => canvas.setPointerCapture(event.pointerId);
+  canvas.onpointercancel = () => {
+    for (const button of BUTTONS) if (held.has(button)) key(button, false);
+  };
+}
 // Raw updates are delivered as they happen; ordinary move events wait for the next animation frame.
 canvas.addEventListener('onpointerrawupdate' in canvas ? 'pointerrawupdate' : 'pointermove', mousePosition);
 function mousePosition(event) {
@@ -1826,12 +1867,14 @@ const DRAG_LIMIT = 256, DRAG_TRIPS = 3, DRAG_WAIT = 250, MAX_DRAG_WAIT = 1000;  
 const drag = new Map();
 let dragTimer, dragWait = DRAG_WAIT;
 const buttonHeld = () => held.has(BUTTONS[0]) || held.has(BUTTONS[2]);
-function waitForDrag() {
+function waitForDrag(extend = true) {
   clearTimeout(dragTimer);
   // Once a frame has echoed this gesture, a brief freeze should keep the pointer on the window.
   // A new gesture on a still desktop still gets the shorter fallback.
-  const synced = touch?.immediate === false;
+  const synced = touch?.immediate === false, waitingAt = aim;
   if (drag.size) dragTimer = setTimeout(() => {
+    // Keep a moving gesture locked to video through an extended loss burst.
+    if (extend && synced && touch?.immediate === false && buttonHeld() && aim !== waitingAt) return waitForDrag(false);
     if (touch && !touch.immediate) {
       // Keep the IDs through the fallback so a delayed first picture can still anchor the pointer.
       touch.immediate = true;

@@ -50,13 +50,13 @@ const GAIN: f64 = 1.1;
 /// Ignore residual queues after a failed probe unless delivery collapses.
 const SETTLING: Duration = Duration::from_millis(1500);
 /// Browser reporting interval, minimum delivery sample and feedback expiry.
-const REPORT: Duration = Duration::from_millis(100);
+const REPORT: Duration = Duration::from_millis(50);
 const SHORTEST_MEASURE: Duration = Duration::from_millis(150);
 const STALE: Duration = Duration::from_millis(500);
 /// Check the most recent two delivery samples for a sudden drop on a busy UDP path.
 const DELIVERY_INTERVAL: Duration = Duration::from_millis(40);
 const DELIVERY_SPAN: Duration = DELIVERY_INTERVAL.saturating_mul(2);
-/// Extra bytes allowed in flight beyond the round trip and report interval.
+/// Extra UDP probe headroom for bursts between acknowledgements.
 const UNDER_WAY: u64 = 32 * 1024;
 
 /// Retry after a cut. Back off exponentially on unsuccessful probes.
@@ -246,12 +246,12 @@ impl Controller {
     }
 
     /// A proxy can drain the socket while the browser falls behind. Allow one round trip,
-    /// one reporting interval and the selected delay budget. Keep controls flowing.
+    /// one browser report and a bounded margin. TCP must drain queued bytes even after a cut.
     pub fn tcp_room(&self, written: u64, received: Option<Mark>, patience: Duration) -> bool {
         let (Some((at, bytes)), Some(rtt)) = (received, self.fastest.get()) else { return true };
         let rate = self.probe.as_ref().map_or(self.kbps, |probe| probe.kbps);
-        let budget = bytes_per_second(rate) as f64 * (rtt + REPORT + patience).as_secs_f64();
-        at.elapsed() >= STALE || written.saturating_sub(bytes) <= budget as u64 + UNDER_WAY
+        let budget = bytes_per_second(rate) as f64 * (rtt + REPORT + patience.min(QUEUE_WARNING)).as_secs_f64();
+        at.elapsed() >= STALE || written.saturating_sub(bytes) <= budget as u64
     }
 
     /// Takes the connection's state and decides. The writer calls this after everything it sends and at least
@@ -414,7 +414,13 @@ impl Controller {
             reading.lost.is_some() && (busy || backed_up || congested) && (shedding || !(settling && self.limited));
         let (link_rate, least) = match arrived {
             Some(rate) if trust_udp && rate >= LOWEST as f64 => (rate, LOWEST),
-            _ if backed_up && reading.lost.is_none() => (written, LOWEST),
+            // The browser may still be draining a proxy when tcp_room blocks every write.
+            _ if backed_up && reading.lost.is_none() => {
+                let fresh = reading
+                    .received
+                    .is_some_and(|(at, _)| reading.now.saturating_duration_since(at) < SHORTEST_MEASURE);
+                (arrived.filter(|&rate| fresh && rate >= LOWEST as f64).unwrap_or(written), LOWEST)
+            }
             _ => (arrived.unwrap_or(0.0), self.halved()),
         };
         // Leave headroom for competing traffic even when the measured window includes a burst.
@@ -428,7 +434,7 @@ impl Controller {
         }
         // A confirmed collapse below even the pre-probe rate cannot be explained by
         // a doubling probe alone. Retain the previous capacity for a stepped retry.
-        let collapsed = reading.lost.is_some() && (backed_up || congested) && self.kbps < was / 2;
+        let collapsed = (backed_up || congested) && self.kbps < was / 2;
         if collapsed {
             // An unsuccessful probe at the old rate says little about this much lower one.
             // Restart the backoff here. Further failed probes still double the delay.
@@ -477,12 +483,10 @@ impl Controller {
             factor = factor.min(1.0 + QUEUE_WARNING.div_duration_f64(rtt));
         }
         let step = (self.kbps as f64 * factor) as u32;
-        // TCP limits writes itself. On UDP, approach the previous rate in steps.
-        // A single jump can otherwise swamp a newly slow path.
-        let target = match self.before {
-            Some(previous) if reading.lost.is_some() && previous > self.kbps => step.min(previous),
-            _ => step.max(self.before.take().unwrap_or(0)),
-        };
+        // Approach the previous rate in steps on both transports. A single jump
+        // can queue seconds of TCP data before the first report arrives.
+        self.before = self.before.filter(|&previous| previous > self.kbps);
+        let target = self.before.map_or(step, |previous| step.min(previous));
         let length = if reading.lost.is_some() {
             (UDP_PROBE_TIME + 4 * rtt).min(UDP_PROBE_LIMIT)
         } else {
@@ -509,10 +513,12 @@ impl Controller {
         let arrived = reading.received.unwrap_or(probe.latest);
         // With a queue building up along the way, or more under way than the way explains, the link is full and
         // going on would only add delay. So would going on once the padding holds frames up.
-        let explained = (pace * (reading.round_trip.unwrap_or_default() + REPORT + QUEUE_LIMIT).as_secs_f64()) as u64;
+        let slack = reading.probe_limit();
+        let (margin, burst) =
+            if reading.lost.is_some() { (2 * REPORT + QUEUE_LIMIT, UNDER_WAY) } else { (REPORT + slack, 0) };
+        let explained = (pace * (reading.round_trip.unwrap_or_default() + margin).as_secs_f64()) as u64;
         let under_way = sent.saturating_sub(arrived.1.saturating_sub(probe.arrived.1));
-        let full =
-            rose(reading.round_trip, probe.round_trip, reading.probe_limit()) || under_way > explained + UNDER_WAY;
+        let full = rose(reading.round_trip, probe.round_trip, slack) || under_way > explained + burst;
         let clear = !full && self.window.held_up <= reading.patience;
         if elapsed < probe.length && clear {
             if probe.halfway.is_none() && arrived.0 >= probe.since + probe.length / 2 {
@@ -545,7 +551,7 @@ impl Controller {
             self.settled_at = reading.now + SETTLING;
             // A capacity collapse can leave us several steps below a known rate. Retry the
             // first failed recovery sooner, retaining exponential backoff on repeated failures.
-            let recovering = reading.lost.is_some() && self.before.is_some_and(|prev| prev > probe.kbps);
+            let recovering = self.before.is_some_and(|prev| prev > probe.kbps);
             if recovering && self.patience == REST {
                 self.patience = RETRY;
             }
@@ -631,9 +637,41 @@ mod tests {
         assert!(room(&c, None));
         c.step(&reading(now));
         assert!(!room(&c, Some((now, 1))));
+        let allowed = written * (ROUND_TRIP + REPORT + QUEUE_WARNING).as_millis() as u64 / 1000;
+        assert!(room(&c, Some((now, written - allowed))));
+        assert!(!room(&c, Some((now, written - allowed - 1))));
         assert!(room(&c, Some((now, written))));
         assert!(room(&c, Some((now - STALE, 1))));
         assert!(room(&c, Some((now, written + 1))));
+    }
+
+    #[test]
+    fn a_blocked_tcp_writer_can_still_measure_browser_delivery() {
+        let start = Instant::now();
+        let mut c = Controller::new(start, HIGHEST, 0);
+        let blocked = |now, bytes| Reading {
+            written: 140_000,
+            received: Some((now, bytes)),
+            frames: 0,
+            held_up: PATIENCE,
+            ..reading(now)
+        };
+        c.step(&blocked(start, 0));
+        assert!(!c.tcp_room(140_000, Some((start, 0)), PATIENCE));
+        let delivered = 50_000;
+        let result = c.step(&blocked(start + SHORTEST_WINDOW, delivered));
+        assert_eq!(result.kbps, (SHARE * kbps(delivered, SHORTEST_WINDOW)) as u32);
+    }
+
+    #[test]
+    fn a_tcp_retry_cannot_jump_back_to_the_old_ceiling() {
+        let start = Instant::now();
+        let at = start + FIRST_REST;
+        let mut c = Controller::new(start, HIGHEST, 0);
+        c.before = Some(HIGHEST);
+        c.step(&Reading { received: Some((at, 0)), coarse: 1, ..reading(at) });
+        assert_eq!(c.probe.unwrap().kbps, START * 2);
+        assert_eq!(c.before, Some(HIGHEST));
     }
 
     #[test]

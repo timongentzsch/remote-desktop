@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::audio::Sound;
 use crate::capture::{Output, Shared};
-use crate::outbox::{Next, Outbox};
+use crate::outbox::{Next, Outbox, Room};
 use crate::platform::clip::{self, Clip};
 use crate::platform::virtual_screen::VirtualScreen;
 use crate::platform::{self, Input, clipboard};
@@ -456,12 +456,15 @@ fn send(
             Some(udp) => udp.has_room(Instant::now(), kbps, patient),
             None => controller.tcp_room(written, report, patient),
         };
-        if !room {
+        let available = if room {
+            Room::All
+        } else {
             patience = patience.min(PROBE_LOOK);
-        }
+            if by_udp { Room::TcpOnly } else { Room::Priority }
+        };
         let mut left = 0; // frames that leave in this round
         // What goes over the connection: all but what the link takes.
-        let message = match (outbox.next(patience, room), &mut udp) {
+        let message = match (outbox.next(patience, available), &mut udp) {
             (Next::Closed, _) => break,
             (Next::Nothing, _) => None,
             (Next::Video(piece, ready, frame), udp) => {
