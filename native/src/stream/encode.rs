@@ -47,6 +47,13 @@ pub const STILL_QUALITY: u32 = 12;
 /// moving picture's frames less than this (see stream/mod.rs).
 pub const LONGEST_BUFFER: u32 = 200;
 
+// On scrolling text x264 needs twice the GPU buffer to preserve detail at the same rate.
+// Apply the same limit when opening and retuning, including after a GPU fallback.
+const SOFTWARE_BUFFER_SCALE: u32 = 2;
+fn buffer_ms(gpu: bool, requested: u32) -> u32 {
+    if gpu { requested } else { (requested * SOFTWARE_BUFFER_SCALE).min(LONGEST_BUFFER) }
+}
+
 /// What an encoder is opened with, as `struct encoder_setup` in encoder.h.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -227,7 +234,8 @@ impl Encoder {
         gpu_can_encode().then(|| Self::open_on(true, setup)).flatten().or_else(|| Self::open_on(false, setup))
     }
 
-    fn open_on(gpu: bool, setup: Setup) -> Option<Self> {
+    fn open_on(gpu: bool, mut setup: Setup) -> Option<Self> {
+        setup.buffer = buffer_ms(gpu, setup.buffer as u32) as c_int;
         let raw = if gpu { gpu_open(&setup) } else { unsafe { software_open(&setup) } };
         // Built only on success: dropping an `Encoder` closes the pointer it holds.
         if raw.is_null() {
@@ -280,7 +288,8 @@ impl Encoder {
         // bitrate at that rate. The most one frame may take is BUFFER_KBITS in encoder.h.
         let opened_fps = unsafe { (*self.raw).fps } as i64;
         let scaled_kbps = (kbps as i64 * opened_fps / fps as i64) as c_int;
-        let buffer_kbits = (kbps as i64 * buffer as i64 / 1000) as c_int;
+        let buffer = buffer_ms(self.gpu, buffer);
+        let buffer_kbits = (kbps as i64 * buffer as i64 / super::MILLIS_PER_SECOND as i64) as c_int;
         unsafe { (self.ops.set_rate)(self.raw, scaled_kbps, buffer_kbits, quality as c_int) == 0 }
     }
 
@@ -333,6 +342,14 @@ mod tests {
 
     use super::super::{REFINE_FPS, Still};
     use super::*;
+
+    #[test]
+    fn software_gets_more_room_for_motion_but_never_more_than_a_still() {
+        let moving = LONGEST_BUFFER / SOFTWARE_BUFFER_SCALE;
+        assert_eq!(buffer_ms(true, moving), moving);
+        assert_eq!(buffer_ms(false, moving), LONGEST_BUFFER);
+        assert_eq!(buffer_ms(false, LONGEST_BUFFER), LONGEST_BUFFER);
+    }
 
     /// Held by a test while it uses the GPU's encoder, which only one can have at a time.
     static GPU: Mutex<()> = Mutex::new(());
