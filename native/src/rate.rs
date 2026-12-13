@@ -77,7 +77,7 @@ pub fn start(ceiling: u32) -> u32 {
 pub type Mark = (Instant, u64);
 
 /// Keep one anchor at or before the window boundary, plus all newer samples.
-pub fn trim_history(history: &mut VecDeque<Mark>, now: Instant, span: Duration) {
+pub fn trim_history<T>(history: &mut VecDeque<(Instant, T)>, now: Instant, span: Duration) {
     while history.get(1).is_some_and(|&(at, _)| now.saturating_duration_since(at) >= span) {
         history.pop_front();
     }
@@ -91,6 +91,8 @@ pub struct Reading {
     pub round_trip: Option<Duration>,
     /// UDP loss fraction over the last second. None for TCP.
     pub lost: Option<f64>,
+    /// Cumulative QUIC bytes declared lost, independent of the one-second loss average.
+    pub lost_bytes: u64,
     pub frames: u32,
     /// Frames that need more bandwidth.
     pub coarse: u32,
@@ -127,7 +129,7 @@ pub struct Controller {
     growth: Option<f64>,
     window: Window,
     /// Short delivery history independent of the longer demand and probe windows.
-    deliveries: VecDeque<Mark>,
+    deliveries: VecDeque<(Instant, (u64, u64))>,
     probe: Option<Probe>,
     resting_until: Instant,
     settled_at: Instant,
@@ -269,7 +271,7 @@ impl Controller {
         {
             trim_history(&mut self.deliveries, mark.0, DELIVERY_SPAN);
             if self.deliveries.back().is_none_or(|&(at, _)| mark.0.saturating_duration_since(at) >= DELIVERY_INTERVAL) {
-                self.deliveries.push_back(mark);
+                self.deliveries.push_back((mark.0, (mark.1, reading.lost_bytes)));
             }
         }
         if !reading.held_up.is_zero() && self.window.held_up.is_zero() {
@@ -318,6 +320,19 @@ impl Controller {
         (self.kbps / 2).max(LOWEST)
     }
 
+    /// Delivery and loss over the same short UDP interval. An ACK drought or a
+    /// gap in the samples is not a measurement of a new, lower capacity.
+    fn recent_delivery(&self, reading: &Reading) -> Option<(f64, f64)> {
+        let &(at, (bytes, lost)) = self.deliveries.front()?;
+        let to = reading.received?;
+        let span = to.0.checked_duration_since(at)?;
+        if span >= SHORTEST_MEASURE || reading.now.saturating_duration_since(to.0) >= DELIVERY_SPAN {
+            return None;
+        }
+        let rate = delivered((at, bytes), to, DELIVERY_SPAN)?;
+        (rate >= LOWEST as f64).then(|| (rate, kbps(reading.lost_bytes.saturating_sub(lost), span)))
+    }
+
     /// Once the window is over, or frames were held up for too long in it already, cuts the rate if it lagged.
     fn judge_window(&mut self, reading: &Reading) {
         let settling = reading.now < self.settled_at;
@@ -342,21 +357,20 @@ impl Controller {
                 && rose(reading.round_trip, self.fastest.get(), limit)
         };
         let building = queued(QUEUE_WARNING);
-        let busy = written >= USED * self.kbps as f64;
-        // A sudden bottleneck can hide behind a fast first half of the window. Only trust a
-        // shorter sample under load with a growing queue, never an acknowledgement drought.
-        if building
-            && demand >= USED * self.kbps as f64
-            && let (Some(&from), Some(to)) = (self.deliveries.front(), reading.received)
-            && reading.now.saturating_duration_since(to.0) < DELIVERY_SPAN
-            && to.0.saturating_duration_since(from.0) < SHORTEST_MEASURE
-            && let Some(rate) = delivered(from, to, DELIVERY_SPAN)
-            && rate >= LOWEST as f64
-            && rate < demand / 2.0
+        let target = self.kbps as f64;
+        let busy = written >= USED * target;
+        // A shallow queue drops excess packets without raising RTT. Require
+        // both substantial new loss and a delivery deficit under load.
+        let mut shedding = false;
+        if (self.window.frames > 0 || backed_up)
+            && let Some((rate, dropped)) = self.recent_delivery(reading)
         {
-            arrived = Some(rate);
+            shedding = dropped > (1.0 - USED) * target && rate < USED * target && rate + dropped >= USED * target;
+            if shedding || (building && (busy || backed_up) && rate < demand / 2.0) {
+                arrived = Some(rate);
+            }
         }
-        let collapse = building && arrived.is_some_and(|rate| rate < demand / 2.0);
+        let collapse = shedding || (building && arrived.is_some_and(|rate| rate < demand / 2.0));
         if !collapse {
             if lasted < SHORTEST_WINDOW {
                 return;
@@ -396,7 +410,8 @@ impl Controller {
         // TCP writes measure backpressure. UDP can stop writing while earlier packets drain.
         // Trust the first usable delivery sample, but halve at most on an ACK drought or
         // a second cut while the previous one is still settling.
-        let trust_udp = reading.lost.is_some() && (busy || backed_up || congested) && !(settling && self.limited);
+        let trust_udp =
+            reading.lost.is_some() && (busy || backed_up || congested) && (shedding || !(settling && self.limited));
         let (link_rate, least) = match arrived {
             Some(rate) if trust_udp && rate >= LOWEST as f64 => (rate, LOWEST),
             _ if backed_up && reading.lost.is_none() => (written, LOWEST),
@@ -568,6 +583,7 @@ mod tests {
             received: None,
             round_trip: Some(ROUND_TRIP),
             lost: None,
+            lost_bytes: 0,
             frames: 1,
             coarse: 0,
             held_up: Duration::ZERO,
@@ -585,6 +601,25 @@ mod tests {
         c.step(&reading(start));
         c.window = Window::new(start, 0, Some((start, 0)));
         c
+    }
+
+    #[test]
+    fn a_shallow_queue_can_drop_most_of_the_stream_without_raising_rtt() {
+        for (lost, received, expected) in [
+            (24_000, 16_000, 1360),
+            (0, 16_000, START),
+            (24_000, 0, START),
+            (4_000, 36_000, START),
+            (12_000, 5_000, START),
+        ] {
+            let start = Instant::now();
+            let mut c = measured(start);
+            c.step(&udp(start, 0));
+            c.settled_at = start + SETTLING;
+            c.limited = true;
+            let result = c.step(&Reading { written: 40_000, lost_bytes: lost, ..udp(start + DELIVERY_SPAN, received) });
+            assert_eq!(result.kbps, expected, "lost {lost}, received {received}");
+        }
     }
 
     #[test]

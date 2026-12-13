@@ -945,7 +945,7 @@ function datagramPath(port, fingerprint, token, take, failed) {
 // ride out uneven arrival; packets that would play more than MAX_AHEAD seconds from now are dropped, so the sound
 // cannot fall behind the picture after a stall.
 const CUSHION = 0.05, MAX_AHEAD = 0.15, PACKET_MICROS = 20000;
-let speaker, playAt = 0;
+let speaker;
 
 // Decodes and plays sound packets; null when sound is switched off or the browser cannot decode it.
 function soundPlayer() {
@@ -955,7 +955,7 @@ function soundPlayer() {
   speaker ??= new AudioContext({ sampleRate: SOUND_RATE, latencyHint: 'interactive' });
   speaker.resume();
   if (speaker.state !== 'running') for (const act of ['pointerdown', 'keydown']) addEventListener(act, () => speaker.resume(), { once: true });
-  let packets = 0;
+  let packets = 0, playAt = 0;
   const decoder = new AudioDecoder({
     output(data) {
       const buffer = speaker.createBuffer(data.numberOfChannels, data.numberOfFrames, data.sampleRate);
@@ -964,10 +964,9 @@ function soundPlayer() {
       }
       data.close();
       if (playAt > speaker.currentTime + MAX_AHEAD) return;
-      // A brief underrun needs only one packet of headroom. Rebuild the startup
-      // cushion after a whole packet or more is missing.
+      // Only a gap longer than the playback queue needs the full startup cushion.
       const late = speaker.currentTime - playAt;
-      if (late > 0 || !playAt) playAt = speaker.currentTime + (playAt && late < buffer.duration ? buffer.duration : CUSHION);
+      if (late > 0 || !playAt) playAt = speaker.currentTime + (playAt && late < MAX_AHEAD ? buffer.duration : CUSHION);
       const source = speaker.createBufferSource();
       source.buffer = buffer;
       source.connect(speaker.destination);

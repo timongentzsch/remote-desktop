@@ -21,8 +21,9 @@ Use the [test guide](../tests/README.md) for commands.
   A retry must stay on the selected display. Check the streamed pointer separately.
 - **Capacity.** During sustained motion, step from 20 to 3 and back to 20 Mbit/s. Record visible
   updates, gaps, relative frame age and resolution after recovery. Check text after motion stops.
-  Repeat with 30 fps video in a 60 fps session. Test TCP separately because its delivery feedback
-  comes from the browser.
+  On a high-delay link with a shallow queue, step from 12 to 4 and back to 12 Mbit/s. Check
+  the longest gap across the cut even if RTT stays flat. Repeat with 30 fps video at 20, 1.5
+  and 20 Mbit/s. Test TCP separately because its delivery feedback comes from the browser.
 - **Image quality.** Compare identical crops against the matching source frames while scrolling
   text and playing video. Report receive rate including probes and repairs. A higher PSNR on
   fewer frames can hide stalls.
@@ -32,7 +33,7 @@ Use the [test guide](../tests/README.md) for commands.
 
 ## Publishing
 
-Match the tag to the version in `native/Cargo.toml`. A candidate tag such as `v0.16.1-rc.8`
+Match the tag to the version in `native/Cargo.toml`. A candidate tag such as `v0.16.1-rc.9`
 publishes only the portable binaries as a prerelease. Check that the previous stable release
 still serves the installer and signed update manifest. Run the same checks on the stable build
 before tagging it.

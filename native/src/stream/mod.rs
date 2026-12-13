@@ -358,9 +358,41 @@ impl Stream {
         self.encode_picture(started, movement);
     }
 
-    /// Whether an encoder is open for a screen of `width` x `height`, opening one where none is or another is
-    /// due; where that fails, the stream ends.
+    fn repair_requested(&self) -> bool {
+        self.shared.fresh.load(Ordering::Acquire) || self.shared.recover.load(Ordering::Acquire)
+    }
+
+    /// A large rate cut during repair can leave even a single full-size keyframe
+    /// too big for the new link. Keep the old bits per pixel at the new budget.
+    fn fit_repair(&mut self, rate: u32) {
+        if !self.settings.auto_size || rate == 0 || rate >= self.settings.kbps / 2 {
+            return;
+        }
+        let from = self.settings.height.unwrap_or_else(|| self.fit_display(self.screen).1);
+        let target = from as f64 * (rate as f64 / self.settings.kbps as f64).sqrt();
+        let now = Instant::now();
+        for (height, (rest, failed)) in HEIGHTS.into_iter().zip(&mut self.sizes) {
+            if height >= from {
+                continue;
+            }
+            self.settings.height = Some(height);
+            rest.begin(now);
+            *failed = rate;
+            self.reopen = true;
+            if height as f64 <= target {
+                break;
+            }
+        }
+        if self.reopen {
+            self.settings.kbps = rate;
+        }
+    }
+
+    /// Open the encoder on the first frame or after a change of size or settings.
     fn ready(&mut self, width: usize, height: usize) -> bool {
+        if self.encoder.is_some() && self.repair_requested() {
+            self.fit_repair(self.shared.kbps.load(Ordering::Relaxed));
+        }
         if (self.encoder.is_none() || self.screen != (width, height) || self.reopen)
             && let Err(reason) = self.open(width, height)
         {
@@ -558,7 +590,7 @@ impl Stream {
             self.asked = true;
             return true;
         }
-        if self.shared.fresh.load(Ordering::Relaxed) || self.shared.recover.load(Ordering::Relaxed) {
+        if self.repair_requested() {
             self.refine_anew();
             self.encode(Instant::now(), Frame::New);
         } else if self.refinements_left > 0 && idle {
@@ -798,6 +830,22 @@ mod tests {
             virtual_window: None,
             hevc: false,
         }
+    }
+
+    #[test]
+    fn only_large_cuts_shrink_automatic_repairs_and_they_can_skip_steps() {
+        let mut stream = Stream::new(auto_size_settings(), Arc::new(Shared::default()), Box::new(|_| true));
+        stream.screen = (1920, 1080);
+        stream.fit_repair(0);
+        stream.fit_repair(1500);
+        stream.settings.auto_size = false;
+        stream.fit_repair(500);
+        assert!(!stream.reopen);
+        stream.settings.auto_size = true;
+        stream.fit_repair(500);
+        assert!(stream.reopen);
+        assert_eq!(stream.settings.height, Some(540));
+        assert_eq!(stream.settings.kbps, 500);
     }
 
     /// Retain only movement tags. A hosted capture stops after the first video frame.

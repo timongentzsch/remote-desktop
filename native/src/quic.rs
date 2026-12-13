@@ -500,7 +500,9 @@ impl Client {
             return None; // what waits is for the connection that has the link
         }
         let link = self.link.as_ref()?;
-        let pace = (crate::rate::bytes_per_second(link.kbps.load(Ordering::Relaxed)) * PACE) as f64; // bytes a second
+        // A burst of recovery packets can overflow the same queue that lost the picture.
+        let factor = if link.status().1 == NOTHING { PACE } else { 1 };
+        let pace = (crate::rate::bytes_per_second(link.kbps.load(Ordering::Relaxed)) * factor) as f64;
         self.allowance = (self.allowance + pace * now.duration_since(self.paced).as_secs_f64()).min(BURST);
         self.paced = now;
         if let Some(room) = self.quic.datagrams().max_size() {

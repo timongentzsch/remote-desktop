@@ -240,14 +240,20 @@ impl<'a> Datagrams<'a> {
     }
 
     /// Resolve one status report into the latest usable frame and any repair it needs.
-    pub(super) fn feedback(&mut self, now: Instant, round_trip: Duration) -> (Option<u64>, Option<Need>) {
+    pub(super) fn feedback(&mut self, now: Instant, round_trip: Duration, cut: bool) -> (Option<u64>, Option<Need>) {
         let (used, missing) = self.link.status();
         if (used, missing) != self.status {
             self.status = (used, missing);
             self.since = now;
         }
         let confirmed = if used == quic::NOTHING { None } else { self.carried.latest(used) };
-        if missing != quic::NOTHING && missing >= self.fresh_from {
+        if cut && missing != quic::NOTHING {
+            // Retire the old delivery deadlines with the unusable video. Waiting for
+            // those packets to expire would also block the first affordable repair.
+            self.given.clear();
+            self.link.discard_video();
+        }
+        if missing != quic::NOTHING && (cut || missing >= self.fresh_from) {
             self.pair_until = now + PAIR_WINDOW;
             self.loss = (self.loss + BURST_STEP).min(BURST_LIMIT);
         } else {

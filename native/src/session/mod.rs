@@ -48,6 +48,8 @@ const LONGEST_ROUND_TRIP: i64 = 60_000;
 const IN_SIGHT: Duration = Duration::from_secs(1);
 /// How far above the quietest round trip a download may push it, in milliseconds: what keys and clicks wait behind.
 const DOWNLOAD_DELAY: u32 = 25;
+/// A cut of more than a third justifies replacing an outstanding repair.
+const REPAIR_CUT_DIVISOR: u32 = 3;
 /// Whatever sound takes of the rate, video is left at least one part in this many.
 const MOSTLY_VIDEO: u32 = 2;
 /// What the client's messages tell the session's writer.
@@ -490,6 +492,7 @@ fn send(
         let (coarse, held_up) = (shared.coarse.swap(0, Ordering::Relaxed), outbox.take_held_up());
         let ceiling = told.ceiling.load(Ordering::Relaxed);
         let fared = udp.as_mut().and_then(|udp| udp.measure(now));
+        let lost_bytes = fared.as_ref().map_or(0, |(_, stats)| stats.lost);
         let (sent, received, round_trip) = match fared {
             Some((sent, fared)) => (sent, Some(fared.arrived), fared.round_trip),
             None => {
@@ -505,6 +508,7 @@ fn send(
             received,
             round_trip,
             lost,
+            lost_bytes,
             frames: left,
             coarse,
             held_up,
@@ -515,18 +519,8 @@ fn send(
             // What was measured on the way so far says nothing about this one: the rate is found anew.
             controller = Controller::new(now, ceiling, sent);
         }
-        if let Some(udp) = &mut udp {
-            let (confirmed, need) = udp.feedback(now, round_trip.unwrap_or_default());
-            shared.confirmed.store(confirmed.map_or(0, |frame| frame + 1), Ordering::Relaxed);
-            if let Some(need) = need {
-                controller.recovering(&reading);
-                match need {
-                    Need::Keyframe => shared.fresh.store(true, Ordering::Relaxed),
-                    Need::Recover => shared.recover.store(true, Ordering::Release),
-                }
-            }
-        }
-        let verdict = controller.step(&reading);
+        let mut verdict = controller.step(&reading);
+        let cut = kbps.saturating_sub(verdict.kbps) > kbps / REPAIR_CUT_DIVISOR;
         (kbps, surplus) = (verdict.kbps, verdict.surplus);
         // The rate is what the link is given in all. Sound takes its part of that, which on a slow link is
         // no small one, though never most; and over UDP the spare datagrams take their share of the rest.
@@ -534,6 +528,19 @@ fn send(
         let video = kbps.saturating_sub(sound).max(kbps / MOSTLY_VIDEO);
         shared.kbps.store((video as f64 * share) as u32, Ordering::Relaxed);
         shared.climbing.store(verdict.climbing, Ordering::Relaxed);
+        if let Some(udp) = &mut udp {
+            let (confirmed, need) = udp.feedback(now, round_trip.unwrap_or_default(), cut);
+            shared.confirmed.store(confirmed.map_or(0, |frame| frame + 1), Ordering::Relaxed);
+            if let Some(need) = need {
+                controller.recovering(&reading);
+                surplus = 0.0;
+                verdict.padding = 0;
+                match need {
+                    Need::Keyframe => shared.fresh.store(true, Ordering::Release),
+                    Need::Recover => shared.recover.store(true, Ordering::Release),
+                }
+            }
+        }
         patience = if verdict.probing {
             PROBE_LOOK
         } else if udp.as_ref().is_some_and(|udp| udp.behind()) {
