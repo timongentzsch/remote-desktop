@@ -426,11 +426,15 @@ const SAVED = ['bitrate', 'patience', 'fps', 'size', 'chroma', 'cursor', 'sound'
 // data, size again:4]. Video's tag type is its kind.
 const PADDING = 0, POINTER = 7, SOUND = 8, VIDEO = 9, CLIPBOARD = 10, FILE = 11;
 const FLV_SIGNATURE = 0x46, FLV_HEADER = 13, TAG_HEAD = 11, TAG_TAIL = 4, VIDEO_HEAD = 5;
+const MASK24 = 0xFFFFFF;
+const read24 = (bytes, at) => bytes[at] << 16 | bytes[at + 1] << 8 | bytes[at + 2];
+const tagEnd = (bytes, at) => at + TAG_HEAD + read24(bytes, at + 1);
 // A video tag's codec, in its first byte's low four bits: H.264, or HEVC (stream/flv.rs).
 const AVC = 7, HEVC = 12;
 // Sound as audio.rs encodes it, and the range pointer positions are told in (screen.rs's POINTER_RANGE).
 const SOUND_RATE = 48000, SOUND_CHANNELS = 2;
 const POINTER_RANGE = 65535;
+const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 // The longest message the host reads (ws.rs), less room for the message's own wrapping.
 const LONGEST_MESSAGE = 60000;
 
@@ -631,8 +635,8 @@ function videoPlayer(failed) {
     // script). Video tag data is [frame type | codec, packet type, composition time:3, payload].
     feed(stream) {
       for (let at = stream[0] === FLV_SIGNATURE ? FLV_HEADER : 0; at < stream.length;) {
-        const size = tagSize(stream, at);
-        const data = stream.subarray(at + TAG_HEAD, at + TAG_HEAD + size);
+        const end = tagEnd(stream, at);
+        const data = stream.subarray(at + TAG_HEAD, end);
         if (stream[at] === VIDEO && data[1] === 0) {         // the decoder configuration: avcC or hvcC
           discard();
           if (decoder.state === 'configured') decoder.reset();
@@ -656,15 +660,14 @@ function videoPlayer(failed) {
             return;
           }
           // A touch session carries the last injected move in the tag's three stream ID bytes.
-          const move = stream[at + 8] << 16 | stream[at + 9] << 8 | stream[at + 10];
-          submitted.push({ time: now, move });
+          submitted.push({ time: now, move: read24(stream, at + 8) });
           decoder.decode(new EncodedVideoChunk({
             type: data[0] >> 4 === 1 ? 'key' : 'delta',
-            timestamp: (stream[at + 7] * 0x1000000 + (stream[at + 4] << 16 | stream[at + 5] << 8 | stream[at + 6])) * 1000,
+            timestamp: (stream[at + 7] * (MASK24 + 1) + read24(stream, at + 4)) * 1000,
             data: data.subarray(VIDEO_HEAD),
           }));
         }
-        at += TAG_HEAD + size + TAG_TAIL;
+        at = end + TAG_TAIL;
       }
     },
     // How many frames were drawn since the last call, and how long decoding one took on average, in ms.
@@ -690,7 +693,7 @@ function videoPlayer(failed) {
 // Negotiated paired repair uses the index high bit on the first spare. Row 64
 // follows all ordinary spare rows, even when probing (see fec::pair).
 const PAIRED = 0x80, EXTRA_ROW = 64;
-const HEAD = 13, MASK24 = 0xFFFFFF, NOTHING = 0xFFFFFFFF, DATAGRAM_BACKLOG = 4096;
+const HEAD = 13, NOTHING = 0xFFFFFFFF, DATAGRAM_BACKLOG = 4096;
 // Datagrams to the host, as quic.rs reads them: the token, a kind, and 8 bytes for what that kind tells.
 const TOKEN_LENGTH = 16, STATUS_KIND = 0, FIRST_MOVE = 2, DATAGRAM_LENGTH = TOKEN_LENGTH + 1 + 8;
 
@@ -747,7 +750,6 @@ function rebuild(shards, k) {
 }
 
 // Whether a piece of the stream says how to decode what follows, which is where a decoder can begin.
-const tagSize = (bytes, at) => bytes[at + 1] << 16 | bytes[at + 2] << 8 | bytes[at + 3];
 const begins = piece => piece[0] === VIDEO && piece[TAG_HEAD + 1] === 0;
 // The piece after which a frame goes on that leaves out the frames since, in the data tag before it
 // (stream/flv.rs); null for any other piece.
@@ -795,7 +797,7 @@ function pieceJoiner(use, ask) {
       const reset = begins(piece.bytes);
       if (reset) references.clear();
       // New hosts include the first frame in the reset. Older hosts send it separately.
-      if (!reset || piece.bytes.length > TAG_HEAD + tagSize(piece.bytes, 0) + TAG_TAIL) {
+      if (!reset || piece.bytes.length > tagEnd(piece.bytes, 0) + TAG_TAIL) {
         if (references.size === MOST_OPEN) references.delete(references.values().next().value);
         references.add(due);
       }
@@ -841,7 +843,7 @@ function pieceJoiner(use, ask) {
   return {
     take(datagram) {
       const view = new DataView(datagram.buffer, datagram.byteOffset);
-      const number = view.getUint32(1), length = view.getUint32(4) & MASK24, base = view.getUint16(8);
+      const number = view.getUint32(1), length = read24(datagram, 5), base = view.getUint16(8);
       const k = datagram[10], index = datagram[12], size = datagram.length - HEAD;
       const expected = due ?? from;
       if (number < expected) return;
@@ -1138,13 +1140,10 @@ addEventListener('focus', () => connected() && (unwritten ? writeImage(unwritten
 // The host saves them in its Downloads folder and puts them on its clipboard. Files copied on the host are
 // offered above the pill and come down only when asked for, into a folder picked once where the browser allows
 // that, else each as a download of its own.
-// An upload goes at a rate that follows the connection's round trip, which keys and clicks wait behind: each
-// ping that comes back within UPLOAD_DELAY ms of the quietest seen in this session raises it by a quarter, and the
-// second late one in a row cuts it to UPLOAD_CUT (a single late one is as often the Wi-Fi's own stall), never
-// below UPLOAD_LEAST bytes a second. Waiting for the round trip alone lets the system's own send buffer fill with
-// seconds of file before a ping says so.
-const UPLOAD_DELAY = 25, UPLOAD_CUT = 0.6, UPLOAD_LEAST = 256e3, UPLOAD_BACKLOG = 64 << 10;
-const pacing = { quietest: Infinity, rate: 1e6, late: false };
+// Limit queued upload bytes so input can get through. Raise the rate on timely pings and cut it
+// after two consecutive delays above the best RTT of this session.
+const UPLOAD_DELAY = 25, UPLOAD_GAIN = 1.25, UPLOAD_CUT = 0.6, UPLOAD_LEAST = 256e3, UPLOAD_BACKLOG = 64 << 10;
+const UPLOAD_START = 1e6, UPLOAD_POLL = 5;
 let transfer = null;   // what goes up or down: its way, its files, how far it is, and when it began
 let offer = [];        // the files the host offers: names and sizes
 let failed = '';       // why the last transfer stopped, said as a warning until the next begins
@@ -1203,21 +1202,21 @@ function stopTransfer(why = '', words = '') {
 async function upload(files) {
   if (!files.length || transfer || !connected()) return;
   // The upload belongs to this connection: a new one, after a reconnect, does not take up its pieces.
-  const [mine, way] = [beginTransfer(false, files), socket];
-  pacing.rate = 1e6;  // each upload starts gently, as the rate rose without limit while nothing went up
+  const mine = beginTransfer(false, files), way = socket;
+  mine.rate = UPLOAD_START;
   const going = () => transfer === mine && canSend(way);
   for (const [index, file] of files.entries()) {
     mine.index = index;
     send('file', { name: file.name, size: file.size, index, count: files.length });
     for (let at = 0; at < file.size; at += LONGEST_MESSAGE) {
-      while (going() && (way.bufferedAmount > UPLOAD_BACKLOG || performance.now() < mine.next)) await pause(5);
+      while (going() && (way.bufferedAmount > UPLOAD_BACKLOG || performance.now() < mine.next)) await pause(UPLOAD_POLL);
       let bytes;
       try { bytes = going() && new Uint8Array(await file.slice(at, at + LONGEST_MESSAGE).arrayBuffer()); }
       catch (error) { if (going()) cancelTransfer(stopped(error.message)); return; }
       if (!going()) return;
       way.send(tagged(FILE, bytes));
       mine.done += bytes.length;
-      mine.next = Math.max(mine.next ?? 0, performance.now()) + 1000 * bytes.length / pacing.rate;
+      mine.next = Math.max(mine.next ?? 0, performance.now()) + 1000 * bytes.length / mine.rate;
     }
   }
 }
@@ -1359,7 +1358,7 @@ const pointer = (() => {
     if (!shape || hidden || streamed) return;
     const { width, height, x, y } = shape;
     const rect = canvas.getBoundingClientRect(), side = Math.max(width, height);
-    const scale = Math.min(MAX_SIDE / side, Math.max(MIN_SIDE / side, pictureScale(rect.width, rect.height, sourceSize)));
+    const scale = clamp(pictureScale(rect.width, rect.height, sourceSize), MIN_SIDE / side, MAX_SIDE / side);
     const tip = [x, y].map(n => Math.round(n * scale));
     if (TOUCH) {
       Object.assign(point.style, { width: width * scale + 'px', height: height * scale + 'px',
@@ -1442,7 +1441,7 @@ function place() {
 function pan(position = shownAt) {
   shownAt = position;
   const { width, height, top, scale, w, h } = viewport;
-  const begin = (room, size, tip) => size <= room ? (room - size) / 2 : Math.min(0, Math.max(room - size, room / 2 - tip));
+  const begin = (room, size, tip) => size <= room ? (room - size) / 2 : clamp(room / 2 - tip, room - size, 0);
   const px = shownAt.x * w, py = shownAt.y * h;
   const x = begin(width, w, px), y = top + begin(height, h, py);
   canvas.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
@@ -1481,8 +1480,7 @@ function connect(retrying = false) {
   leaving = false;
   pointer.reset(settings.cursor.value === 'yes');
   const ws = socket = openSocket();
-  // A decoder that gave up on what the host can leave out is asked again without it; one that gave up on
-  // plain H.264 has nothing left to ask for.
+  // Retry HEVC failures with H.264, the last available codec.
   let undecoded = false;
   const video = videoPlayer(onHevc => {
     if (onHevc) decodesHevc = Promise.resolve(false);
@@ -1491,15 +1489,12 @@ function connect(retrying = false) {
   }), sound = soundPlayer();
   let live = false, refused = false;
   greeted = false;
-  let bytes = 0, received = 0, roundTrip = 0;  // `received` counts all that arrived
+  let bytes = 0, received = 0, roundTrip = 0, quietest = Infinity;
   let host = { encode: 0, send: 0, kbps: 0, heldBack: false };  // what the host reports once a second
-  // Video comes over the WebSocket until the host is reached over UDP, and from then on as datagrams. When it
-  // changes its way it begins anew, with a piece that says how to decode: `awaited` while that is still to
-  // come on the WebSocket.
+  // After UDP falls back to the WebSocket, wait for a new decoder configuration.
   let byUdp = false, awaited = false;
   const joiner = pieceJoiner(piece => { byUdp = true; show(piece); }, () => path?.say(...joiner.status()));
-  // A hidden page is let run so seldom that its word would be stale: it says nothing, and the host goes back
-  // to the WebSocket until it is seen again.
+  // Hidden tabs throttle timers. Suppress stale feedback so the host can fall back to TCP.
   const status = setInterval(() => document.hidden || path?.say(...joiner.status()), STATUS);
   // Sound over UDP: a datagram is 8, the packet's number (4 bytes), its length (2), the packet, and the packet
   // before it once more, which is played first where its own datagram got lost.
@@ -1529,9 +1524,7 @@ function connect(retrying = false) {
     video.feed(piece);
   }
 
-  // The host sends each ping back ahead of any waiting video, so the time it took is close to the network's
-  // round trip. A ping also tells the host the last round trip and how much has arrived, which it sets the
-  // bitrate by; a hidden page is served late and says neither.
+  // Report RTT and received bytes for rate control while the tab is visible.
   let pixelRatio = devicePixelRatio;
   const ping = setInterval(() => {
     // Moving to another monitor can change pixel density without a window resize event.
@@ -1566,12 +1559,13 @@ function connect(retrying = false) {
     ended(reason) { ended = `The host does not show its screen: ${reason}`; showProblems(); },
     ping(sent) {
       roundTrip = performance.now() - sent;
-      dragWait = Math.min(MAX_DRAG_WAIT, Math.max(DRAG_WAIT, DRAG_TRIPS * roundTrip));
-      pacing.quietest = Math.min(pacing.quietest, roundTrip);
-      const late = roundTrip > pacing.quietest + UPLOAD_DELAY;
-      if (!late) pacing.rate *= 1.25;
-      else if (pacing.late) pacing.rate = Math.max(UPLOAD_LEAST, pacing.rate * UPLOAD_CUT);
-      pacing.late = late;
+      dragWait = clamp(DRAG_TRIPS * roundTrip, DRAG_WAIT, MAX_DRAG_WAIT);
+      quietest = Math.min(quietest, roundTrip);
+      if (!transfer || transfer.down) return;
+      const late = roundTrip > quietest + UPLOAD_DELAY;
+      if (!late) transfer.rate *= UPLOAD_GAIN;
+      else if (transfer.late) transfer.rate = Math.max(UPLOAD_LEAST, transfer.rate * UPLOAD_CUT);
+      transfer.late = late;
     },
     stats(encode, send, kbps, heldBack) { host = { encode, send, kbps, heldBack }; },
     // Files copied on the host, which may be downloaded; the header of one coming down; one saved on the host
@@ -1718,7 +1712,8 @@ const KEYS = { MetaLeft: 125, MetaRight: 126, ContextMenu: 127 };
 
 const held = new Set();  // keys and buttons that are down on the remote side
 function key(code, down) {
-  down ? held.add(code) : held.delete(code);
+  if (down) held.add(code);
+  else held.delete(code);
   if (BUTTONS.includes(code)) {
     if (TOUCH && down) {
       if (touch) touch.button = true;
@@ -1756,7 +1751,7 @@ function mousePosition(event) {
   // The picture is letterboxed inside the canvas element; map to its visible area, normalised to 0..65535.
   const scale = pictureScale(canvas.clientWidth, canvas.clientHeight);
   const normalise = (position, client, size) =>
-    Math.round(Math.min(1, Math.max(0, (position - (client - size * scale) / 2) / (size * scale))) * POINTER_RANGE);
+    Math.round(clamp((position - (client - size * scale) / 2) / (size * scale), 0, 1) * POINTER_RANGE);
   const [x, y] = [normalise(event.clientX, canvas.clientWidth, canvas.width), normalise(event.clientY, canvas.clientHeight, canvas.height)];
   moveTo(x, y);
 }
@@ -1882,13 +1877,13 @@ function fingerMove(event) {
     const dx = now.x - was.x, dy = now.y - was.y;
     touch.strayed += Math.hypot(dx, dy);
     if (!viewport || (!dx && !dy) || (!buttonHeld() && touch.strayed < SLOP)) return;
-    const move = (start, delta, size) => Math.min(1, Math.max(0, start + delta * SPEED / size));
+    const move = (start, delta, size) => clamp(start + delta * SPEED / size, 0, 1);
     aim = { x: move(aim.x, dx, viewport.w), y: move(aim.y, dy, viewport.h) };
     touchPosition();
   } else if (fingers.size === 2) {
     const two = apart(), from = touch.two, spread = two.distance / from.distance;
     if (!touch.onPad) {
-      zoom = Math.min(Math.max(zoom * spread, 1), MOST_ZOOM);
+      zoom = clamp(zoom * spread, 1, MOST_ZOOM);
       place();
       touch.two = two;
       return;
@@ -2008,7 +2003,8 @@ typing.onkeydown = event => {
 function showKeys(open) {
   document.body.classList.toggle('keys', open);
   $('keys').ariaPressed = String(open);
-  open ? typing.focus({ preventScroll: true }) : typing.blur();
+  if (open) typing.focus({ preventScroll: true });
+  else typing.blur();
   place();
 }
 $('keys').onclick = () => showKeys(!document.body.classList.contains('keys'));

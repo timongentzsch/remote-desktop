@@ -15,11 +15,11 @@ use crate::outbox::{Next, Outbox};
 use crate::platform::clip::{self, Clip};
 use crate::platform::virtual_screen::VirtualScreen;
 use crate::platform::{self, Input, clipboard};
-use crate::quic::Link;
+use crate::quic::{Endpoint, Link};
 use crate::rate::{self, Controller, Reading};
 use crate::server::Host;
 use crate::tls::Connection;
-use crate::{screen, typing, ws};
+use crate::{hex, screen, typing, ws};
 
 mod datagrams;
 mod files;
@@ -138,16 +138,15 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
     if let Some((version, automatic)) = &*host.newer.lock().unwrap() {
         outbox.push_json(&json!(["update", version, automatic]));
     }
-    // Where the host has a UDP side, the client is told how to open its end of a link.
-    let link = host.udp.get().map(|udp| udp.link());
-    let way_by_udp = || {
-        let (udp, link) = (host.udp.get()?, link.as_ref()?);
-        let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-        Some(ws::json(&json!(["udp", udp.port, hex(&udp.fingerprint()), hex(&link.token)])))
+    let endpoint = host.udp.get();
+    let link = endpoint.map(Endpoint::link);
+    // Re-read the fingerprint on each request. The certificate can rotate during a session.
+    let announce_udp = || {
+        if let Some((udp, link)) = endpoint.zip(link.as_ref()) {
+            outbox.push_json(&json!(["udp", udp.port, hex(&udp.fingerprint()), hex(&link.token)]));
+        }
     };
-    if let Some(message) = way_by_udp() {
-        outbox.push_control(message);
-    }
+    announce_udp();
     let shared =
         Arc::new(Shared { patience: login.patience.into(), screens: host.screens.clone(), ..Shared::default() });
     let told = Arc::new(FromClient {
@@ -340,13 +339,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
                     tell_scale(&outbox, made);
                 }
             }
-            // The page asks again how to reach the UDP side when it could not: the certificate there is renewed
-            // every day, and the fingerprint it was told may be yesterday's.
-            Some("udp") => {
-                if let Some(message) = way_by_udp() {
-                    outbox.push_control(message);
-                }
-            }
+            Some("udp") => announce_udp(),
             // Text, or the header of an image whose pieces follow.
             Some("clipboard") => match (&inbox, parts.get(1)) {
                 (Some(inbox), Some(Value::String(text))) => inbox.put(Clip::Text(text.clone())),
@@ -521,15 +514,14 @@ fn send(
             controller = Controller::new(now, ceiling, sent);
         }
         if let Some(udp) = &mut udp {
-            let need = udp.needs(now, round_trip.unwrap_or_default());
-            shared.confirmed.store(udp.confirmed().map_or(0, |frame| frame + 1), Ordering::Relaxed);
-            if need.is_some() {
+            let (confirmed, need) = udp.feedback(now, round_trip.unwrap_or_default());
+            shared.confirmed.store(confirmed.map_or(0, |frame| frame + 1), Ordering::Relaxed);
+            if let Some(need) = need {
                 controller.recovering(&reading);
-            }
-            match need {
-                Some(Need::Keyframe) => shared.fresh.store(true, Ordering::Relaxed),
-                Some(Need::Recover) => shared.recover.store(true, Ordering::Release),
-                None => {}
+                match need {
+                    Need::Keyframe => shared.fresh.store(true, Ordering::Relaxed),
+                    Need::Recover => shared.recover.store(true, Ordering::Release),
+                }
             }
         }
         let verdict = controller.step(&reading);

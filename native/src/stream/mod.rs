@@ -131,10 +131,10 @@ const RECOVERY_GAIN: f64 = 1.5;
 /// The next height for a moving picture. Step down when most frames are poor at a settled bitrate,
 /// and up after a rest when they are fine.
 fn next_height(height: Option<usize>, screen_height: usize, poor: bool, fine: bool, rested: bool) -> Option<usize> {
-    let steps = HEIGHTS.into_iter().filter(|&step| step < screen_height);
+    let mut steps = HEIGHTS.into_iter().filter(|&step| step < screen_height);
     let now = height.unwrap_or(screen_height);
     if poor {
-        steps.clone().find(|&step| step < now).or(height)
+        steps.find(|&step| step < now).or(height)
     } else if fine && rested && height.is_some() {
         steps.rev().find(|&step| step > now)
     } else {
@@ -151,7 +151,7 @@ fn next_chroma(full: bool, average: Duration, budget: Duration, mostly_coarse: b
     }
 }
 
-/// What the new frames since the encoder's effort was last looked at added up to.
+/// Frame costs and quality since the last adaptation.
 #[derive(Default)]
 struct Weighed {
     frames: u32,
@@ -351,8 +351,7 @@ impl Stream {
         let size = (encoder.width, if self.stacked { encoder.height / 2 } else { encoder.height });
         let stacked = self.stacked.then_some(&mut self.colour);
         convert::bgrx_to_yuv(source, stride, size, encoder.planes(), stacked, self.red_first);
-        self.touch_move = movement;
-        self.encode_picture(started);
+        self.encode_picture(started, movement);
     }
 
     /// Whether an encoder is open for a screen of `width` x `height`, opening one where none is or another is
@@ -367,10 +366,7 @@ impl Stream {
         true
     }
 
-    /// A buffer on the GPU for a screen of `width` x `height` to be copied into, where the encoder takes its
-    /// pictures that way, and which encoder it belongs to (see `gpu_picture`). None where it does not, or where
-    /// the pictures carry full colour detail, which is packed in memory: the capture then hands over pictures in
-    /// memory (`picture`).
+    /// Offer a GPU buffer and its encoder generation. Snapshots and stacked colour require CPU pixels.
     #[cfg(target_os = "linux")]
     pub fn gpu_buffer(&mut self, width: usize, height: usize) -> Option<(encode::GpuBuffer, u64)> {
         if self.shared.snapshot.is_some() || !self.ready(width, height) || self.stacked {
@@ -380,21 +376,19 @@ impl Stream {
         Some((buffer, self.opened))
     }
 
-    /// Encodes the new picture of the screen in the buffer on the GPU of encoder `opened`, made at its size
-    /// there. False, with nothing encoded, where that encoder is gone or another size is due: the capture
-    /// then asks for a new buffer.
+    /// Return false if capture must request a fresh buffer after a resize or encoder change.
     #[cfg(target_os = "linux")]
-    pub fn gpu_picture(&mut self, opened: u64) -> bool {
+    pub fn gpu_picture(&mut self, opened: u64, movement: u32) -> bool {
         let started = Instant::now();
         if opened != self.opened || self.reopen || !self.encoder.as_mut().is_some_and(Encoder::take_gpu_picture) {
             return false;
         }
-        self.touch_move = self.shared.movement();
-        self.encode_picture(started);
+        self.encode_picture(started, movement);
         true
     }
 
-    fn encode_picture(&mut self, started: Instant) {
+    fn encode_picture(&mut self, started: Instant, movement: u32) {
+        self.touch_move = movement;
         let gap = self.last_picture.replace(started).map(|previous| started - previous);
         self.refine_anew();
         if let Some((took, coarse, poor, bytes)) = self.encode(started, Frame::New) {
@@ -434,13 +428,8 @@ impl Stream {
         let cost = average.max(decode);
         if self.settings.auto_chroma {
             let full = self.settings.full_chroma;
-            let wanted = next_chroma(
-                full,
-                cost,
-                budget,
-                mostly_coarse,
-                !climbing && self.settings.height.is_none() && self.chroma_rest.over(now),
-            );
+            let rested = !climbing && self.settings.height.is_none() && self.chroma_rest.over(now);
+            let wanted = next_chroma(full, cost, budget, mostly_coarse, rested);
             if wanted != full {
                 if full {
                     self.chroma_rest.begin(now);
@@ -478,7 +467,7 @@ impl Stream {
         let previous = step(height).map(|i| &self.sizes[i]);
         let rested = affordable
             && previous.is_some_and(|(rest, failed)| rest.over(now) || rate as f64 >= *failed as f64 * RECOVERY_GAIN);
-        let native = self.display_height();
+        let (_, native) = self.fit_display(self.screen);
         let wanted = back.or_else(|| next_height(height, native, poor, !coarse, rested));
         if wanted == height {
             // Sustained motion at a reduced size can look fine while using very few bits.
@@ -547,11 +536,13 @@ impl Stream {
         false
     }
 
-    /// Apply the browser display cap before choosing steps, so each step changes the picture.
-    fn display_height(&self) -> usize {
-        let (width, height) = self.screen;
-        let longest = width.max(height);
-        self.settings.longest.filter(|&limit| limit < longest).map_or(height, |limit| height * limit / longest)
+    /// Apply the same browser display cap to actual frames and candidate sizes.
+    fn fit_display(&self, (width, height): (usize, usize)) -> (usize, usize) {
+        let longer = width.max(height);
+        match self.settings.longest {
+            Some(limit) if limit < longer => (width * limit / longer, height * limit / longer),
+            _ => (width, height),
+        }
     }
 
     /// Opens the encoder for a screen of this size and sends the stream's header and decoder configuration.
@@ -571,11 +562,7 @@ impl Stream {
             Some(most) if height > most => (width * most / height, most),
             _ => (width, height),
         };
-        let longer = width.max(height);
-        let (width, height) = match self.settings.longest {
-            Some(most) if longer > most => (width * most / longer, height * most / longer),
-            _ => (width, height),
-        };
+        let (width, height) = self.fit_display((width, height));
         let shrinking = (width, height) != self.screen;
         // 4:2:0 needs even dimensions; an odd last row or column is dropped.
         let (width, height) = (width & !1, height & !1);

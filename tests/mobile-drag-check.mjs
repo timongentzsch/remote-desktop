@@ -1,5 +1,5 @@
 // Run against the motion-window fixture on a disposable desktop. See tests/README.md.
-import { cadence, percentile, sleep, withPhone } from './browser.mjs';
+import { cadence, percentiles, sleep, withPhone } from './browser.mjs';
 
 const [address, duration = '7'] = process.argv.slice(2);
 const seconds = Number(duration);
@@ -13,12 +13,9 @@ const { times, start, released, ...result } = await withPhone(address, async ({ 
   return evaluate(`(${measure.toString()})(${seconds})`);
 });
 const { gaps, heldPct } = cadence(times, start, released);
-result.gapMs = gaps;
 result.heldPct = heldPct;
-for (const name of ['gapMs', 'moveToRefreshMs', 'driftPx']) {
-  const sorted = result[name].sort((a, b) => a - b);
-  result[name] = [.5, .95, 1].map(q => sorted.length ? +percentile(sorted, q).toFixed(1) : null);
-}
+result.gapMs = gaps;
+for (const name of ['gapMs', 'moveToRefreshMs', 'driftPx']) result[name] = percentiles(result[name], [.5, .95, 1]);
 console.log(JSON.stringify(result));
 if (result.updates < 4 || !result.matches || result.changedColour || result.pending || result.dropErrorPx == null) throw Error('Drag did not complete');
 

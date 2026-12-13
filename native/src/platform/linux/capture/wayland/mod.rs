@@ -237,9 +237,9 @@ impl Capture {
     /// The compositor has copied the screen into the buffer, with the rows from the bottom up if `upside_down`.
     fn frame_ready(&mut self, upside_down: bool) {
         let Some(pixels) = &mut self.pixels else { return };
+        let movement = self.stream.shared.movement();
         match &mut pixels.store {
             Store::Memory(memory) => {
-                let movement = self.stream.shared.movement();
                 if upside_down {
                     flip(memory.bytes(), pixels.stride, pixels.height);
                 }
@@ -247,7 +247,7 @@ impl Capture {
             }
             // A buffer of an encoder that is gone makes way for one of the new encoder's.
             &mut Store::Gpu(opened) => {
-                if !self.stream.gpu_picture(opened) {
+                if !self.stream.gpu_picture(opened, movement) {
                     self.pixels = None;
                 }
             }

@@ -267,7 +267,7 @@ mod tests {
         // A new image replaces only images.
         outbox.push_transfer(1, vec![0], [vec![1]]);
         assert_eq!(outbox.next(Duration::ZERO, true), Next::Send(vec![0]));
-        assert_eq!(outbox.next(Duration::ZERO, true), Next::Send(piece.clone()));
+        assert_eq!(outbox.next(Duration::ZERO, true), Next::Send(piece));
         assert!(third.join().unwrap());
         outbox.drop_transfer(2);
         assert_eq!(outbox.next(Duration::ZERO, true), Next::Send(vec![1]));

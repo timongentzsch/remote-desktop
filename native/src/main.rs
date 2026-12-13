@@ -46,6 +46,16 @@ remote-desktop password        set the password for others on the tailnet (Enter
 remote-desktop certificate     take Tailscale's certificate again, for a changed machine or tailnet name
 remote-desktop uninstall       remove what install set up";
 
+/// Wire fingerprints, UDP tokens and update hashes all use lowercase hexadecimal.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(text, "{byte:02x}").unwrap();
+    }
+    text
+}
+
 fn fail(message: &str) -> ! {
     warn!("{message}");
     std::process::exit(1)

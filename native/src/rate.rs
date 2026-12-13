@@ -76,6 +76,13 @@ pub fn start(ceiling: u32) -> u32 {
 /// How many bytes the client said had arrived, and when it said so.
 pub type Mark = (Instant, u64);
 
+/// Keep one anchor at or before the window boundary, plus all newer samples.
+pub fn trim_history(history: &mut VecDeque<Mark>, now: Instant, span: Duration) {
+    while history.get(1).is_some_and(|&(at, _)| now.saturating_duration_since(at) >= span) {
+        history.pop_front();
+    }
+}
+
 pub struct Reading {
     pub now: Instant,
     pub written: u64,
@@ -260,10 +267,7 @@ impl Controller {
         if reading.lost.is_some()
             && let Some(mark) = reading.received
         {
-            let recent = |at| mark.0.saturating_duration_since(at) < DELIVERY_SPAN;
-            while self.deliveries.get(1).is_some_and(|&(at, _)| !recent(at)) {
-                self.deliveries.pop_front();
-            }
+            trim_history(&mut self.deliveries, mark.0, DELIVERY_SPAN);
             if self.deliveries.back().is_none_or(|&(at, _)| mark.0.saturating_duration_since(at) >= DELIVERY_INTERVAL) {
                 self.deliveries.push_back(mark);
             }
@@ -294,18 +298,18 @@ impl Controller {
             }
         };
         let below = self.kbps < reading.ceiling;
+        let probing = self.probe.is_some();
         Verdict {
             kbps: self.kbps,
             padding,
-            probing: self.probe.is_some(),
+            probing,
             surplus: self
                 .probe
                 .as_ref()
                 .map_or(0.0, |probe| probe.kbps as f64 / self.kbps as f64 - 1.0)
                 .clamp(0.0, 1.0),
             held_back: self.limited && below,
-            climbing: self.probe.is_some()
-                || (below && !self.limited && self.raised.is_none() && reading.now < self.resting_until),
+            climbing: probing || (below && !self.limited && self.raised.is_none() && reading.now < self.resting_until),
         }
     }
 

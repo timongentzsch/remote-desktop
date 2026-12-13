@@ -1,6 +1,6 @@
 // Run against a desktop displaying the motion-window fixture. Measures actual changes to the scrolling page and
 // dragged window sampled on browser refreshes, and click-to-colour response on the same browser clock.
-import { cadence, percentile, sleep, withPage } from './browser.mjs';
+import { cadence, percentiles, sleep, withPage } from './browser.mjs';
 
 const [address, seconds = '8'] = process.argv.slice(2);
 const duration = Number(seconds), idle = Number(process.env.IDLE_SECONDS ?? 0);
@@ -18,18 +18,14 @@ const result = await withPage(address, async ({ connect, evaluate, wait }) => {
   return evaluate(`(${measure.toString()})(${duration}, ${idle}, ${dragDelay})`);
 });
 
-function at(values, share) {
-  const sorted = values.filter(value => value !== null).sort((a,b) => a-b);
-  return sorted.length ? +percentile(sorted, share).toFixed(1) : null;
-}
 for (const phase of [result.scroll, result.drag]) {
   const { gaps, over50, heldPct } = cadence(phase.changes, 0, phase.elapsed);
-  phase.updates = phase.changes.length;
+  const [p50, p95, p99, worst] = percentiles(gaps, [.5, .95, .99, 1]);
+  Object.assign(phase, { updates: phase.changes.length, p50, p95, p99, worst, over50, heldPct });
   delete phase.changes;
-  Object.assign(phase, {p50: at(gaps,.5), p95: at(gaps,.95), p99: at(gaps,.99),
-                        worst: at(gaps,1), over50, heldPct});
 }
-console.log(JSON.stringify({...result, clickP50: at(result.click,.5), clickP95: at(result.click,.95)}));
+const [clickP50, clickP95] = percentiles(result.click, [.5, .95]);
+console.log(JSON.stringify({ ...result, clickP50, clickP95 }));
 if (dragDelay && !result.picture.includes('UDP')) throw Error('Delayed drag needs a working UDP path');
 if (result.scroll.updates < 4 || result.drag.updates < 4 || result.click.some(delay => delay === null))
   throw Error('Fixture did not respond to the actions');

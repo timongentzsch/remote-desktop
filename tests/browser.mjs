@@ -12,6 +12,12 @@ export { sleep };
 // The value at a share (0 to 1) of the way through sorted values.
 export const percentile = (sorted, share) => sorted[Math.min(sorted.length - 1, Math.floor(share * sorted.length))];
 
+// Sort once per measurement. Keep missed clicks as null when no response arrived.
+export function percentiles(values, shares) {
+  const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
+  return shares.map(share => sorted.length ? +percentile(sorted, share).toFixed(1) : null);
+}
+
 // Include the quiet edges of continuous motion. Count only the portion of each hold beyond 50 ms.
 export function cadence(times, start, end) {
   const budget = 50;

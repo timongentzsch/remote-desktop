@@ -103,8 +103,7 @@ fn upgrades(installed: &str, offered: &str) -> bool {
 
 /// Whether `list` names `program` as the binary called `name`.
 fn listed(list: &str, name: &str, program: &[u8]) -> bool {
-    let hash: String =
-        digest::digest(&digest::SHA256, program).as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
+    let hash = crate::hex(digest::digest(&digest::SHA256, program).as_ref());
     list.lines().any(|line| line.split_once("  ") == Some((&hash, name)))
 }
 

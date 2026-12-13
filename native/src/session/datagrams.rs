@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::capture::Frame;
 use crate::fec;
 use crate::quic::{self, Link};
-use crate::stream;
+use crate::{rate, stream};
 
 /// Budget for occasional bursts even on a clean link.
 const LEAST_LOSS: f64 = 0.01;
@@ -36,7 +36,7 @@ const MOST_CARRIED: usize = 512;
 pub(super) enum Need {
     /// A frame to begin with,
     Keyframe,
-    /// or one that goes on from the latest frame it has (`Datagrams::confirmed`).
+    /// or one that goes on from the latest frame it has.
     Recover,
 }
 
@@ -98,7 +98,7 @@ pub(super) struct Datagrams<'a> {
     status: (u32, u32),
     since: Instant,
     /// How much the link had been given in all at moments in the last round trip or so.
-    given: VecDeque<(Instant, u64)>,
+    given: VecDeque<rate::Mark>,
 }
 
 impl<'a> Datagrams<'a> {
@@ -228,13 +228,10 @@ impl<'a> Datagrams<'a> {
         // Of the moments noted, the latest that is long enough ago says what should be done with by now.
         // A growing queue also increases measured jitter. Do not let it extend its own deadline indefinitely.
         let slack = patience.max((SWINGS * fared.swing).min(STUCK));
-        let long_ago = |at: Instant| now.duration_since(at) >= fared.shortest + slack;
-        while self.given.get(1).is_some_and(|&(at, _)| long_ago(at)) {
-            self.given.pop_front();
-        }
-        let done =
-            self.written.saturating_sub(fared.under_way) + crate::rate::bytes_per_second(kbps) * STRAGGLERS / 1000;
-        self.given.front().is_none_or(|&(at, given)| !long_ago(at) || done >= given)
+        let deadline = fared.shortest + slack;
+        rate::trim_history(&mut self.given, now, deadline);
+        let done = self.written.saturating_sub(fared.under_way) + rate::bytes_per_second(kbps) * STRAGGLERS / 1000;
+        self.given.front().is_none_or(|&(at, given)| now.duration_since(at) < deadline || done >= given)
             || self.given.back().is_some_and(|&(at, _)| {
                 // Lost tails can stay in flight for several RTTs. Allow one new frame to elicit
                 // an acknowledgement after both sending and delivery have fallen silent.
@@ -248,34 +245,29 @@ impl<'a> Datagrams<'a> {
         missing != quic::NOTHING || (self.pieces > 0 && used != self.pieces - 1)
     }
 
-    /// Detect explicit gaps and silent tail loss. Escalate a failed recovery to a keyframe.
-    pub(super) fn needs(&mut self, now: Instant, round_trip: Duration) -> Option<Need> {
-        let status = self.link.status();
-        if status != self.status {
-            (self.status, self.since) = (status, now);
+    /// Resolve one status report into the latest usable frame and any repair it needs.
+    pub(super) fn feedback(&mut self, now: Instant, round_trip: Duration) -> (Option<u64>, Option<Need>) {
+        let (used, missing) = self.link.status();
+        if (used, missing) != self.status {
+            self.status = (used, missing);
+            self.since = now;
         }
-        let gap = status.1 != quic::NOTHING && status.1 >= self.fresh_from;
-        if gap {
+        let confirmed = if used == quic::NOTHING { None } else { self.carried.latest(used) };
+        if missing != quic::NOTHING && missing >= self.fresh_from {
             self.pair_until = now + PAIR_WINDOW;
-            self.loss = self.loss.max((self.loss + BURST_STEP).min(BURST_LIMIT));
-        }
-        let patience = if status.1 == quic::NOTHING { STUCK } else { ASKED };
-        let stuck = self.behind() && now.duration_since(self.since) > patience + round_trip;
-        if !gap && !stuck {
-            return None;
+            self.loss = (self.loss + BURST_STEP).min(BURST_LIMIT);
+        } else {
+            // A lost tail may leave no later packet to reveal the gap.
+            let patience = if missing == quic::NOTHING { STUCK } else { ASKED };
+            if !self.behind() || now.duration_since(self.since) <= patience + round_trip {
+                return (confirmed, None);
+            }
         }
         (self.fresh_from, self.since) = (self.pieces, now);
-        let used = status.0;
-        let need =
-            if self.confirmed().is_none() || self.recovering == Some(used) { Need::Keyframe } else { Need::Recover };
-        self.recovering = (need == Need::Recover).then_some(used);
-        Some(need)
-    }
-
-    /// The latest frame the client has, as far as its last word says.
-    pub(super) fn confirmed(&self) -> Option<u64> {
-        let used = self.status.0;
-        if used == quic::NOTHING { None } else { self.carried.latest(used) }
+        // Escalate to a keyframe if the last repair failed.
+        let recover = confirmed.is_some() && self.recovering != Some(used);
+        self.recovering = recover.then_some(used);
+        (confirmed, Some(if recover { Need::Recover } else { Need::Keyframe }))
     }
 }
 
