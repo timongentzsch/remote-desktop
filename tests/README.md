@@ -112,4 +112,23 @@ LOSS="gemodel 1% 30%" ./loss-test.sh cubic 70 0 20 3
 The first two runs simulate random and burst loss with a 70 ms round trip and 3 ms jitter per direction.
 Compare refresh gaps as well as frame rate. Lateness is relative to the fastest frame in that run.
 The last check blocks UDP temporarily. Look for UDP, then TCP, then UDP with the session still connected.
+To vary both directions, run the same profiles on each build and alternate which runs first.
+
+```sh
+for seed in 811 933; do
+  for link in lan edge jitter upstream cellular burst long; do
+    SEED=$seed ./loss-test.sh cubic "$link" 20
+  done
+done
+```
+
+[Profiles](loss-test.sh) cover a fast LAN, a 20 ms round trip at 35 Mbit/s, jitter, input-path loss,
+a constrained link, clustered drops and long delay. They are synthetic. Seeds differ by direction.
+Use `TCP=1` for fallback, `DETAIL=1` for per-second samples. The numeric form still accepts
+RTT, loss percentage, duration and jitter. `SET` and `TELL` run JavaScript before and after the test.
+
+During continuous motion, `heldPct` counts the portion of each gap beyond 50 ms as a percentage
+of the full run, including startup and final gaps within the measurement window. This diagnostic
+is sensitive to pauses that average FPS can hide. Compare it with input delay and visible updates.
+
 See [quality-test.sh](quality-test.sh) for still-image PSNR and [rate-test.sh](rate-test.sh) for changing bandwidth.

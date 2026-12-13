@@ -1,6 +1,6 @@
 // Run against a desktop displaying the motion-window fixture. Measures actual changes to the scrolling page and
 // dragged window sampled on browser refreshes, and click-to-colour response on the same browser clock.
-import { percentile, sleep, withPage } from './browser.mjs';
+import { cadence, percentile, sleep, withPage } from './browser.mjs';
 
 const [address, seconds = '8'] = process.argv.slice(2);
 const duration = Number(seconds), idle = Number(process.env.IDLE_SECONDS ?? 0);
@@ -23,12 +23,11 @@ function at(values, share) {
   return sorted.length ? +percentile(sorted, share).toFixed(1) : null;
 }
 for (const phase of [result.scroll, result.drag]) {
-  const gaps = phase.changes.map((t, i) => t - (i ? phase.changes[i-1] : 0));
-  gaps.push(phase.elapsed - (phase.changes.at(-1) ?? 0));
+  const { gaps, over50, heldPct } = cadence(phase.changes, 0, phase.elapsed);
   phase.updates = phase.changes.length;
   delete phase.changes;
   Object.assign(phase, {p50: at(gaps,.5), p95: at(gaps,.95), p99: at(gaps,.99),
-                        worst: at(gaps,1), over50: gaps.filter(gap => gap > 50).length});
+                        worst: at(gaps,1), over50, heldPct});
 }
 console.log(JSON.stringify({...result, clickP50: at(result.click,.5), clickP95: at(result.click,.95)}));
 if (dragDelay && !result.picture.includes('UDP')) throw Error('Delayed drag needs a working UDP path');

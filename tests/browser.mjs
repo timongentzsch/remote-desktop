@@ -12,6 +12,15 @@ export { sleep };
 // The value at a share (0 to 1) of the way through sorted values.
 export const percentile = (sorted, share) => sorted[Math.min(sorted.length - 1, Math.floor(share * sorted.length))];
 
+// Include the quiet edges of continuous motion. Count only the portion of each hold beyond 50 ms.
+export function cadence(times, start, end) {
+  const budget = 50;
+  const gaps = [...times, end].map((at, i) => at - (i ? times[i - 1] : start));
+  const holds = gaps.filter(ms => ms > budget);
+  const excess = holds.reduce((sum, ms) => sum + ms - budget, 0);
+  return { gaps, over50: holds.length, heldPct: +(100 * excess / (end - start)).toFixed(2) };
+}
+
 // In the page, for delay-check and pointer-check: two places for the remote pointer, the picture's square around
 // one, how many of two squares' pixels differ, and moving the pointer to a place.
 export const pointerPlaces = `

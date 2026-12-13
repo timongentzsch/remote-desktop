@@ -1,17 +1,20 @@
 // Run against the motion-window fixture on a disposable desktop. See tests/README.md.
-import { percentile, sleep, withPhone } from './browser.mjs';
+import { cadence, percentile, sleep, withPhone } from './browser.mjs';
 
 const [address, duration = '7'] = process.argv.slice(2);
 const seconds = Number(duration);
 if (!address || !(seconds >= 1 && seconds <= 120)) throw Error('Expected an address and 1–120 seconds');
 
-const result = await withPhone(address, async ({ wait, connect, evaluate }) => {
+const { times, start, released, ...result } = await withPhone(address, async ({ wait, connect, evaluate }) => {
   await connect(`settings.cursor.value = 'no'; settings.sound.value = 'off'; settings.chroma.value = REDUCED;
     settings.size.value = 'host'; ${process.env.TCP === '1' ? 'window.WebTransport = undefined;' : ''}`);
   await wait('connected() && canvas.width > 360');
   await sleep(1800);
   return evaluate(`(${measure.toString()})(${seconds})`);
 });
+const { gaps, heldPct } = cadence(times, start, released);
+result.gapMs = gaps;
+result.heldPct = heldPct;
 for (const name of ['gapMs', 'moveToRefreshMs', 'driftPx']) {
   const sorted = result[name].sort((a, b) => a - b);
   result[name] = [.5, .95, 1].map(q => sorted.length ? +percentile(sorted, q).toFixed(1) : null);
@@ -38,8 +41,14 @@ async function measure(seconds) {
   zoom = 3;
   place(); touchPosition();
   await pause(520);
+  // A delayed Home repaint can leave the previous trial's window at the far edge.
+  const resetBy = performance.now() + 3000;
   let last = marker();
-  if (last == null) throw Error('Missing magenta window marker');
+  while (last === null || last >= startX) {
+    if (performance.now() > resetBy) throw Error('Window did not reset beneath the grab point');
+    await pause(50);
+    last = marker();
+  }
   const offset = startX - last, point = $('point'), sent = new WeakMap();
   const error = x => {
     if (!point.getClientRects().length) throw Error('Local pointer is hidden');
@@ -69,8 +78,8 @@ async function measure(seconds) {
   try {
     fingerDown(finger);
     await pause(180);
-    observe();
     start = performance.now();
+    observe();
     for (;;) {
       const progress = Math.min(1, (performance.now() - start) / (seconds * 1000));
       const target = startX + .44 * (1 - Math.abs(2 * (progress * 3 % 1) - 1));
@@ -96,10 +105,7 @@ async function measure(seconds) {
   const [dropErrorPx, targetErrorPx] = drop();
   await pause(2250);
   const [after3sPx, targetAfter3sPx] = drop();
-  // Include freezes at either end of the gesture even when no further marker change arrives.
-  times.unshift(start);
-  if (times.at(-1) < released) times.push(released);
-  return { updates, changedColour, matches: moveToRefreshMs.length, visibleHz: +(updates / seconds).toFixed(1), gapMs: times.slice(1).map((v, i) => v - times[i]),
+  return { times, start, released, updates, changedColour, matches: moveToRefreshMs.length, visibleHz: +(updates / seconds).toFixed(1),
     moveToRefreshMs, driftPx, dropErrorPx, targetErrorPx, after3sPx, targetAfter3sPx,
     pending: drag.size, picture: $('now-picture').textContent };
 }
