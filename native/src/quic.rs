@@ -228,9 +228,8 @@ fn configuration(counters: &Arc<Counters>) -> Result<(Arc<ServerConfig>, [u8; 32
     // Packets stay at the size every path takes. Trying larger ones pays little, and the connection takes
     // lost large packets for a path that drops them, which a link that merely loses packets is not.
     transport.mtu_discovery_config(None);
-    // A packet counts as lost when it is this many round trips late. Nothing is sent again here, so there is
-    // no hurry to know; and on a way whose round trip swings, the usual patience of an eighth more takes
-    // packets for lost that are merely late, which then looks like a link that loses heavily.
+    // Allow reordering, but retire losses promptly. They count against the video
+    // budget until declared lost and can otherwise delay the recovery frame.
     transport.time_threshold(LATE);
     transport.packet_threshold(OVERTAKEN);
     let mut configuration =

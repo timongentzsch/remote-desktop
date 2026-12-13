@@ -20,7 +20,7 @@ const STRAGGLERS: u64 = 30;
 const SWINGS: u32 = 4;
 /// Extra wait beyond one RTT for a lost tail or an unanswered repair request.
 const STUCK: Duration = Duration::from_millis(150);
-const ASKED: Duration = Duration::from_millis(100);
+const ASKED: Duration = Duration::from_millis(50);
 
 /// Per-piece decay of the measured payload and wire sizes.
 const KEPT: f64 = 0.95;
@@ -75,6 +75,7 @@ pub(super) struct Datagrams<'a> {
     paired_repair: bool,
     pair_until: Instant,
     previous: Vec<u8>,
+    configuration: Option<Vec<u8>>,
     /// How many bytes were handed to the link, and the number of the next piece.
     written: u64,
     pub(super) pieces: u32,
@@ -108,6 +109,7 @@ impl<'a> Datagrams<'a> {
             paired_repair,
             pair_until: now,
             previous: Vec::new(),
+            configuration: None,
             written: 0,
             pieces: 0,
             plain: 1.0,
@@ -148,22 +150,30 @@ impl<'a> Datagrams<'a> {
 
     /// Substitute parity for probe padding. Exclude it from the normal repair budget.
     /// Prefix recovery frames with the piece number of their reference.
-    pub(super) fn piece(&mut self, piece: &[u8], frame: Option<Frame>, kbps: u32, surplus: f64) {
+    pub(super) fn piece(&mut self, mut piece: Vec<u8>, frame: Option<Frame>, kbps: u32, surplus: f64) {
+        // UDP starts at a configuration, skipping the file header. Deliver each decoder
+        // reset with its keyframe so a lost picture cannot acknowledge an empty reset.
+        let Some(Frame { id, after }) = frame else {
+            self.configuration = (piece.first() == Some(&crate::ws::VIDEO)).then_some(piece);
+            return;
+        };
         if !self.behind() {
-            self.since = Instant::now(); // from here on the client has something to catch up with
+            self.since = Instant::now();
         }
-        let mut resumed = None;
-        if let Some(Frame { id, after }) = frame {
-            if let Some(after) = after {
-                self.carried.forget_after(after);
-                resumed = self.carried.piece(after).map(|at| [&stream::resume(at)[..], piece].concat());
-            }
-            self.carried.note(self.pieces, id);
+        let standalone = self.configuration.is_some() || after.is_some();
+        let prefix = if let Some(after) = after {
+            self.carried.forget_after(after);
+            self.carried.piece(after).map(stream::resume)
+        } else {
+            self.configuration.take()
+        };
+        if let Some(mut prefix) = prefix {
+            prefix.extend_from_slice(&piece);
+            piece = prefix;
         }
-        let piece = resumed.as_deref().unwrap_or(piece);
-        let mut datagrams = fec::cut(self.pieces, piece, self.link.room(), self.loss.max(LEAST_LOSS), surplus);
-        // Configuration, recovery and a change of path must always stand alone.
-        if self.paired_repair && Instant::now() < self.pair_until && matches!(frame, Some(Frame { after: None, .. })) {
+        self.carried.note(self.pieces, id);
+        let mut datagrams = fec::cut(self.pieces, &piece, self.link.room(), self.loss.max(LEAST_LOSS), surplus);
+        if !standalone && self.paired_repair && Instant::now() < self.pair_until {
             fec::pair(&mut self.previous, &mut datagrams);
         } else {
             self.previous.clear();
@@ -202,7 +212,7 @@ impl<'a> Datagrams<'a> {
             // Another connection may have taken the link, whose counts begin anew.
             let (more_sent, more_lost) = (fared.sent.saturating_sub(sent), fared.lost.saturating_sub(lost));
             let lately = more_lost as f64 / (more_sent as f64).max(1.0);
-            (self.loss, self.lately) = (lately.max(LOSS_KEPT * self.loss), lately);
+            (self.loss, self.lately) = (lately.min(BURST_LIMIT).max(LOSS_KEPT * self.loss), lately);
             self.counted = (now, fared.sent, fared.lost);
         }
         Some((self.written, fared))
@@ -225,6 +235,11 @@ impl<'a> Datagrams<'a> {
         let done =
             self.written.saturating_sub(fared.under_way) + crate::rate::bytes_per_second(kbps) * STRAGGLERS / 1000;
         self.given.front().is_none_or(|&(at, given)| !long_ago(at) || done >= given)
+            || self.given.back().is_some_and(|&(at, _)| {
+                // Lost tails can stay in flight for several RTTs. Allow one new frame to elicit
+                // an acknowledgement after both sending and delivery have fallen silent.
+                now.duration_since(at.max(fared.arrived.0)) >= fared.round_trip.max(ASKED)
+            })
     }
 
     /// Whether the client has not got all that was sent.

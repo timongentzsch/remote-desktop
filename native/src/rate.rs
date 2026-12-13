@@ -1,6 +1,7 @@
 //! Adapt bitrate to measured delivery. Probe with padding only when motion or quality demands it.
 //! Use browser feedback for TCP (a proxy may acknowledge early) and QUIC acknowledgements for UDP.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// Bytes per second at one kilobit per second.
@@ -52,6 +53,9 @@ const SETTLING: Duration = Duration::from_millis(1500);
 const REPORT: Duration = Duration::from_millis(100);
 const SHORTEST_MEASURE: Duration = Duration::from_millis(150);
 const STALE: Duration = Duration::from_millis(500);
+/// Check the most recent two delivery samples for a sudden drop on a busy UDP path.
+const DELIVERY_INTERVAL: Duration = Duration::from_millis(40);
+const DELIVERY_SPAN: Duration = DELIVERY_INTERVAL.saturating_mul(2);
 /// Extra bytes allowed in flight beyond the round trip and report interval.
 const UNDER_WAY: u64 = 32 * 1024;
 
@@ -115,6 +119,8 @@ pub struct Controller {
     /// Probe multiplier requested by the last window.
     growth: Option<f64>,
     window: Window,
+    /// Short delivery history independent of the longer demand and probe windows.
+    deliveries: VecDeque<Mark>,
     probe: Option<Probe>,
     resting_until: Instant,
     settled_at: Instant,
@@ -202,8 +208,11 @@ fn rose(now: Option<Duration>, before: Option<Duration>, limit: Duration) -> boo
 
 /// The rate in kbit/s at which bytes arrived between two marks, if they are far enough apart to tell.
 fn carried(from: Option<Mark>, to: Option<Mark>) -> Option<f64> {
-    let ((began, before), (ended, after)) = (from?, to?);
-    let time = ended.checked_duration_since(began).filter(|time| *time >= SHORTEST_MEASURE)?;
+    delivered(from?, to?, SHORTEST_MEASURE)
+}
+
+fn delivered((began, before): Mark, (ended, after): Mark, minimum: Duration) -> Option<f64> {
+    let time = ended.checked_duration_since(began).filter(|time| *time >= minimum)?;
     Some(kbps(after.saturating_sub(before), time))
 }
 
@@ -216,6 +225,7 @@ impl Controller {
             limited: false,
             growth: None,
             window: Window::new(now, written, None),
+            deliveries: VecDeque::new(),
             probe: None,
             resting_until: now + FIRST_REST,
             settled_at: now,
@@ -247,6 +257,17 @@ impl Controller {
             self.kbps = self.kbps.min(DISTANT_START);
         }
         self.fastest.note(reading.now, reading.round_trip);
+        if reading.lost.is_some()
+            && let Some(mark) = reading.received
+        {
+            let recent = |at| mark.0.saturating_duration_since(at) < DELIVERY_SPAN;
+            while self.deliveries.get(1).is_some_and(|&(at, _)| !recent(at)) {
+                self.deliveries.pop_front();
+            }
+            if self.deliveries.back().is_none_or(|&(at, _)| mark.0.saturating_duration_since(at) >= DELIVERY_INTERVAL) {
+                self.deliveries.push_back(mark);
+            }
+        }
         if !reading.held_up.is_zero() && self.window.held_up.is_zero() {
             // Frames begin to wait: what the link takes is told from here on, not from a still screen before.
             self.window = Window::from(reading);
@@ -302,10 +323,10 @@ impl Controller {
             return;
         }
         let lasted = reading.now.duration_since(self.window.since);
-        if lasted < SHORTEST_MEASURE {
+        if lasted < DELIVERY_SPAN {
             return;
         }
-        let arrived = carried(self.window.arrived, reading.received);
+        let mut arrived = carried(self.window.arrived, reading.received);
         let written = kbps(reading.written.saturating_sub(self.window.written), lasted);
         // Once the writer is blocked its send rate can fall to zero. Use the target
         // as demand in that case, still requiring a growing queue and a delivery sample.
@@ -317,19 +338,36 @@ impl Controller {
                 && rose(reading.round_trip, self.fastest.get(), limit)
         };
         let building = queued(QUEUE_WARNING);
+        let busy = written >= USED * self.kbps as f64;
+        // A sudden bottleneck can hide behind a fast first half of the window. Only trust a
+        // shorter sample under load with a growing queue, never an acknowledgement drought.
+        if building
+            && demand >= USED * self.kbps as f64
+            && let (Some(&from), Some(to)) = (self.deliveries.front(), reading.received)
+            && reading.now.saturating_duration_since(to.0) < DELIVERY_SPAN
+            && to.0.saturating_duration_since(from.0) < SHORTEST_MEASURE
+            && let Some(rate) = delivered(from, to, DELIVERY_SPAN)
+            && rate >= LOWEST as f64
+            && rate < demand / 2.0
+        {
+            arrived = Some(rate);
+        }
         let collapse = building && arrived.is_some_and(|rate| rate < demand / 2.0);
         if !collapse {
             if lasted < SHORTEST_WINDOW {
                 return;
             }
-            if settling {
+            // Do not let an insufficient first cut overrun a still busy queue for the
+            // entire settling interval. Ignore old losses and sparse or stalled ACKs.
+            if settling
+                && !(building && busy && arrived.is_some_and(|rate| rate >= LOWEST as f64 && rate < demand * SHARE))
+            {
                 self.window = Window::from(reading);
                 return;
             }
         }
         // A shared link can keep delivering almost the entire stream while the queue grows.
         // At low utilization require a larger deficit so a single frame cannot trigger a cut.
-        let busy = written >= USED * self.kbps as f64;
         let contested = busy && building && arrived.is_some_and(|rate| rate < written);
         let congested = collapse
             || contested
@@ -372,6 +410,12 @@ impl Controller {
         // A confirmed collapse below even the pre-probe rate cannot be explained by
         // a doubling probe alone. Retain the previous capacity for a stepped retry.
         let collapsed = reading.lost.is_some() && (backed_up || congested) && self.kbps < was / 2;
+        if collapsed {
+            // An unsuccessful probe at the old rate says little about this much lower one.
+            // Restart the backoff here. Further failed probes still double the delay.
+            self.resting_until = reading.now;
+            self.patience = RETRY;
+        }
         let blamed_on_raise = !collapsed && self.raised.is_some_and(|at| reading.now.duration_since(at) < TRIAL);
         // Remember the last sustainable rate across cuts, except for a raise the link rejected.
         if !blamed_on_raise {
@@ -587,6 +631,24 @@ mod tests {
             if !is_udp {
                 assert_eq!(c.window.since, at, "TCP drops even a short sample while settling");
             }
+        }
+    }
+
+    #[test]
+    fn recent_delivery_detects_a_drop_hidden_by_earlier_fast_frames() {
+        let start = Instant::now();
+        for (rtt, expected) in [(ROUND_TRIP, START), (ROUND_TRIP + QUEUE_LIMIT, 850)] {
+            let mut c = measured(start);
+            c.rest(start, REST, true);
+            for i in 1..=10 {
+                let bytes = i * 20_000;
+                c.step(&Reading { written: bytes, ..udp(start + DELIVERY_INTERVAL * i as u32, bytes) });
+            }
+            let now = start + DELIVERY_INTERVAL * 12;
+            let v = c.step(&Reading { round_trip: Some(rtt), written: 240_000, ..udp(now, 210_000) });
+            assert_eq!(v.kbps, expected);
+            assert_eq!(c.resting_until, if expected < START { now + RETRY } else { start + REST });
+            assert!(c.deliveries.len() <= 3);
         }
     }
 

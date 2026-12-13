@@ -83,9 +83,22 @@ fn genuine(key: &[u8], list: &[u8], signed: &[u8]) -> Result<(), String> {
         .map_err(|_| "the release's list of binaries is not signed by this program's publisher".into())
 }
 
-/// A version as numbers, which compare as versions do.
-fn numbers(version: &str) -> Vec<u32> {
-    version.split('.').map(|part| part.parse().unwrap_or(0)).collect()
+/// Only stable releases are update targets. A candidate can upgrade to its matching stable release.
+fn upgrades(installed: &str, offered: &str) -> bool {
+    fn numbers(version: &str) -> Option<[u32; 3]> {
+        let mut parts = version.split('.');
+        let mut result = [0; 3];
+        for number in &mut result {
+            let part = parts.next()?;
+            *number = part.parse().ok()?;
+            if part.starts_with('+') || (part.len() > 1 && part.starts_with('0')) {
+                return None;
+            }
+        }
+        parts.next().is_none().then_some(result)
+    }
+    let base = installed.split('-').next().unwrap();
+    matches!((numbers(base), numbers(offered)), (Some(old), Some(new)) if new > old || new == old && base != installed)
 }
 
 /// Whether `list` names `program` as the binary called `name`.
@@ -101,7 +114,7 @@ fn newer() -> Result<Option<(String, String)>, String> {
     genuine(&KEY, &list, &signed)?;
     let list = String::from_utf8_lossy(&list).into_owned();
     let version = list.lines().next().unwrap_or_default().to_owned();
-    Ok((numbers(&version) > numbers(VERSION)).then_some((version, list)))
+    Ok(upgrades(VERSION, &version).then_some((version, list)))
 }
 
 /// Whether `version` installs itself here: `install --auto-update` left its mark, and the host has not asked
@@ -240,9 +253,13 @@ mod tests {
         assert!(genuine(key, b"9.0.0\nabc  remote-desktop-x86_64\n", signed.as_ref()).is_err());
         assert!(genuine(&KEY, list, signed.as_ref()).is_err());
 
-        assert!(numbers("0.10.3") > numbers("0.10.2") && numbers("0.10.2") > numbers("0.9.12"));
-        assert!(numbers("1.0.0") > numbers("0.99.99") && numbers("0.10.2") == numbers("0.10.2"));
-        assert!(numbers("") < numbers("0.0.1") && numbers("newest") < numbers("0.0.1"));
+        assert!(upgrades("0.9.12", "0.10.2"));
+        assert!(upgrades("0.99.99", "1.0.0"));
+        assert!(upgrades("0.16.1-rc.6", "0.16.1"));
+        assert!(!upgrades("0.16.1-rc.6", "0.16.0"));
+        for offered in ["", "newest", "0.16.0", "0.16.1-rc.6", "1.0", "1.0.0.1", "1.+2.0", "01.0.0"] {
+            assert!(!upgrades("0.16.0", offered), "{offered}");
+        }
     }
 
     #[test]

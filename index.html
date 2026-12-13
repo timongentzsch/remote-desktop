@@ -604,9 +604,10 @@ function videoPlayer(failed) {
       presenting = true;
       try {
         while (pending.length) {
-          // A stable drag can reach the next paint without another refresh of buffering.
-          const pace = jitter > jitterFloor || (!drag.size && !buttonHeld());
-          if (!stacked && pace && pending[0].arrived - last < 2 * interval) await new Promise(requestAnimationFrame);
+          // Draw a drag immediately, then wait for paint before replacing it. Waiting on
+          // both sides of a jitter threshold can skip a refresh each time it changes.
+          const dragging = drag.size || buttonHeld();
+          if (!stacked && !dragging && pending[0].arrived - last < 2 * interval) await new Promise(requestAnimationFrame);
           if (!pending.length) break;  // reconfigured or closed
           if (pending.length > 1 && performance.now() - pending[0].arrived > interval + Math.max(jitterFloor, jitter)) drop();
           const next = pending.shift(), current = generation;
@@ -616,6 +617,7 @@ function videoPlayer(failed) {
           } else {
             draw(next.move, next.frame, next.frame.displayWidth, next.frame.displayHeight);
             next.frame.close();
+            if (dragging) await new Promise(requestAnimationFrame);
           }
         }
       } finally {
@@ -629,7 +631,7 @@ function videoPlayer(failed) {
     // script). Video tag data is [frame type | codec, packet type, composition time:3, payload].
     feed(stream) {
       for (let at = stream[0] === FLV_SIGNATURE ? FLV_HEADER : 0; at < stream.length;) {
-        const size = stream[at + 1] << 16 | stream[at + 2] << 8 | stream[at + 3];
+        const size = tagSize(stream, at);
         const data = stream.subarray(at + TAG_HEAD, at + TAG_HEAD + size);
         if (stream[at] === VIDEO && data[1] === 0) {         // the decoder configuration: avcC or hvcC
           discard();
@@ -745,6 +747,7 @@ function rebuild(shards, k) {
 }
 
 // Whether a piece of the stream says how to decode what follows, which is where a decoder can begin.
+const tagSize = (bytes, at) => bytes[at + 1] << 16 | bytes[at + 2] << 8 | bytes[at + 3];
 const begins = piece => piece[0] === VIDEO && piece[TAG_HEAD + 1] === 0;
 // The piece after which a frame goes on that leaves out the frames since, in the data tag before it
 // (stream/flv.rs); null for any other piece.
@@ -789,8 +792,10 @@ function pieceJoiner(use, ask) {
     if (!open.get(due)?.bytes) return;
     for (let piece; (piece = open.get(due))?.bytes; due++) {
       open.delete(due);
-      if (begins(piece.bytes)) references.clear();
-      else {
+      const reset = begins(piece.bytes);
+      if (reset) references.clear();
+      // New hosts include the first frame in the reset. Older hosts send it separately.
+      if (!reset || piece.bytes.length > TAG_HEAD + tagSize(piece.bytes, 0) + TAG_TAIL) {
         if (references.size === MOST_OPEN) references.delete(references.values().next().value);
         references.add(due);
       }

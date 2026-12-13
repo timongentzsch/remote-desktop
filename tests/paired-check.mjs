@@ -133,6 +133,13 @@ const reset = await gap([...A, packet(2), ...C, packet(5, 1)], 4);
 assert.equal(reset.seen.length, 4);
 reset.feed([packet(6, 3)]);
 assert.equal(reset.seen.length, 5);
+// A reset carrying a picture can itself serve as the recovery reference.
+const combined = Uint8Array.from([...packet(2), ...packet(3).subarray(HEAD)]);
+combined[7] = combined.length - HEAD;
+combined.set([0, 0, 1], HEAD + 1);
+const restarted = await gap([...A, combined, packet(4, 1)], 3);
+restarted.feed([packet(5, 2)]);
+assert.equal(restarted.seen.length, 4);
 // Two incomplete neighbours cannot unlock each other.
 assert.equal((await gap([...A.slice(1), shared(b), ...B.slice(1)], 1)).seen.length, 1);
 // Both browser APIs must set the receive queue and carry status. A late read after close is stale.

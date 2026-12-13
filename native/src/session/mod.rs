@@ -470,7 +470,7 @@ fn send(
             (Next::Video(piece, ready, frame), udp) => {
                 (left, sending) = (1, sending + ready.elapsed());
                 if let Some(udp) = udp {
-                    udp.piece(&piece, frame, kbps, surplus);
+                    udp.piece(piece, frame, kbps, surplus);
                     None
                 } else {
                     Some(ws::frame(ws::BINARY, &piece))

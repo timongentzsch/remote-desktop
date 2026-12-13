@@ -9,8 +9,8 @@ Use the [test guide](../tests/README.md) for commands.
 - **Connection.** A failed socket gets one retry before login. An explicit refusal clears the
   saved password. A dropped connection keeps it. Test interrupted login and reconnect during a drag.
 - **Video recovery.** Drop a configuration, reorder frames and switch between UDP and TCP.
-  Each new configuration starts a fresh reference chain. Clients that negotiate paired repair can
-  use a neighbouring frame to recover a missing packet for three seconds after a reported gap.
+  Over UDP, deliver a decoder reset with its first picture. Check recovery using that picture
+  as a reference and compatibility with hosts that send the two separately.
 - **Input.** Measure move-to-refresh time alongside the match count and longest gap. At 3× zoom,
   compare the pointer, window and intended target after release. A host movement tag records
   injected input. A window manager can still paint later.
@@ -21,11 +21,18 @@ Use the [test guide](../tests/README.md) for commands.
   text and playing video. Report receive rate including probes and repairs. A higher PSNR on
   fewer frames can hide stalls.
 
+## Publishing
+
+Match the tag to the version in `native/Cargo.toml`. A candidate tag such as `v0.16.1-rc.6`
+publishes only the portable binaries as a prerelease. Check that the previous stable release
+still serves the installer and signed update manifest. Run the same checks on the stable build
+before tagging it.
+
 ## Scope
 
-The Linux benchmark uses isolated X11 and Chromium containers, NVENC H.264 at 1080p, and no
-audio. Network impairment adds 35 ± 3 ms each way with either 2% random loss or bursts
-(`netem loss gemodel 1% 30%`). Seeds match across builds, but packet timing can differ.
+Use isolated Linux X11 and Chromium containers with a 1080p source. Compare x264 and NVENC
+with H.264 and audio off. Include jitter, asymmetric links and bandwidth changes with both
+random and burst loss. Match seeds across builds and vary run order. Packet timing can differ.
 Browser refresh measurements exclude physical input and panel latency. Windows capture smoke
 tests, mobile emulation and simulated loss each cover only part of a real session.
 

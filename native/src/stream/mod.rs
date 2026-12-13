@@ -30,9 +30,9 @@ const REFINEMENTS: u32 = 20 * REFINE_FPS;
 const LONGEST_WAIT: Duration = Duration::from_millis(250);
 const MILLIS_PER_SECOND: u32 = 1000;
 const REFINE_INTERVAL: Duration = Duration::from_millis((MILLIS_PER_SECOND / REFINE_FPS) as u64);
-/// Bound moving frames to a quarter of the delay budget or at least one frame.
+/// Bound moving frames to a third of the delay budget or at least one frame.
 /// Still pictures can use the entire encoder buffer while refining.
-const BUFFER_SHARE: u32 = 4;
+const BUFFER_SHARE: u32 = 3;
 fn moving_buffer(patience: u32, fps: u32) -> u32 {
     (patience / BUFFER_SHARE).clamp(MILLIS_PER_SECOND.div_ceil(fps), LONGEST_BUFFER)
 }
@@ -80,7 +80,7 @@ impl Still {
 }
 
 /// Raise software effort only if the estimated cost still fits half a frame interval.
-/// Exclude startup and probes when judging quality. A missed budget lowers the effort ceiling.
+/// Exclude startup and probes when judging quality. After a missed budget let the load settle before retrying.
 const EFFORT_FRAMES: u32 = 60;
 const STEP_COST: u32 = 2;
 
@@ -182,14 +182,14 @@ fn keeps_pace(fps: u32, average: Duration, quick: u32, steady: u32) -> bool {
     fps <= STEADY_FPS || (average <= Duration::from_secs(1) / fps && (quick > 0 || steady < EFFORT_FRAMES / 2))
 }
 
-/// The effort to go on with, and the most that may be tried from then on.
-fn next_effort(effort: u32, most: u32, average: Duration, budget: Duration, mostly_coarse: bool) -> (u32, u32) {
-    if average > budget && effort > 0 {
-        (effort - 1, effort - 1)
-    } else if mostly_coarse && effort < most && average * STEP_COST < budget {
-        (effort + 1, most)
+/// Give software encoding another chance after a transient load spike.
+fn next_effort(effort: u32, average: Duration, budget: Duration, coarse: bool, rested: bool) -> u32 {
+    if average > budget {
+        effort.saturating_sub(1)
+    } else if coarse && rested && effort + 1 < EFFORTS && average * STEP_COST < budget {
+        effort + 1
     } else {
-        (effort, most)
+        effort
     }
 }
 
@@ -220,9 +220,9 @@ pub struct Stream {
     /// The height that poor motion had come down to before a still picture went back to the screen's own.
     settled: Option<usize>,
     encoder: Option<Encoder>,
-    /// How much work the software encoder puts into a frame and the most it may (see `EFFORT_FRAMES`).
+    /// Software preset and when a more expensive one can be retried.
     effort: u32,
-    most_effort: u32,
+    effort_rest: Rest,
     weighed: Weighed,
     /// When capture supplied the last source picture. Refinement and recovery frames do not reset this clock.
     last_picture: Option<Instant>,
@@ -272,7 +272,7 @@ impl Stream {
             settled: None,
             encoder: None,
             effort: FIRST_EFFORT,
-            most_effort: EFFORTS - 1,
+            effort_rest: Rest::new(now),
             weighed: Weighed::default(),
             last_picture: None,
             chroma_rest: Rest::new(now),
@@ -456,11 +456,14 @@ impl Stream {
         if self.encoder.as_ref().is_none_or(|encoder| encoder.gpu) {
             return;
         }
-        let (effort, most) = next_effort(self.effort, self.most_effort, average, budget, mostly_coarse);
+        let effort = next_effort(self.effort, average, budget, mostly_coarse, self.effort_rest.over(now));
         if effort != self.effort {
+            if effort < self.effort {
+                self.effort_rest.begin(now);
+            }
+            self.effort = effort;
             self.reopen = true;
         }
-        (self.effort, self.most_effort) = (effort, most);
     }
 
     /// A size change or a request for more bandwidth takes priority over tuning the encoder.
@@ -471,24 +474,27 @@ impl Stream {
         let (height, rate) = (self.settings.height, self.settings.kbps);
         let step = |height| HEIGHTS.iter().position(|&h| Some(h) == height);
         let affordable = cost < self.frame_interval() / 2;
+        let moving = sample.quick + sample.steady > sample.frames / 2;
+        let previous = step(height).map(|i| &self.sizes[i]);
         let rested = affordable
-            && step(height).is_some_and(|i| {
-                let (rest, previous) = &self.sizes[i];
-                rest.over(now) || rate as f64 >= *previous as f64 * RECOVERY_GAIN
-            });
+            && previous.is_some_and(|(rest, failed)| rest.over(now) || rate as f64 >= *failed as f64 * RECOVERY_GAIN);
         let native = self.display_height();
         let wanted = back.or_else(|| next_height(height, native, poor, !coarse, rested));
         if wanted == height {
             // Sustained motion at a reduced size can look fine while using very few bits.
             // Keep testing capacity during cooldown, without reopening the encoder early.
-            self.needs_rate =
-                height.is_some() && !poor && !rested && affordable && sample.quick + sample.steady > sample.frames / 2;
+            self.needs_rate = height.is_some() && !poor && !rested && affordable && moving;
             return false;
         }
         let (from, to) = (height.unwrap_or(native), wanted.unwrap_or(native));
         if to > from {
-            // A small picture can look good without using the available rate. Probe before enlarging it.
-            if !sample.fits(from, to, self.settings.fps, rate) {
+            // A quality-targeted encoder can spend the entire recovered budget at the low
+            // resolution. Retry once the rate per pixel beats the last failed attempt.
+            let recovered = moving
+                && previous.is_some_and(|&(_, failed)| {
+                    failed > 0 && rate as f64 >= failed as f64 * (to as f64 / from as f64).powi(2)
+                });
+            if !recovered && !sample.fits(from, to, self.settings.fps, rate) {
                 self.needs_rate = true;
                 return true;
             }
@@ -718,15 +724,16 @@ mod tests {
     }
 
     #[test]
-    fn effort_goes_up_where_it_shows_and_fits_and_down_for_good() {
+    fn effort_recovers_after_a_rest_only_when_useful_and_affordable() {
         let (budget, quick, slow) = (Duration::from_millis(8), Duration::from_millis(3), Duration::from_millis(9));
-        assert_eq!(next_effort(0, 2, quick, budget, true), (1, 2), "coarse frames and time to spare");
-        assert_eq!(next_effort(0, 2, quick, budget, false), (0, 2), "good frames need no more work");
-        assert_eq!(next_effort(0, 2, Duration::from_millis(5), budget, true), (0, 2), "twice as long would not fit");
-        assert_eq!(next_effort(2, 2, quick, budget, true), (2, 2), "there is no more");
-        assert_eq!(next_effort(1, 2, slow, budget, true), (0, 0), "too slow: back, and not tried again");
-        assert_eq!(next_effort(0, 0, quick, budget, true), (0, 0));
-        assert_eq!(next_effort(0, 2, slow, budget, true), (0, 2), "nothing below the least");
+        let next = |effort, time, coarse, rested| next_effort(effort, time, budget, coarse, rested);
+        assert_eq!(next(1, slow, true, true), 0);
+        assert_eq!(next(0, slow, true, false), 0);
+        assert_eq!(next(0, quick, true, false), 0);
+        assert_eq!(next(0, quick, false, true), 0);
+        assert_eq!(next(0, budget / STEP_COST, true, true), 0);
+        assert_eq!(next(0, quick, true, true), 1);
+        assert_eq!(next(EFFORTS - 1, quick, true, true), EFFORTS - 1);
     }
 
     #[test]
@@ -851,6 +858,24 @@ mod tests {
         assert_eq!(motion(12_000, false, 6_000), Some(720));
         assert_eq!(motion(16_000, false, 8_000), Some(720), "1080p failed at a similar rate");
         assert_eq!(motion(23_000, false, 8_000), None);
+    }
+
+    #[test]
+    fn sustained_motion_can_outgrow_a_saturated_low_resolution() {
+        let mut stream = Stream::new(auto_size_settings(), Arc::new(Shared::default()), Box::new(|_| true));
+        stream.screen = (1920, 1080);
+        let mut sample = Weighed { frames: EFFORT_FRAMES, poor: EFFORT_FRAMES, ..Weighed::default() };
+        let (now, cost) = (Instant::now(), Duration::from_millis(1));
+        stream.adapt_size(now, &sample, cost, true);
+        assert_eq!(stream.settings.height, Some(720));
+        stream.settings.kbps *= 3;
+        sample.poor = 0;
+        sample.bytes = crate::rate::bytes_per_second(stream.settings.kbps);
+        stream.adapt_size(now, &sample, cost, false);
+        assert_eq!(stream.settings.height, Some(720));
+        sample.steady = sample.frames;
+        stream.adapt_size(now, &sample, cost, false);
+        assert_eq!(stream.settings.height, None);
     }
 
     #[test]
