@@ -14,7 +14,8 @@ Use the [test guide](../tests/README.md) for commands.
   after loss, since accepting a frame does not guarantee presentation. Reload tabs after upgrades.
 - **Input.** Measure move-to-refresh time alongside the match count and longest gap. At 3× zoom,
   compare the pointer, window and intended target after release. A host movement tag records
-  injected input. A window manager can still paint later.
+  injected input. A window manager can still paint later. Repeat a drag after Auto has restored
+  full colour on an idle desktop.
 - **Displays.** On a two-monitor GNOME desktop, leave the first screen idle. Verify that the
   default, second and missing monitor choices show the expected picture with a local pointer.
   A retry must stay on the selected display. Check the streamed pointer separately.
@@ -26,11 +27,12 @@ Use the [test guide](../tests/README.md) for commands.
   text and playing video. Report receive rate including probes and repairs. A higher PSNR on
   fewer frames can hide stalls.
 - **Endurance.** During long playback track resolution, stalls and memory. After repeated logins
-  compare idle memory, open files and threads. Check scheduled audio gaps with and without motion.
+  compare idle memory, open files and threads. Check audio gap duration and interruption count
+  with and without motion. Reorder UDP audio bundles and drop consecutive packets.
 
 ## Publishing
 
-Match the tag to the version in `native/Cargo.toml`. A candidate tag such as `v0.16.1-rc.7`
+Match the tag to the version in `native/Cargo.toml`. A candidate tag such as `v0.16.1-rc.8`
 publishes only the portable binaries as a prerelease. Check that the previous stable release
 still serves the installer and signed update manifest. Run the same checks on the stable build
 before tagging it.

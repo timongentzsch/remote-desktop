@@ -12,8 +12,8 @@
 #include "encoder.h"
 #include "nal.h"
 
-/* P1 is the fastest preset and P7 the best; P3 costs about a millisecond per frame more than P1. */
-#define PRESET NV_ENC_PRESET_P3_GUID
+/* Use the middle preset for text detail, keeping the low-latency tuning. */
+#define PRESET NV_ENC_PRESET_P4_GUID
 #define TUNING NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY
 
 struct nvenc {

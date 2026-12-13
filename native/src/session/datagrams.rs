@@ -91,8 +91,7 @@ pub(super) struct Datagrams<'a> {
     fresh_from: u32,
     recovering: Option<u32>,
     carried: Carried,
-    /// The number of the next packet of sound, and the packet before it, which goes along once more.
-    spoken: (u32, Vec<u8>),
+    spoken: Audio,
     /// What the client last said of the pieces it has, and since when it should have said something else.
     status: (u32, u32),
     since: Instant,
@@ -118,21 +117,21 @@ impl<'a> Datagrams<'a> {
             fresh_from: 0,
             recovering: None,
             carried: Carried::default(),
-            spoken: (0, Vec::new()),
+            spoken: Audio::default(),
             status: link.status(),
             since: now,
             given: VecDeque::new(),
         }
     }
 
-    /// Across path changes keep sequence numbers, byte totals and audio continuity.
+    /// Preserve sequence numbers across path changes, but never replay old audio after TCP.
     /// Start a new video reference chain and discard old congestion samples.
     pub(super) fn begin(&mut self, now: Instant) {
         *self = Self {
             fresh_from: self.pieces,
             pieces: self.pieces,
             written: self.written,
-            spoken: std::mem::take(&mut self.spoken),
+            spoken: Audio { next: self.spoken.next, ..Audio::default() },
             ..Self::new(self.link)
         };
         if let Some(fared) = self.link.fared(now) {
@@ -186,17 +185,11 @@ impl<'a> Datagrams<'a> {
         self.pieces += 1;
     }
 
-    /// Include the preceding audio packet so a single loss costs no playback time.
-    pub(super) fn sound(&mut self, message: &[u8], kbps: u32) -> u64 {
-        let (kind, packet) = message.split_at(1);
-        let (number, before) = &mut self.spoken;
-        let datagram = [kind, &number.to_be_bytes(), &(packet.len() as u16).to_be_bytes(), packet, before].concat();
-        *number += 1;
-        before.clear();
-        before.extend_from_slice(packet);
+    pub(super) fn sound(&mut self, message: Vec<u8>, kbps: u32) -> u64 {
+        let datagram = self.spoken.pack(message, self.link.room(), Instant::now() < self.pair_until);
         let bytes = datagram.len() as u64;
         self.written += bytes;
-        self.link.send_ahead(datagram, kbps);
+        self.link.send_sound(datagram, kbps);
         bytes
     }
 
@@ -272,9 +265,58 @@ impl<'a> Datagrams<'a> {
     }
 }
 
+/// Repeat one Opus packet, or two after a burst. Never displace fresh audio for a copy.
+#[derive(Default)]
+struct Audio {
+    next: u32,
+    previous: [Vec<u8>; 2],
+}
+
+impl Audio {
+    fn pack(&mut self, message: Vec<u8>, room: usize, burst: bool) -> Vec<u8> {
+        let [older, last] = &self.previous;
+        let packets = [&message, last, older];
+        let mut size = 1 + size_of::<u32>();
+        let mut count = 0;
+        for packet in packets.iter().take(if burst { packets.len() } else { 2 }) {
+            if packet.is_empty() {
+                break;
+            }
+            let next = size + size_of::<u16>() + packet.len() - 1;
+            if count > 0 && next > room {
+                break;
+            }
+            size = next;
+            count += 1;
+        }
+        self.next += 1;
+        let mut data = Vec::with_capacity(size + 1);
+        data.push(crate::ws::SOUND);
+        data.extend((self.next - count as u32).to_be_bytes());
+        for packet in packets[..count].iter().rev() {
+            data.extend(((packet.len() - 1) as u16).to_be_bytes());
+            data.extend_from_slice(&packet[1..]);
+        }
+        self.previous.rotate_left(1);
+        self.previous[1] = message;
+        data
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sound_protects_bursts_without_crowding_out_the_current_packet() {
+        let mut audio = Audio::default();
+        let mut send = |byte, room, burst| audio.pack(vec![crate::ws::SOUND, byte], room, burst);
+        assert_eq!(send(10, 20, false), [8, 0, 0, 0, 0, 0, 1, 10]);
+        assert_eq!(send(11, 20, false)[5..], [0, 1, 10, 0, 1, 11]);
+        assert_eq!(send(12, 14, true)[5..], [0, 1, 10, 0, 1, 11, 0, 1, 12]);
+        assert_eq!(send(13, 13, true), [8, 0, 0, 0, 2, 0, 1, 12, 0, 1, 13]);
+        assert_eq!(send(14, 8, true), [8, 0, 0, 0, 4, 0, 1, 14]);
+    }
 
     #[test]
     fn the_pieces_a_client_used_tell_the_latest_frame_it_has() {

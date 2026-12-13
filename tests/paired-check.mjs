@@ -156,4 +156,18 @@ for (const modern of [true, false]) {
   await new Promise(setImmediate);
   assert.deepEqual(received, []);
 }
-console.log('Paired repair and fallback passed');
+// Audio may arrive in overlapping bundles after reordering or a burst of loss.
+{
+  const played = [];
+  const hear = Function('sound', section('let heard =', 'function show(piece)') + 'return hear')({
+    play: packet => played.push(...packet),
+  });
+  const send = (...bytes) => hear(Uint8Array.of(0, 8, 0, 0, 0, ...bytes).subarray(1));
+  send(0, 0, 1, 10);
+  send(1, 0, 1, 11, 0, 1, 12, 0, 1, 13);
+  send(0, 0, 1, 10, 0, 1, 11);
+  send(4, 0, 2, 14); // truncated
+  send(3, 0, 1, 13, 0, 1, 14);
+  assert.deepEqual(played, [10, 11, 12, 13, 14]);
+}
+console.log('Paired repair, audio and fallback passed');

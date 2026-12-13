@@ -358,7 +358,7 @@
         </select>
       </label>
       <label class="setting">Colour detail
-        <select name="chroma" title="Full keeps coloured text and thin lines crisp, for more work on both ends and more data. Reduced halves colour detail. Auto keeps it full where that fits.">
+        <select name="chroma" title="Full keeps coloured text and thin lines crisp, for more work on both ends and more data. Reduced halves colour detail. Auto reduces colour during motion and sharpens stationary text.">
           <option value="auto">Auto</option>
           <option value="444">Full</option>
           <option value="420">Reduced</option>
@@ -964,10 +964,10 @@ function soundPlayer() {
       }
       data.close();
       if (playAt > speaker.currentTime + MAX_AHEAD) return;
-      // A brief underrun needs only one packet of headroom. Reserve the full
-      // startup cushion for a new stream or a long pause.
+      // A brief underrun needs only one packet of headroom. Rebuild the startup
+      // cushion after a whole packet or more is missing.
       const late = speaker.currentTime - playAt;
-      if (late > 0 || !playAt) playAt = speaker.currentTime + (playAt && late < MAX_AHEAD ? buffer.duration : CUSHION);
+      if (late > 0 || !playAt) playAt = speaker.currentTime + (playAt && late < buffer.duration ? buffer.duration : CUSHION);
       const source = speaker.createBufferSource();
       source.buffer = buffer;
       source.connect(speaker.destination);
@@ -1493,15 +1493,23 @@ function connect(retrying = false) {
   const joiner = pieceJoiner(piece => { byUdp = true; show(piece); }, () => path?.say(...joiner.status()));
   // Hidden tabs throttle timers. Suppress stale feedback so the host can fall back to TCP.
   const status = setInterval(() => document.hidden || path?.say(...joiner.status()), STATUS);
-  // Sound over UDP: a datagram is 8, the packet's number (4 bytes), its length (2), the packet, and the packet
-  // before it once more, which is played first where its own datagram got lost.
+  // Each UDP audio bundle starts with the oldest packet number. Skip copies already played.
   let heard = -1;
   function hear(datagram) {
-    const view = new DataView(datagram.buffer, datagram.byteOffset), number = view.getUint32(1), length = view.getUint16(5);
-    if (number <= heard) return;  // came late
-    if (number > heard + 1 && datagram.length > 7 + length) sound?.play(datagram.subarray(7 + length));
-    heard = number;
-    sound?.play(datagram.subarray(7, 7 + length));
+    const view = new DataView(datagram.buffer, datagram.byteOffset, datagram.byteLength);
+    const header = 1 + Uint32Array.BYTES_PER_ELEMENT, prefix = Uint16Array.BYTES_PER_ELEMENT;
+    if (view.byteLength < header) return;
+    let number = view.getUint32(1);
+    for (let at = header; at + prefix <= view.byteLength; number++) {
+      const length = view.getUint16(at);
+      at += prefix;
+      if (!length || at + length > view.byteLength) return;
+      if (number > heard) {
+        sound?.play(datagram.subarray(at, at + length));
+        heard = number;
+      }
+      at += length;
+    }
   }
   function show(piece) {
     if (!live) {
@@ -2109,7 +2117,7 @@ const virtualDisplay = () => settings.size.value === 'client' && !displayFallbac
 function showDisplay() {
   const client = settings.size.value === 'client';
   const shared = 'One screen is shared. People at the host can see your activity.';
-  displayWarning = [displayFallback && 'Client sizing unavailable.', missingScreen && !virtualDisplay() &&
+  displayWarning = [displayFallback && 'Client sizing unavailable. Showing a host display.', missingScreen && !virtualDisplay() &&
     'Selected screen unavailable. Using the first available screen.'].filter(Boolean).join(' ');
   const message = client && !displayFallback ?
     displayNotes[displayKind] ?? 'Client sizing may change or turn off local displays. Do not assume privacy.' : shared;

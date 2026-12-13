@@ -13,7 +13,7 @@ pub struct Settings {
     pub cursor: bool,
     /// Keep full colour resolution (4:4:4) instead of 4:2:0.
     pub full_chroma: bool,
-    /// Let the stream choose `full_chroma` itself, as encoding time and the bitrate allow (see stream/mod.rs).
+    /// Let the stream restore full colour when motion stops.
     pub auto_chroma: bool,
     /// The most rows the picture may have: a taller screen is shrunk to this height, keeping its shape. None
     /// leaves it at the screen's own size.

@@ -71,7 +71,7 @@ the browser window. Phones use **Host** and zoom locally.
 | Windows | Uses a supported mode on the selected display and may change its scale. |
 | macOS | Mirrors a virtual desktop on the Mac’s displays. |
 | Linux on X11 | Can resize one unrotated display on a single-display desktop. |
-| Linux on Wayland | GNOME, KDE, Sway and Hyprland can create a virtual screen and try to disable local outputs. Reconnect to resize on GNOME. |
+| Linux on Wayland | GNOME, KDE, Sway and Hyprland can create a virtual screen and try to disable local outputs. Reconnect to resize on GNOME. Nested KWin may keep its own size. |
 
 On Linux the desktop session matters more than the distribution. Virtual desktops replace the screen
 picker. If setup fails, the host can share an existing screen instead. The host attempts to restore
@@ -115,8 +115,8 @@ the next session. The saved command contains no password.
 ## Picture and responsiveness
 
 Start with **Auto** for bitrate, size and colour detail. The host considers network capacity,
-encoding and decoding time, and how often the screen changes. A still picture can sharpen
-after motion stops. The selected frame rate is a target. The screen and browser also limit it.
+encoding and decoding time, and how often the screen changes. Auto starts with reduced colour detail and
+restores full colour on a still desktop when the decoder size permits. The selected frame rate is a target. The screen and browser also limit it.
 
 - **Dragging feels slow.** Move the slider toward **Response**. This can reduce text detail.
   Even with a Local pointer, the window needs a round trip. Check `tailscale ping <machine>` for a relay.

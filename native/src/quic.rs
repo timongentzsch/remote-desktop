@@ -349,12 +349,13 @@ impl Link {
         self.queued.store(waiting.iter().map(|packet| packet.len() as u64).sum(), Ordering::Relaxed);
     }
 
-    /// Queues a datagram ahead of what waits: sound, which is small and must not wait behind a frame.
-    pub fn send_ahead(&self, datagram: Vec<u8>, kbps: u32) {
+    /// Prioritize sound over video without reversing a burst of audio packets.
+    pub fn send_sound(&self, datagram: Vec<u8>, kbps: u32) {
         self.kbps.store(kbps, Ordering::Relaxed);
         let mut waiting = self.waiting.lock().unwrap();
         self.queued.fetch_add(datagram.len() as u64, Ordering::Relaxed);
-        waiting.push_front(datagram);
+        let at = waiting.partition_point(|packet| packet.first() == Some(&crate::ws::SOUND));
+        waiting.insert(at, datagram);
         drop(waiting);
         self.shared.waker.wake();
     }

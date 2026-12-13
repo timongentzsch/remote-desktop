@@ -472,7 +472,7 @@ fn send(
                 }
             }
             (Next::Sound(packet), Some(udp)) => {
-                spoken += udp.sound(&packet, kbps);
+                spoken += udp.sound(packet, kbps);
                 None
             }
             (Next::Sound(packet), None) => {
