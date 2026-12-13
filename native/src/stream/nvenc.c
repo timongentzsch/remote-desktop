@@ -105,9 +105,8 @@ static void describe_colours(NV_ENC_CONFIG_H264_VUI_PARAMETERS *vui)
 }
 
 /* One key frame at the start, then every frame refers to the one before it, in one slice, with the parameter
-   sets in the stream's configuration record instead of the stream. The last frames are kept for a client that
-   lost those after one of them; only the last is searched. */
-static void configure_h264(NV_ENC_CONFIG *config, int width, int height)
+   sets in the stream's configuration record instead of the stream. */
+static void configure_h264(NV_ENC_CONFIG *config)
 {
     config->profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
     NV_ENC_CONFIG_H264 *h264 = &config->encodeCodecConfig.h264Config;
@@ -116,7 +115,7 @@ static void configure_h264(NV_ENC_CONFIG *config, int width, int height)
     h264->chromaFormatIDC = 1;
     h264->sliceMode = 3; /* a fixed number of slices per frame: one */
     h264->sliceModeData = 1;
-    h264->maxNumRefFrames = h264_kept_frames(width, height);
+    h264->maxNumRefFrames = 1;
     h264->numRefL0 = NV_ENC_NUM_REF_FRAMES_1;
     describe_colours(&h264->h264VUIParameters);
 }
@@ -236,9 +235,11 @@ struct encoder *nvenc_open(const struct encoder_setup *setup)
         if (hevc)
             configure_hevc(config, width, height);
         else
-            configure_h264(config, width, height);
+            configure_h264(config);
         encoder->base.codec = hevc ? CODEC_HEVC : CODEC_H264;
-        encoder->kept = hevc ? hevc_kept_frames(width, height) : h264_kept_frames(width, height);
+        /* Chromium can stop presenting after a gap in NVENC H.264 frame numbers,
+           even if the driver invalidated the lost references. Restart at an IDR. */
+        encoder->kept = hevc ? hevc_kept_frames(width, height) : 0;
 
         encoder->setup = (NV_ENC_INITIALIZE_PARAMS){
             .version = NV_ENC_INITIALIZE_PARAMS_VER,

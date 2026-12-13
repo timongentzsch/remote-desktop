@@ -399,6 +399,11 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
         drop(made);
         drop(host.screens.refresh());
     }
+    // Return idle capture and encoder arenas after their worker threads exit.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 /// Drain the outbox, adapt the rate and report stream statistics on the active path.
@@ -529,7 +534,13 @@ fn send(
         let video = kbps.saturating_sub(sound).max(kbps / MOSTLY_VIDEO);
         shared.kbps.store((video as f64 * share) as u32, Ordering::Relaxed);
         shared.climbing.store(verdict.climbing, Ordering::Relaxed);
-        patience = if verdict.probing { PROBE_LOOK } else { LOOK };
+        patience = if verdict.probing {
+            PROBE_LOOK
+        } else if udp.as_ref().is_some_and(|udp| udp.behind()) {
+            datagrams::ASKED
+        } else {
+            LOOK
+        };
         if reported.elapsed() >= REPORT {
             sound = rate::kbps(spoken, reported.elapsed()) as u32;
             spoken = 0;

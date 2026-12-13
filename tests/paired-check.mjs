@@ -9,9 +9,9 @@ const page = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
 const section = (a, b) => page.slice(page.indexOf(a), page.indexOf(b, page.indexOf(a)));
 let transport;
 const browser = { WebTransport: class { constructor() { return transport; } } };
-const { pieceJoiner, PAIRED, datagramPath, DATAGRAM_BACKLOG, HEAD, DATA, TAG_HEAD, MAX_GRACE } = Function('window', 'location', 'WebTransport',
+const { pieceJoiner, PAIRED, datagramPath, DATAGRAM_BACKLOG, HEAD, DATA, TAG_HEAD, MAX_GRACE, NOTHING } = Function('window', 'location', 'WebTransport',
   section('const PADDING =', 'const AVC =') + section('const PAIRED =', '// ---- Sound')
-  + '\nreturn { pieceJoiner, PAIRED, datagramPath, DATAGRAM_BACKLOG, HEAD, DATA, TAG_HEAD, MAX_GRACE }')(browser, { hostname: 'test' }, browser.WebTransport);
+  + '\nreturn { pieceJoiner, PAIRED, datagramPath, DATAGRAM_BACKLOG, HEAD, DATA, TAG_HEAD, MAX_GRACE, NOTHING }')(browser, { hostname: 'test' }, browser.WebTransport);
 
 function fixtures() {
   const dir = mkdtempSync(join(tmpdir(), 'paired-check-'));
@@ -107,18 +107,20 @@ function packet(number, after) {
 }
 async function gap(packets, expected, restart) {
   const seen = [];
-  let requests = 0;
-  const joiner = pieceJoiner(bytes => seen.push([...bytes]), () => requests++);
+  const reports = [];
+  const joiner = pieceJoiner(bytes => seen.push([...bytes]), () => reports.push(joiner.status()[1]));
   const feed = packets => packets.forEach(p => joiner.take(Uint8Array.from(p)));
   feed([config[0]]);
   if (restart !== undefined) joiner.restart(restart);
   feed(packets);
   await new Promise(resolve => setTimeout(resolve, MAX_GRACE * 2));
-  assert.equal(requests, 1);
+  assert.deepEqual(reports, [expected]);
   assert.equal(joiner.status()[1], expected);
   joiner.close();
   return { seen, feed };
 }
+// A decoder reset already in the queue fills the gap before reporting it.
+assert.equal((await gap([packet(2)], NOTHING)).seen.length, 2);
 const late = await gap(B, 1);
 late.feed([...A, ...A]);
 assert.deepEqual(late.seen, fixturesById.slice(0, 3).map(([data]) => data));

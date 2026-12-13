@@ -20,7 +20,7 @@ const STRAGGLERS: u64 = 30;
 const SWINGS: u32 = 4;
 /// Extra wait beyond one RTT for a lost tail or an unanswered repair request.
 const STUCK: Duration = Duration::from_millis(150);
-const ASKED: Duration = Duration::from_millis(50);
+pub(super) const ASKED: Duration = Duration::from_millis(50);
 
 /// Per-piece decay of the measured payload and wire sizes.
 const KEPT: f64 = 0.95;
@@ -155,10 +155,10 @@ impl<'a> Datagrams<'a> {
             self.configuration = (piece.first() == Some(&crate::ws::VIDEO)).then_some(piece);
             return;
         };
-        if !self.behind() {
+        let standalone = self.configuration.is_some() || after.is_some();
+        if standalone || !self.behind() {
             self.since = Instant::now();
         }
-        let standalone = self.configuration.is_some() || after.is_some();
         let prefix = if let Some(after) = after {
             self.carried.forget_after(after);
             self.carried.piece(after).map(stream::resume)
@@ -175,6 +175,9 @@ impl<'a> Datagrams<'a> {
             fec::pair(&mut self.previous, &mut datagrams);
         } else {
             self.previous.clear();
+        }
+        if standalone {
+            self.link.discard_video();
         }
         let took = self.send(datagrams, kbps);
         if surplus == 0.0 {
@@ -238,7 +241,7 @@ impl<'a> Datagrams<'a> {
     }
 
     /// Whether the client has not got all that was sent.
-    fn behind(&self) -> bool {
+    pub(super) fn behind(&self) -> bool {
         let (used, missing) = self.status;
         missing != quic::NOTHING || (self.pieces > 0 && used != self.pieces - 1)
     }

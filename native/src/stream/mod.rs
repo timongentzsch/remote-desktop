@@ -159,12 +159,21 @@ struct Weighed {
     poor: u32,
     time: Duration,
     bytes: u64,
+    span: Duration,
     /// Of the gaps between those frames, how many came at the wanted rate, and how many at `STEADY_FPS`.
     quick: u32,
     steady: u32,
 }
 
 impl Weighed {
+    // Estimate sustained source demand, not the viewer's maximum. A pause or a
+    // few keystrokes must not make the next resolution look cheap.
+    fn cadence(&self, limit: u32) -> Option<u32> {
+        const MIN_MOTION_FPS: u32 = 20;
+        let fps = self.frames as f64 / self.span.as_secs_f64();
+        (fps >= MIN_MOTION_FPS.min(limit) as f64 && fps.is_finite()).then(|| limit.min(fps.ceil() as u32))
+    }
+
     fn fits(&self, height: usize, next: usize, fps: u32, kbps: u32) -> bool {
         // Edges grow with the side, textures with the area. Use their geometric mean.
         let ratio = next as f64 / height as f64;
@@ -402,6 +411,7 @@ impl Stream {
     fn weigh_effort(&mut self, gap: Option<Duration>, took: Duration, coarse: bool, poor: bool) {
         let now = Instant::now();
         let steady = Duration::from_secs(1) / STEADY_FPS;
+        self.weighed.span += gap.unwrap_or(self.frame_interval());
         self.weighed.quick += gap.is_some_and(|gap| gap < steady * 3 / 4) as u32;
         self.weighed.steady += gap.is_some_and(|gap| gap >= steady * 3 / 4 && gap < steady * 5 / 4) as u32;
         let climbing = self.shared.climbing.load(Ordering::Relaxed);
@@ -463,7 +473,7 @@ impl Stream {
         let (height, rate) = (self.settings.height, self.settings.kbps);
         let step = |height| HEIGHTS.iter().position(|&h| Some(h) == height);
         let affordable = cost < self.frame_interval() / 2;
-        let moving = sample.quick + sample.steady > sample.frames / 2;
+        let cadence = sample.cadence(self.settings.fps);
         let previous = step(height).map(|i| &self.sizes[i]);
         let rested = affordable
             && previous.is_some_and(|(rest, failed)| rest.over(now) || rate as f64 >= *failed as f64 * RECOVERY_GAIN);
@@ -472,18 +482,18 @@ impl Stream {
         if wanted == height {
             // Sustained motion at a reduced size can look fine while using very few bits.
             // Keep testing capacity during cooldown, without reopening the encoder early.
-            self.needs_rate = height.is_some() && !poor && !rested && affordable && moving;
+            self.needs_rate = height.is_some() && !poor && !rested && affordable && cadence.is_some();
             return false;
         }
         let (from, to) = (height.unwrap_or(native), wanted.unwrap_or(native));
         if to > from {
             // A quality-targeted encoder can spend the entire recovered budget at the low
             // resolution. Retry once the rate per pixel beats the last failed attempt.
-            let recovered = moving
+            let recovered = cadence.is_some()
                 && previous.is_some_and(|&(_, failed)| {
                     failed > 0 && rate as f64 >= failed as f64 * (to as f64 / from as f64).powi(2)
                 });
-            if !recovered && !sample.fits(from, to, self.settings.fps, rate) {
+            if !recovered && !sample.fits(from, to, cadence.unwrap_or(self.settings.fps), rate) {
                 self.needs_rate = true;
                 return true;
             }
@@ -817,11 +827,11 @@ mod tests {
         let mut sample = Weighed { frames: EFFORT_FRAMES, poor: EFFORT_FRAMES, ..Weighed::default() };
         assert!(stream.adapt_size(now, &sample, cost, true));
         sample.poor = 0;
-        for quick in [0, EFFORT_FRAMES, 0] {
-            sample.quick = quick;
+        for seconds in [10, 2, 10] {
+            sample.span = Duration::from_secs(seconds);
             assert!(!stream.adapt_size(now, &sample, cost, false));
             assert_eq!(stream.settings.height, Some(720));
-            assert_eq!(stream.needs_rate, quick > 0);
+            assert_eq!(stream.needs_rate, seconds == 2);
         }
     }
 
@@ -833,7 +843,7 @@ mod tests {
             stream.settings.kbps = rate;
             for _ in 0..EFFORT_FRAMES {
                 stream.weighed.bytes += bytes;
-                stream.weigh_effort(None, Duration::from_millis(1), poor, poor);
+                stream.weigh_effort(Some(Duration::from_secs(1)), Duration::from_millis(1), poor, poor);
             }
             stream.settings.height
         };
@@ -848,6 +858,16 @@ mod tests {
     }
 
     #[test]
+    fn size_estimate_uses_video_cadence_but_ignores_idle_gaps() {
+        let mut sample = Weighed { frames: 60, bytes: 600_000, span: Duration::from_secs(2), ..Weighed::default() };
+        assert_eq!(sample.cadence(60), Some(30));
+        assert!(sample.fits(720, 1080, 30, 6000));
+        assert!(!sample.fits(720, 1080, 60, 6000));
+        sample.span += Duration::from_secs(2);
+        assert_eq!(sample.cadence(60), None);
+    }
+
+    #[test]
     fn sustained_motion_can_outgrow_a_saturated_low_resolution() {
         let mut stream = Stream::new(auto_size_settings(), Arc::new(Shared::default()), Box::new(|_| true));
         stream.screen = (1920, 1080);
@@ -857,10 +877,11 @@ mod tests {
         assert_eq!(stream.settings.height, Some(720));
         stream.settings.kbps *= 3;
         sample.poor = 0;
+        sample.span = Duration::from_secs(10);
         sample.bytes = crate::rate::bytes_per_second(stream.settings.kbps);
         stream.adapt_size(now, &sample, cost, false);
         assert_eq!(stream.settings.height, Some(720));
-        sample.steady = sample.frames;
+        sample.span = Duration::from_secs(2);
         stream.adapt_size(now, &sample, cost, false);
         assert_eq!(stream.settings.height, None);
     }

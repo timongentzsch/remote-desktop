@@ -341,6 +341,14 @@ impl Link {
         })
     }
 
+    /// A restart or repair only depends on pictures the client already has.
+    /// Drop stale video and probe padding, preserving prioritized audio.
+    pub fn discard_video(&self) {
+        let mut waiting = self.waiting.lock().unwrap();
+        waiting.retain(|packet| packet.first() == Some(&crate::ws::SOUND));
+        self.queued.store(waiting.iter().map(|packet| packet.len() as u64).sum(), Ordering::Relaxed);
+    }
+
     /// Queues a datagram ahead of what waits: sound, which is small and must not wait behind a frame.
     pub fn send_ahead(&self, datagram: Vec<u8>, kbps: u32) {
         self.kbps.store(kbps, Ordering::Relaxed);

@@ -10,7 +10,8 @@ Use the [test guide](../tests/README.md) for commands.
   saved password. A dropped connection keeps it. Test interrupted login and reconnect during a drag.
 - **Video recovery.** Drop a configuration, reorder frames and switch between UDP and TCP.
   Over UDP, deliver a decoder reset with its first picture. Check recovery using that picture
-  as a reference. Reload the browser tab after changing host versions.
+  as a reference. On NVENC H.264, check that playback restarts at a keyframe. Measure draws
+  after loss, since accepting a frame does not guarantee presentation. Reload tabs after upgrades.
 - **Input.** Measure move-to-refresh time alongside the match count and longest gap. At 3× zoom,
   compare the pointer, window and intended target after release. A host movement tag records
   injected input. A window manager can still paint later.
@@ -19,14 +20,17 @@ Use the [test guide](../tests/README.md) for commands.
   A retry must stay on the selected display. Check the streamed pointer separately.
 - **Capacity.** During sustained motion, step from 20 to 3 and back to 20 Mbit/s. Record visible
   updates, gaps, relative frame age and resolution after recovery. Check text after motion stops.
-  Test TCP separately because its delivery feedback comes from the browser.
+  Repeat with 30 fps video in a 60 fps session. Test TCP separately because its delivery feedback
+  comes from the browser.
 - **Image quality.** Compare identical crops against the matching source frames while scrolling
   text and playing video. Report receive rate including probes and repairs. A higher PSNR on
   fewer frames can hide stalls.
+- **Endurance.** During long playback track resolution, stalls and memory. After repeated logins
+  compare idle memory, open files and threads. Check scheduled audio gaps with and without motion.
 
 ## Publishing
 
-Match the tag to the version in `native/Cargo.toml`. A candidate tag such as `v0.16.1-rc.6`
+Match the tag to the version in `native/Cargo.toml`. A candidate tag such as `v0.16.1-rc.7`
 publishes only the portable binaries as a prerelease. Check that the previous stable release
 still serves the installer and signed update manifest. Run the same checks on the stable build
 before tagging it.

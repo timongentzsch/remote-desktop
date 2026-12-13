@@ -461,8 +461,7 @@ mod tests {
         recovers(encoder);
     }
 
-    /// x264, and NVIDIA's encoder where there is one, in H.264 and in HEVC, recover the same way, from any of the
-    /// last frames, and with a keyframe from one they no longer keep.
+    /// Each encoder must provide a usable restart after loss.
     #[test]
     fn the_last_frames_are_kept_to_recover_from() {
         let _alone = GPU.lock();
@@ -480,6 +479,7 @@ mod tests {
     fn recovers(mut encoder: Encoder) {
         let name = format!("{} {}", encoder.name, encoder.codec.name());
         let vaapi = encoder.name == VAAPI;
+        let restart = encoder.name == NVENC && encoder.codec == Codec::H264;
         draw_detail(&mut encoder);
         let mut encode = |id, want, confirmed| {
             encoder.planes()[0][id as usize * 100] ^= 0xFF; // a little changes from frame to frame
@@ -491,6 +491,11 @@ mod tests {
             encode(id, Want::Next, None);
         }
         let (size, keyframe, recovered, nal_type) = encode(5, Want::Recover, Some(2));
+        if restart {
+            assert_eq!((keyframe, recovered), (true, false), "{name}: restart without a frame number gap");
+            assert!(!encode(6, Want::Next, Some(5)).1);
+            return;
+        }
         assert_eq!((keyframe, recovered), (false, true), "{name}: a frame that refers to frame 2");
         assert!(size * 4 < first, "{name}: and is far smaller than a keyframe: {size} against {first}");
         println!("{name}: a frame that goes on from frame 2 takes {size} bytes, a keyframe {first}");

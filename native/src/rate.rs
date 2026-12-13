@@ -454,7 +454,13 @@ impl Controller {
         }
         self.growth = None;
         self.window = Window::from(reading); // from here it shows what the probe does
-        let factor = if self.before.is_none() { growth } else { STEP };
+        let mut factor = if self.before.is_none() { growth } else { STEP };
+        // A doubled probe can build a full RTT of queue before the first ACK.
+        // Limit the extra UDP traffic in flight to the queue warning budget.
+        let rtt = reading.round_trip.unwrap_or_default();
+        if reading.lost.is_some() && rtt > QUEUE_WARNING {
+            factor = factor.min(1.0 + QUEUE_WARNING.div_duration_f64(rtt));
+        }
         let step = (self.kbps as f64 * factor) as u32;
         // TCP limits writes itself. On UDP, approach the previous rate in steps.
         // A single jump can otherwise swamp a newly slow path.
@@ -462,7 +468,6 @@ impl Controller {
             Some(previous) if reading.lost.is_some() && previous > self.kbps => step.min(previous),
             _ => step.max(self.before.take().unwrap_or(0)),
         };
-        let rtt = reading.round_trip.unwrap_or_default();
         let length = if reading.lost.is_some() {
             (UDP_PROBE_TIME + 4 * rtt).min(UDP_PROBE_LIMIT)
         } else {
@@ -597,12 +602,14 @@ mod tests {
     }
 
     #[test]
-    fn a_coarse_stream_probes_less_when_it_leaves_rate_unused() {
+    fn probes_account_for_unused_capacity_and_feedback_delay() {
         let start = Instant::now();
         let at = start + FIRST_REST;
-        for (written, target) in [(1, 4800), (bytes_per_second(START), 8000)] {
+        let busy = bytes_per_second(START);
+        for (written, rtt, target) in [(1, ROUND_TRIP, 4800), (busy, ROUND_TRIP, 8000), (busy, QUEUE_WARNING * 2, 6000)]
+        {
             let mut c = Controller::new(start, HIGHEST, 0);
-            c.step(&Reading { written, coarse: 1, ..udp(at, written) });
+            c.step(&Reading { written, coarse: 1, round_trip: Some(rtt), ..udp(at, written) });
             assert_eq!(c.probe.unwrap().kbps, target);
         }
     }

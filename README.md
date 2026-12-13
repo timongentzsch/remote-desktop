@@ -114,9 +114,9 @@ the next session. The saved command contains no password.
 
 ## Picture and responsiveness
 
-Start with **Auto** for bitrate, size and colour detail. The host adjusts to network capacity
-and encoding and decoding time. A still picture can sharpen after motion stops. The selected
-frame rate is a target. The screen and browser also limit how often you see a new frame.
+Start with **Auto** for bitrate, size and colour detail. The host considers network capacity,
+encoding and decoding time, and how often the screen changes. A still picture can sharpen
+after motion stops. The selected frame rate is a target. The screen and browser also limit it.
 
 - **Dragging feels slow.** Move the slider toward **Response**. This can reduce text detail.
   Even with a Local pointer, the window needs a round trip. Check `tailscale ping <machine>` for a relay.

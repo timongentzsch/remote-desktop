@@ -772,8 +772,8 @@ function pieceJoiner(use, ask) {
   function lose() {
     // Even before the first configuration, a later frame tells us where the gap starts.
     [timer, missing] = [0, due ?? from];
-    ask();
     advance();
+    ask();
   }
   function advance() {
     // A late original or shared repair can win the race with a requested recovery frame.
@@ -964,7 +964,10 @@ function soundPlayer() {
       }
       data.close();
       if (playAt > speaker.currentTime + MAX_AHEAD) return;
-      if (playAt < speaker.currentTime) playAt = speaker.currentTime + CUSHION;  // the first packet, or after a pause
+      // A brief underrun needs only one packet of headroom. Reserve the full
+      // startup cushion for a new stream or a long pause.
+      const late = speaker.currentTime - playAt;
+      if (late > 0 || !playAt) playAt = speaker.currentTime + (playAt && late < MAX_AHEAD ? buffer.duration : CUSHION);
       const source = speaker.createBufferSource();
       source.buffer = buffer;
       source.connect(speaker.destination);
