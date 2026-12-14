@@ -3,7 +3,7 @@
 Run `cargo test --release` from [native/](../native/). For the checks below, work from `tests/` on
 a disposable desktop. Some checks send input, access the clipboard, transfer files or change display settings.
 
-Run `node playback-check.mjs` offline to check touch drag timeouts, audio recovery and queue limits.
+Run `node playback-check.mjs` offline to check drag pacing, touch timeouts, audio recovery and queue limits.
 Run `node paired-check.mjs` with `rustc` on the path to test the host's packetizer against the
 browser's reassembly code. This test runs offline without a desktop. It covers missing, duplicated
 and reordered packets, transport resets, both WebTransport datagram APIs and the deadline

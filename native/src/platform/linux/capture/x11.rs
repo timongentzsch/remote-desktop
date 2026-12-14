@@ -23,6 +23,12 @@ fn paint_wait(moved: Option<Instant>, now: Instant) -> Option<Duration> {
     TOUCH_PAINT.checked_sub(now.saturating_duration_since(moved?))
 }
 
+// A streamed pointer can move without XDamage. Poll on the capture clock during
+// motion, but leave the next capture immediately available after an idle poll.
+fn cursor_poll(due: Instant, started: Instant, interval: Duration) -> Instant {
+    if due > started { due } else { started + interval }
+}
+
 pub fn run(mut stream: Stream) -> Result<(), String> {
     // A screen that changes size is simply captured anew.
     while capture(&mut stream).map_err(|error| format!("no Wayland compositor, and the X server: {error}"))?
@@ -141,10 +147,9 @@ fn capture(stream: &mut Stream) -> Result<Ended, Box<dyn std::error::Error>> {
         stale |= stream.refine();
 
         let mut wait = stream.patience();
-        if stale {
-            wait = wait.min(due.saturating_duration_since(Instant::now()));
-        } else if stream.settings.cursor {
-            wait = wait.min(stream.frame_interval());
+        if stale || stream.settings.cursor {
+            let next = if stale { due } else { cursor_poll(due, started, stream.frame_interval()) };
+            wait = wait.min(next.saturating_duration_since(Instant::now()));
         }
         events.wait(&x, None, wait)?;
     }
@@ -180,6 +185,18 @@ fn paint(pointer: &GetCursorImageReply, origin: (i16, i16), picture: &mut [u8], 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_only_motion_keeps_the_frame_clock_without_spinning_when_idle() {
+        let start = Instant::now();
+        let interval = Duration::from_secs(1) / 120;
+        let due = start + interval;
+        let late = start + Duration::from_millis(1);
+        assert_eq!(cursor_poll(due, late, interval), due);
+        assert_eq!(cursor_poll(due, due, interval), due + interval);
+        let idle = due + Duration::from_secs(1);
+        assert_eq!(cursor_poll(due, idle, interval), idle + interval);
+    }
 
     #[test]
     fn only_the_remaining_touch_paint_interval_can_delay_capture() {

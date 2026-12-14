@@ -22,9 +22,9 @@ const SWINGS: u32 = 4;
 const STUCK: Duration = Duration::from_millis(150);
 pub(super) const ASKED: Duration = Duration::from_millis(50);
 
-// Allow a repair to leave the pacing queue before timing its round trip.
+// Only bytes that take longer than the normal retry allowance need extra time.
 fn repair_delay(bytes: usize, kbps: u32) -> Duration {
-    Duration::from_secs_f64(bytes as f64 / rate::bytes_per_second(kbps).max(1) as f64).min(STUCK)
+    Duration::from_secs_f64(bytes as f64 / rate::bytes_per_second(kbps).max(1) as f64).min(STUCK).saturating_sub(ASKED)
 }
 
 /// Per-piece decay of the measured payload and wire sizes.
@@ -228,7 +228,8 @@ impl<'a> Datagrams<'a> {
         }
         // Of the moments noted, the latest that is long enough ago says what should be done with by now.
         // A growing queue also increases measured jitter. Do not let it extend its own deadline indefinitely.
-        let slack = patience.max((SWINGS * fared.swing).min(STUCK));
+        let margin = patience.min(fared.shortest.max(rate::QUEUE_WARNING));
+        let slack = margin.max((SWINGS * fared.swing).min(STUCK));
         let deadline = fared.shortest + slack;
         rate::trim_history(&mut self.given, now, deadline);
         let done = self.written.saturating_sub(fared.under_way) + rate::bytes_per_second(kbps) * STRAGGLERS / 1000;
@@ -322,8 +323,9 @@ mod tests {
 
     #[test]
     fn repair_wait_tracks_the_wire_size_but_has_a_deadline() {
-        assert_eq!(repair_delay(10_000, 1000), Duration::from_millis(80));
-        assert_eq!(repair_delay(100_000, 500), STUCK);
+        assert_eq!(repair_delay(1_000, 1000), Duration::ZERO);
+        assert_eq!(repair_delay(10_000, 1000), Duration::from_millis(80) - ASKED);
+        assert_eq!(repair_delay(100_000, 500), STUCK - ASKED);
     }
 
     #[test]

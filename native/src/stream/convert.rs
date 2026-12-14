@@ -148,6 +148,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mapped_rows_ignore_padding_in_both_colour_modes() {
+        let (width, height) = (70, 6);
+        let packed = width * BYTES_PER_PIXEL;
+        let convert = |stride, stacked: bool| {
+            let mut pixels = vec![0xff; stride * height];
+            for (y, row) in pixels.chunks_exact_mut(stride).enumerate() {
+                for (x, byte) in row[..packed].iter_mut().enumerate() {
+                    *byte = (x + y * 37) as u8;
+                }
+            }
+            let n = width * height * if stacked { 2 } else { 1 };
+            let mut planes = [vec![0; n], vec![0; n / 4], vec![0; n / 4]];
+            let mut colour = Vec::new();
+            let output = planes.each_mut().map(Vec::as_mut_slice);
+            bgrx_to_yuv(&pixels, stride, (width, height), output, stacked.then_some(&mut colour), false);
+            planes
+        };
+        for stacked in [false, true] {
+            assert_eq!(convert(packed, stacked), convert(512, stacked));
+        }
+    }
+
     /// The page's unpacking (index.html), done here: each of the four positions of a 2x2 block gets its own
     /// colour back from the stacked picture.
     fn unstack(y: &[u8], u: &[u8], v: &[u8], (width, height): (usize, usize)) -> (Vec<u8>, Vec<u8>) {

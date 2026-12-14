@@ -49,6 +49,11 @@ fn pixels(display: u32) -> (usize, usize) {
     (width, height)
 }
 
+// Virtual display handover can precede a notification. Snapshots always validate their selection.
+fn reuse_display(previous: (u32, u32), current: (u32, u32), snapshot: bool) -> bool {
+    !snapshot && current.0 != 0 && previous == current
+}
+
 /// Captures the chosen display at its size, until another is chosen, its size changes, or the stream is no longer
 /// wanted.
 pub fn run(stream: &mut Stream) -> Result<(), String> {
@@ -68,9 +73,16 @@ pub fn run(stream: &mut Stream) -> Result<(), String> {
     })
     .map_err(|reason| format!("display {display} cannot be captured: {reason}"))?;
     let mut ended = Ok(());
-    let unchanged = |stream: &Stream| super::display(stream) == Ok(display) && pixels(display) == size;
-    while stream.wanted() && unchanged(stream) {
-        let millis = stream.patience().as_millis().min(c_int::MAX as u128) as c_int;
+    let mut checked = (0, 0);
+    while stream.wanted() {
+        let layout = (super::DISPLAY_REVISION.load(Ordering::Relaxed), DISPLAY.load(Ordering::SeqCst));
+        if !reuse_display(checked, layout, stream.shared.snapshot.is_some()) {
+            if super::display(stream) != Ok(display) || pixels(display) != size {
+                break;
+            }
+            checked = layout;
+        }
+        let millis = crate::platform::poll_millis(stream.patience());
         let (mut frame, mut pixels, mut stride, mut width, mut height) =
             (std::ptr::null_mut(), std::ptr::null(), 0, 0, 0);
         match unsafe { capture_next(capture, millis, &mut frame, &mut pixels, &mut stride, &mut width, &mut height) } {
@@ -91,4 +103,19 @@ pub fn run(stream: &mut Stream) -> Result<(), String> {
     }
     unsafe { capture_stop(capture) };
     ended
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_unchanged_interactive_display_with_notifications_can_skip_a_check() {
+        let seen = (1, 7);
+        assert!(reuse_display(seen, seen, false));
+        assert!(!reuse_display(seen, seen, true));
+        assert!(!reuse_display(seen, (2, 7), false));
+        assert!(!reuse_display(seen, (1, 0), false));
+        assert!(!reuse_display((0, 0), (0, 0), false));
+    }
 }

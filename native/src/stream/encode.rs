@@ -47,11 +47,11 @@ pub const STILL_QUALITY: u32 = 12;
 /// moving picture's frames less than this (see stream/mod.rs).
 pub const LONGEST_BUFFER: u32 = 200;
 
-// On scrolling text x264 needs twice the GPU buffer to preserve detail at the same rate.
+// Give motion enough space for sharp text. Never exceed the still-picture budget.
 // Apply the same limit when opening and retuning, including after a GPU fallback.
-const SOFTWARE_BUFFER_SCALE: u32 = 2;
 fn buffer_ms(gpu: bool, requested: u32) -> u32 {
-    if gpu { requested } else { (requested * SOFTWARE_BUFFER_SCALE).min(LONGEST_BUFFER) }
+    let headroom = if gpu { requested / 2 } else { requested };
+    (requested + headroom).min(LONGEST_BUFFER)
 }
 
 /// What an encoder is opened with, as `struct encoder_setup` in encoder.h.
@@ -345,8 +345,9 @@ mod tests {
 
     #[test]
     fn software_gets_more_room_for_motion_but_never_more_than_a_still() {
-        let moving = LONGEST_BUFFER / SOFTWARE_BUFFER_SCALE;
-        assert_eq!(buffer_ms(true, moving), moving);
+        let moving = LONGEST_BUFFER / 2;
+        assert_eq!(buffer_ms(true, moving), moving + moving / 2);
+        assert_eq!(buffer_ms(true, LONGEST_BUFFER), LONGEST_BUFFER);
         assert_eq!(buffer_ms(false, moving), LONGEST_BUFFER);
         assert_eq!(buffer_ms(false, LONGEST_BUFFER), LONGEST_BUFFER);
     }

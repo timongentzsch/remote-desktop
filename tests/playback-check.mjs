@@ -1,4 +1,4 @@
-// Drive the page's real audio and drag timers without a desktop or a wall clock.
+// Drive the page's playback and drag timers without a desktop or a wall clock.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
@@ -58,6 +58,54 @@ assert.equal(delay, DRAG_WAIT);
 finishDrag();
 assert.equal(timer, undefined);
 
+// Press and release while a paint is pending. Each refresh gets one new position.
+for (const fps of [60, 120]) {
+  let paint, held = false, time = 0, closed = 0;
+  const drawn = [];
+  class VideoDecoder {
+    constructor({ output }) { this.output = output; }
+    configure() { this.state = 'configured'; }
+    decode({ timestamp }) { this.output({ timestamp, close() { closed++; } }); }
+    close() {}
+  }
+  const { player, tag, TAG_HEAD } = runInNewContext(
+    section('const PADDING =', 'const SOUND_RATE') + section('const DECODE_BACKLOG', '// ---- Video over UDP') + `
+    const tag = new Uint8Array(TAG_HEAD + VIDEO_HEAD + TAG_TAIL);
+    tag[0] = VIDEO; tag[3] = VIDEO_HEAD; tag[TAG_HEAD] = AVC;
+    ({ player: videoPlayer(), tag, TAG_HEAD })`, {
+      settings: { fps: { value: fps } }, VideoDecoder, EncodedVideoChunk: class { constructor(data) { return data; } },
+      performance: { now: () => time }, requestAnimationFrame(resolve) { paint = resolve; }, clearInterval,
+      canvas: {}, context: { drawImage(frame) { drawn.push(frame.timestamp / 1000); } },
+      drag: new Map(), buttonHeld: () => held,
+    });
+  const tick = async () => {
+    time += 1000 / fps;
+    paint(time);
+    await new Promise(setImmediate);
+  };
+  player.feed(tag);
+  tag[TAG_HEAD + 1] = 1;
+  const feed = id => { tag[6] = id; player.feed(tag); };
+  feed(1);
+  feed(2);
+  held = true;
+  feed(3);
+  await tick();
+  assert.deepEqual(drawn, [1, 3]);
+  feed(4);
+  held = false;
+  await tick();
+  assert.deepEqual(drawn, [1, 3, 4]);
+  // A delayed delivery immediately after a draw is still part of the motion.
+  time += 1.5 * 1000 / fps;
+  feed(5);
+  assert.equal(drawn.length, 3);
+  await tick();
+  assert.equal(drawn.at(-1), 5);
+  player.close();
+  assert.equal(closed, 5);
+}
+
 let now = 0, closed = 0, connected;
 const starts = [];
 class AudioContext extends EventTarget {
@@ -101,4 +149,4 @@ assert.ok(connected && connected !== first);
 assert.equal(starts.at(-1), now + .07);
 sound.close();
 assert.equal(connected, null);
-console.log('Passed drag synchronization, bounded fallback, audio recovery, queue and buffer checks.');
+console.log('Passed drag synchronization, bounded fallback, 60/120 Hz pacing, audio recovery, queue and buffer checks.');

@@ -578,7 +578,8 @@ function videoPlayer(failed) {
   const pending = [], interval = 1000 / settings.fps.value;
   const jitterFloor = interval / 3;
   let previous, jitter = 0, refresh;
-  let presenting = false, generation = 0, last = -Infinity;
+  let presenting = false, generation = 0, lastDraw = -Infinity;
+  const dragging = () => drag.size || buttonHeld();
   const drop = () => pending.shift().frame.close();
   function discard() {
     clearInterval(refresh);
@@ -588,7 +589,7 @@ function videoPlayer(failed) {
     decoded = decodeTime = 0;
     previous = undefined;
     jitter = 0;
-    last = -Infinity;
+    lastDraw = -Infinity;
   }
   const decoder = new VideoDecoder({
     async output(frame) {
@@ -606,22 +607,20 @@ function videoPlayer(failed) {
       if (presenting) return;
       presenting = true;
       try {
+        // Wait only once per paint. A drag may start or end while we wait.
+        if (!stacked && !dragging() && arrived - lastDraw < 2 * interval) await new Promise(requestAnimationFrame);
         while (pending.length) {
-          // Draw a drag immediately, then wait for paint before replacing it. Waiting on
-          // both sides of a jitter threshold can skip a refresh each time it changes.
-          const dragging = drag.size || buttonHeld();
-          if (!stacked && !dragging && pending[0].arrived - last < 2 * interval) await new Promise(requestAnimationFrame);
-          if (!pending.length) break;  // reconfigured or closed
+          const active = dragging();
           // When a drag catches up in a burst, present its newest complete position.
-          if (pending.length > 1 && (dragging || performance.now() - pending[0].arrived > interval + Math.max(jitterFloor, jitter))) drop();
+          lastDraw = performance.now();
+          if (pending.length > 1 && (active || lastDraw - pending[0].arrived > interval + Math.max(jitterFloor, jitter))) drop();
           const next = pending.shift(), current = generation;
-          last = next.arrived;
           if (stacked && unpacker) {
             decodeTime += await unpacker(next.frame, (...args) => current === generation && draw(next.move, ...args));
           } else {
             draw(next.move, next.frame, next.frame.displayWidth, next.frame.displayHeight);
             next.frame.close();
-            if (dragging) await new Promise(requestAnimationFrame);
+            if (active || pending.length) await new Promise(requestAnimationFrame);
           }
         }
       } finally {

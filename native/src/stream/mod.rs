@@ -86,7 +86,7 @@ const EFFORT_FRAMES: u32 = 60;
 const POOR_WINDOW_DIVISOR: u32 = 4;
 const STEP_COST: u32 = 2;
 
-/// Fallback for high refresh rates the display or encoder cannot sustain.
+/// Fallback for high refresh rates the encoder cannot sustain.
 const STEADY_FPS: u32 = 60;
 /// The effort a stream begins at: superfast, whose fewer bits are worth its little more time where that fits.
 const FIRST_EFFORT: u32 = 1;
@@ -154,9 +154,6 @@ struct Weighed {
     time: Duration,
     bytes: u64,
     span: Duration,
-    /// Of the gaps between those frames, how many came at the wanted rate, and how many at `STEADY_FPS`.
-    quick: u32,
-    steady: u32,
 }
 
 impl Weighed {
@@ -181,14 +178,6 @@ impl Weighed {
     }
 }
 
-/// Whether more frames a second than `STEADY_FPS` keep their pace: each is encoded within its interval, and the
-/// screen gives them that often. A screen that refreshes at the steady rate showed many gaps of that length
-/// among the last frames (`steady`) and none shorter (`quick`); frames merely far apart, as typing makes them,
-/// say nothing.
-fn keeps_pace(fps: u32, average: Duration, quick: u32, steady: u32) -> bool {
-    fps <= STEADY_FPS || (average <= Duration::from_secs(1) / fps && (quick > 0 || steady < EFFORT_FRAMES / 2))
-}
-
 /// Give software encoding another chance after a transient load spike.
 fn next_effort(effort: u32, average: Duration, budget: Duration, coarse: bool, rested: bool) -> u32 {
     if average > budget {
@@ -211,6 +200,7 @@ enum Frame {
 
 pub struct Stream {
     pub settings: Settings,
+    requested_fps: u32,
     pub shared: Arc<Shared>,
     /// Set by a capture whose pixels come red, green, blue, as some renderers read them, not blue, green, red.
     pub red_first: bool,
@@ -269,6 +259,7 @@ impl Stream {
     pub fn new(settings: Settings, shared: Arc<Shared>, sink: Sink) -> Self {
         let now = Instant::now();
         Self {
+            requested_fps: settings.fps,
             settings,
             shared,
             red_first: false,
@@ -367,10 +358,17 @@ impl Stream {
         self.shared.fresh.load(Ordering::Acquire) || self.shared.recover.load(Ordering::Acquire)
     }
 
-    /// A large rate cut during repair can leave even a single full-size keyframe
+    /// A large rate cut can leave even a single full-size keyframe
     /// too big for the new link. Keep the old bits per pixel at the new budget.
-    fn fit_repair(&mut self, rate: u32) {
+    fn fit_cut(&mut self, rate: u32) {
         if !self.settings.auto_size || rate == 0 || rate >= self.settings.kbps / 2 {
+            return;
+        }
+        // A cut to spare capacity need not disturb a light workload. A repair
+        // can cost a full keyframe even when the preceding motion was cheap.
+        if !self.repair_requested()
+            && (self.weighed.span.is_zero() || crate::rate::kbps(self.weighed.bytes, self.weighed.span) <= rate as f64)
+        {
             return;
         }
         let from = self.settings.height.unwrap_or_else(|| self.fit_display(self.screen).1);
@@ -396,8 +394,8 @@ impl Stream {
 
     /// Open the encoder on the first frame or after a change of size or settings.
     fn ready(&mut self, width: usize, height: usize) -> bool {
-        if self.encoder.is_some() && self.repair_requested() {
-            self.fit_repair(self.shared.kbps.load(Ordering::Relaxed));
+        if self.encoder.is_some() {
+            self.fit_cut(self.shared.kbps.load(Ordering::Relaxed));
         }
         if (self.encoder.is_none() || self.screen != (width, height) || self.reopen)
             && let Err(reason) = self.open(width, height)
@@ -455,10 +453,7 @@ impl Stream {
             return;
         }
         let now = Instant::now();
-        let steady = Duration::from_secs(1) / STEADY_FPS;
         self.weighed.span += gap.unwrap_or(self.frame_interval());
-        self.weighed.quick += gap.is_some_and(|gap| gap < steady * 3 / 4) as u32;
-        self.weighed.steady += gap.is_some_and(|gap| gap >= steady * 3 / 4 && gap < steady * 5 / 4) as u32;
         let climbing = self.shared.climbing.load(Ordering::Relaxed);
         if climbing {
             self.needs_rate = false;
@@ -486,10 +481,20 @@ impl Stream {
         let weighed = std::mem::take(&mut self.weighed);
         let (average, budget) = (weighed.time / weighed.frames, self.frame_interval() / 2);
         let mostly_coarse = weighed.coarse * 2 > weighed.frames;
-        if !keeps_pace(self.settings.fps, average, weighed.quick, weighed.steady) {
-            warn!("{} frames a second do not fit here: {STEADY_FPS} from now on", self.settings.fps);
+        // Share the software preset cooldown. A slower source alone says
+        // nothing about how quickly the next gesture can be encoded.
+        if self.settings.fps > STEADY_FPS && average > self.frame_interval() {
+            self.effort_rest.begin(now);
             self.settings.fps = STEADY_FPS;
             self.motion_fps = STEADY_FPS;
+            return;
+        }
+        if self.settings.fps < self.requested_fps
+            && self.effort_rest.over(now)
+            && average * STEP_COST < Duration::from_secs(1) / self.requested_fps
+        {
+            self.settings.fps = self.requested_fps;
+            self.motion_fps = self.requested_fps;
             return;
         }
         self.needs_rate = false;
@@ -780,13 +785,18 @@ mod tests {
     }
 
     #[test]
-    fn more_frames_than_the_steady_rate_are_kept_only_where_they_fit() {
-        let (quick, slow) = (Duration::from_millis(6), Duration::from_millis(11));
-        assert!(keeps_pace(60, slow * 2, 0, 59), "the steady rate always");
-        assert!(keeps_pace(120, quick, 40, 10), "frames that came quickly and were encoded in time");
-        assert!(!keeps_pace(120, slow, 40, 10), "encoded too slowly");
-        assert!(!keeps_pace(120, quick, 0, 50), "a screen that refreshes 60 times a second");
-        assert!(keeps_pace(120, quick, 0, 5), "frames far apart say nothing");
+    fn slow_content_does_not_cap_future_motion_but_a_slow_encoder_does() {
+        let settings = Settings { fps: 120, auto_size: false, ..auto_size_settings() };
+        let mut stream = Stream::new(settings, Arc::new(Shared::default()), Box::new(|_| true));
+        for (cost, expected) in [(6, 120), (11, 60), (3, 60), (2, 120)] {
+            if cost == 2 {
+                stream.effort_rest.until = Instant::now();
+            }
+            for _ in 0..EFFORT_FRAMES {
+                stream.weigh_effort(Some(Duration::from_secs(1) / 60), Duration::from_millis(cost), false, false);
+            }
+            assert_eq!(stream.settings.fps, expected);
+        }
     }
 
     #[test]
@@ -843,21 +853,31 @@ mod tests {
     }
 
     #[test]
-    fn only_large_cuts_shrink_automatic_repairs_and_they_can_skip_steps() {
+    fn only_large_cuts_shrink_auto_size_and_they_can_skip_steps() {
         let mut stream = Stream::new(auto_size_settings(), Arc::new(Shared::default()), Box::new(|_| true));
         stream.screen = (1920, 1080);
         stream.settled = Some(720);
-        stream.fit_repair(0);
-        stream.fit_repair(1500);
+        stream.fit_cut(0);
+        stream.fit_cut(1500);
         stream.settings.auto_size = false;
-        stream.fit_repair(500);
+        stream.fit_cut(500);
         assert!(!stream.reopen);
         stream.settings.auto_size = true;
-        stream.fit_repair(500);
+        stream.weighed.span = Duration::from_secs(1);
+        stream.weighed.bytes = crate::rate::bytes_per_second(500);
+        stream.fit_cut(500);
+        assert!(!stream.reopen, "the new budget still fits");
+        stream.weighed.bytes *= 2;
+        stream.fit_cut(500);
         assert!(stream.reopen);
         assert_eq!(stream.settled, None);
         assert_eq!(stream.settings.height, Some(540));
         assert_eq!(stream.settings.kbps, 500);
+
+        stream.shared.recover.store(true, Ordering::Relaxed);
+        stream.weighed = Weighed::default();
+        stream.fit_cut(200);
+        assert_eq!(stream.settings.height, Some(360));
     }
 
     /// Retain only movement tags. A hosted capture stops after the first video frame.

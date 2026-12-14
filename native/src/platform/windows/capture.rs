@@ -151,8 +151,8 @@ fn capture(
     let started = Instant::now();
     let mut due = started;
     let mut check_displays = started + CHECK_DISPLAYS;
-    let mut picture = Picture::default();
     let mut staging = None;
+    let mut movement = 0;
     let mut cursor = LocalCursor::default();
     while stream.wanted() && !closed.load(Ordering::Relaxed) {
         let now = Instant::now();
@@ -163,30 +163,39 @@ fn capture(
             check_displays = now + CHECK_DISPLAYS;
         }
         let ready = if now >= due { latest.lock().unwrap().take() } else { None };
-        if let Some((frame, movement)) = ready {
+        let fresh = ready.is_some();
+        if let Some((frame, tag)) = ready {
             let frame = frame?;
             if frame.ContentSize()? != size {
+                frame.Close()?;
                 break;
             }
             let surface: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
             let texture: ID3D11Texture2D = unsafe { surface.GetInterface() }?;
-            take(context, device, &texture, &mut staging, &mut picture)?;
-            picture.movement = movement;
+            if staging.is_none() {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                unsafe { texture.GetDesc(&mut desc) };
+                desc.Usage = D3D11_USAGE_STAGING;
+                desc.BindFlags = 0;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                desc.MiscFlags = 0;
+                unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) }?;
+            }
+            unsafe { context.CopyResource(staging.as_ref().unwrap(), &texture) };
+            movement = tag;
             frame.Close()?;
             due = next_frame(due, now, stream.frame_interval());
+        }
+        if let Some(texture) = &staging {
             if !stream.settings.cursor {
                 cursor.update(stream, monitor);
             }
-            let (width, height) = picture.size;
-            stream.picture(&picture.bytes, width * 4, width, height, picture.movement);
-        } else if picture.bytes.is_empty() && started.elapsed() >= FIRST_PICTURE {
+            // Keep the last texture and its input tag for a resize or colour change while idle.
+            if fresh || stream.refine() {
+                present(context, texture, stream, movement)?;
+            }
+        } else if started.elapsed() >= FIRST_PICTURE {
             return Err("no first frame from Windows Graphics Capture".into());
-        } else if !picture.bytes.is_empty() && !stream.settings.cursor {
-            cursor.update(stream, monitor);
-        }
-        if stream.refine() && !picture.bytes.is_empty() {
-            let (width, height) = picture.size;
-            stream.picture(&picture.bytes, width * 4, width, height, picture.movement);
         }
         let mut wait = stream.patience().min(LONGEST_WAIT);
         if latest.lock().unwrap().is_some() {
@@ -197,46 +206,27 @@ fn capture(
     Ok(())
 }
 
-#[derive(Default)]
-struct Picture {
-    movement: u32,
-    bytes: Vec<u8>,
-    size: (usize, usize),
-}
-
-/// Copies the frame's texture into `picture`, through a texture the processor can read.
-fn take(
+/// Borrow the mapped rows directly. The stream accepts the driver's padded row pitch.
+fn present(
     context: &ID3D11DeviceContext,
-    device: &ID3D11Device,
     texture: &ID3D11Texture2D,
-    staging: &mut Option<ID3D11Texture2D>,
-    picture: &mut Picture,
+    stream: &mut Stream,
+    movement: u32,
 ) -> windows::core::Result<()> {
+    struct Unmap<'a>(&'a ID3D11DeviceContext, &'a ID3D11Texture2D);
+    impl Drop for Unmap<'_> {
+        fn drop(&mut self) {
+            unsafe { self.0.Unmap(self.1, 0) };
+        }
+    }
     let mut description = D3D11_TEXTURE2D_DESC::default();
     unsafe { texture.GetDesc(&mut description) };
-    if staging.is_none() {
-        let readable = D3D11_TEXTURE2D_DESC {
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-            ..description
-        };
-        unsafe { device.CreateTexture2D(&readable, None, Some(staging)) }?;
-    }
-    let staging = staging.as_ref().unwrap();
-    unsafe { context.CopyResource(staging, texture) };
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    unsafe { context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }?;
+    unsafe { context.Map(texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }?;
+    let _unmap = Unmap(context, texture);
     let (width, height) = (description.Width as usize, description.Height as usize);
     let pitch = mapped.RowPitch as usize;
     let rows = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * height) };
-    // The texture's rows may be padded.
-    picture.size = (width, height);
-    picture.bytes.resize(width * height * 4, 0);
-    for (copy, row) in picture.bytes.chunks_exact_mut(width * 4).zip(rows.chunks_exact(pitch)) {
-        copy.copy_from_slice(&row[..width * 4]);
-    }
-    unsafe { context.Unmap(staging, 0) };
+    stream.picture(rows, pitch, width, height, movement);
     Ok(())
 }

@@ -21,14 +21,13 @@ pub const HIGHEST: u32 = 30000;
 const START: u32 = 4000;
 const LONG_RTT: Duration = Duration::from_millis(150);
 const DISTANT_START: u32 = START / 2;
-const FIRST_REST: Duration = Duration::from_secs(1);
 
 /// Cut a window short on backpressure or confirmed queue growth.
 const WINDOW: Duration = Duration::from_millis(750);
 const SHORTEST_WINDOW: Duration = Duration::from_millis(250);
 const LATE_LIMIT: Duration = Duration::from_millis(250);
 /// A busy UDP stream can react before the queue fills and starts losing packets.
-const QUEUE_WARNING: Duration = Duration::from_millis(40);
+pub const QUEUE_WARNING: Duration = Duration::from_millis(40);
 const QUEUE_LIMIT: Duration = QUEUE_WARNING.saturating_mul(2);
 const HEAVY_LOSS: f64 = 0.1;
 /// Fraction of measured capacity to use after congestion.
@@ -236,7 +235,7 @@ impl Controller {
             window: Window::new(now, written, None),
             deliveries: VecDeque::new(),
             probe: None,
-            resting_until: now + FIRST_REST,
+            resting_until: now + SHORTEST_WINDOW,
             settled_at: now,
             patience: REST,
             raised: None,
@@ -362,8 +361,9 @@ impl Controller {
         // A shallow queue drops excess packets without raising RTT. Require
         // both substantial new loss and a delivery deficit under load.
         let mut shedding = false;
+        let delivery = self.recent_delivery(reading);
         if (self.window.frames > 0 || backed_up)
-            && let Some((rate, dropped)) = self.recent_delivery(reading)
+            && let Some((rate, dropped)) = delivery
         {
             shedding = dropped > (1.0 - USED) * target && rate < USED * target && rate + dropped >= USED * target;
             if shedding || (building && (busy || backed_up) && rate < demand / 2.0) {
@@ -390,7 +390,15 @@ impl Controller {
         let congested = collapse
             || contested
             || (queued(QUEUE_LIMIT) && arrived.is_some_and(|rate| rate < written * SHARE && rate < self.kbps as f64));
-        if !backed_up && !congested && lasted < WINDOW {
+        // Train with actual motion. Require an entire RTT of clean delivery
+        // in the short history. Keep the normal window on longer paths.
+        let trained = busy
+            && !building
+            && !self.limited
+            && self.window.frames > 0
+            && reading.round_trip.is_some_and(|rtt| rtt <= DELIVERY_SPAN)
+            && delivery.is_some_and(|(rate, lost)| rate >= target * CARRIED && lost == 0.0);
+        if !backed_up && !congested && !trained && lasted < WINDOW {
             return;
         }
         let window = std::mem::replace(&mut self.window, Window::from(reading));
@@ -666,7 +674,7 @@ mod tests {
     #[test]
     fn a_tcp_retry_cannot_jump_back_to_the_old_ceiling() {
         let start = Instant::now();
-        let at = start + FIRST_REST;
+        let at = start + WINDOW;
         let mut c = Controller::new(start, HIGHEST, 0);
         c.before = Some(HIGHEST);
         c.step(&Reading { received: Some((at, 0)), coarse: 1, ..reading(at) });
@@ -675,9 +683,32 @@ mod tests {
     }
 
     #[test]
+    fn only_clean_sustained_delivery_can_train_early() {
+        for (rtt, delivered, lost, early) in [
+            (ROUND_TRIP, 40_000, 0, true),
+            (ROUND_TRIP, 20_000, 0, false),
+            (ROUND_TRIP, 40_000, 1000, false),
+            (DELIVERY_SPAN * 2, 40_000, 0, false),
+        ] {
+            let start = Instant::now();
+            let mut c = Controller::new(start, HIGHEST, 0);
+            let at = start + SHORTEST_WINDOW;
+            c.step(&Reading { round_trip: Some(rtt), ..udp(at - DELIVERY_SPAN, 0) });
+            let trained = c.step(&Reading {
+                written: bytes_per_second(START) / 4,
+                round_trip: Some(rtt),
+                lost_bytes: lost,
+                ..udp(at, delivered)
+            });
+            assert_eq!(trained.probing, early);
+            assert_eq!(trained.kbps, START);
+        }
+    }
+
+    #[test]
     fn probes_account_for_unused_capacity_and_feedback_delay() {
         let start = Instant::now();
-        let at = start + FIRST_REST;
+        let at = start + WINDOW;
         let busy = bytes_per_second(START);
         for (written, rtt, target) in [(1, ROUND_TRIP, 4800), (busy, ROUND_TRIP, 8000), (busy, QUEUE_WARNING * 2, 6000)]
         {
@@ -784,7 +815,7 @@ mod tests {
         for (delivered, demand) in [(previous, true), (previous, false), (START, true)] {
             let mut c = Controller::new(start, HIGHEST, 0);
             c.before = Some(previous);
-            let at = start + FIRST_REST;
+            let at = start + WINDOW;
             let sample = |now, bytes, coarse| Reading { lost: Some(0.02), coarse, ..udp(now, bytes) };
             c.step(&sample(at, 0, 1));
             let probe = c.probe.as_ref().unwrap();
@@ -806,7 +837,7 @@ mod tests {
     fn lowering_the_ceiling_below_a_probe_stops_its_padding() {
         let start = Instant::now();
         let mut c = Controller::new(start, HIGHEST, 0);
-        let at = start + FIRST_REST;
+        let at = start + WINDOW;
         let busy = |now| Reading { received: Some((now, 0)), coarse: 1, ..reading(now) };
         assert!(c.step(&busy(at)).probing);
         let verdict = c.step(&Reading { ceiling: START + 1, ..busy(at + TICK) });
@@ -954,7 +985,7 @@ mod tests {
         let now = Instant::now();
         let mut controller = Controller::new(now, HIGHEST, 0);
         assert!(controller.step(&reading(now)).climbing);
-        let at = now + FIRST_REST;
+        let at = now + WINDOW;
         let settled = Reading { received: Some((at, 0)), ..reading(at) };
         assert!(!controller.step(&settled).climbing);
         let at = at + WINDOW;
@@ -967,7 +998,7 @@ mod tests {
         let start = Instant::now();
         let mut controller = Controller::new(start, HIGHEST, 0);
         let busy = |now| Reading { lost: Some(0.02), coarse: 1, ..udp(now, 0) };
-        let at = start + FIRST_REST;
+        let at = start + WINDOW;
         assert!(controller.step(&busy(at)).probing);
         controller.recovering(&busy(at));
         let repair = controller.step(&busy(at + SHORTEST_WINDOW));
@@ -981,7 +1012,7 @@ mod tests {
     fn recovery_respects_round_trips_and_existing_backoff() {
         let now = Instant::now();
         let mut c = Controller::new(now, HIGHEST, 0);
-        let at = now + FIRST_REST;
+        let at = now + WINDOW;
         for (rtt, pause) in [(ROUND_TRIP, SHORTEST_WINDOW), (WINDOW / 2, WINDOW), (REST, WINDOW * 2)] {
             c.recovering(&Reading { round_trip: Some(rtt), ..reading(at) });
             assert_eq!(c.resting_until, at + pause);

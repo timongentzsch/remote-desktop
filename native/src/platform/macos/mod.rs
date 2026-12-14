@@ -4,7 +4,7 @@
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub use super::unix::{fd, hostname, serve_quietly, without_echo};
 use crate::screen::Screen;
@@ -40,6 +40,9 @@ struct Rect {
 /// The most displays macOS drives at once that are listed.
 const MOST_DISPLAYS: usize = 16;
 
+/// Zero until notifications are available. Each capture tracks the last layout it checked.
+static DISPLAY_REVISION: AtomicU32 = AtomicU32::new(0);
+
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGGetActiveDisplayList(most: u32, displays: *mut u32, count: *mut u32) -> i32;
@@ -51,14 +54,17 @@ unsafe extern "C" {
 
 /// Serves for good, on another thread: this one, the program's first, runs its run loop. macOS tells a program
 /// through that loop which displays have come and gone, and without it the list of displays here stopped
-/// following them once a virtual display was made a second time (macOS 27): the list kept one that had gone,
-/// and no session found a display to capture until the host was started again. Asking to be told of such
-/// changes is what gives the loop something to wait for; nothing is done when told.
+/// following them once a virtual display was made a second time (macOS 27). The callback also lets capture
+/// avoid enumerating displays and copying their modes on every frame.
 pub fn run_main(serve: impl FnOnce() + Send + 'static) -> ! {
-    extern "C" fn told(_display: u32, _change: u32, _with: *mut c_void) {}
+    extern "C" fn told(_display: u32, _change: u32, _with: *mut c_void) {
+        DISPLAY_REVISION.fetch_add(1, Ordering::Relaxed);
+    }
     std::thread::spawn(serve);
     unsafe {
-        CGDisplayRegisterReconfigurationCallback(told, std::ptr::null_mut());
+        if CGDisplayRegisterReconfigurationCallback(told, std::ptr::null_mut()) == 0 {
+            DISPLAY_REVISION.fetch_add(1, Ordering::Relaxed);
+        }
         CFRunLoopRun();
     }
     loop {
