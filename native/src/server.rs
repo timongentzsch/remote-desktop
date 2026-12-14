@@ -122,9 +122,7 @@ impl Host {
 
 /// The host of a desktop session: serves it for as long as the session lasts.
 pub fn run(address: &str) -> ! {
-    platform::serve_quietly();
-    platform::await_desktop();
-    platform::restore_leftovers();
+    platform::prepare_desktop();
     let host = Host::open();
     thread::spawn({
         let host = host.clone();

@@ -1078,11 +1078,12 @@ let colourDetail = 'full';  // as the stream's latest decoder configuration says
 function showStatistics(frames, parts, received, allowed, heldBack, way) {
   const delay = Math.round(Object.values(parts).reduce((sum, part) => sum + part));
   const slow = heldBack && allowed < SLOW_RATE;
-  const megabits = kbps => (kbps / 1000).toFixed(1);
+  const mbps = kbps => (kbps / 1000).toFixed(1) + ' Mbit/s';
+  const rate = mbps(received), limit = mbps(allowed);
   document.body.classList.toggle('slow', slow);
   $('now-fps').textContent = `${frames} fps`;
   $('now-delay').textContent = `${delay} ms`;
-  $('now-bitrate').textContent = `${megabits(received)} Mbit/s`;
+  $('now-bitrate').textContent = rate;
   const [width, height, ratio] = clientWindow ?? [];
   const requested = clientWindow &&
     (Math.abs(sourceSize.width - width * ratio) > 1 || Math.abs(sourceSize.height - height * ratio) > 1)
@@ -1090,15 +1091,17 @@ function showStatistics(frames, parts, received, allowed, heldBack, way) {
   const percent = Math.round(ratio * 100);
   const scale = Number.isFinite(windowsScale) ? `, Windows scale ${windowsScale}%${windowsScale !== percent ? ` (${percent}% requested)` : ''}` : '';
   $('now-picture').textContent =
-    `${canvas.width} × ${canvas.height}${requested}${scale}, ${colourDetail} colour detail, ${way}, up to ${megabits(allowed)} Mbit/s`;
-  $('notice').textContent = `This connection carries about ${megabits(allowed)} Mbit/s. Moving pictures are softened so the session stays responsive.`;
+    `${canvas.width} × ${canvas.height}${requested}${scale}, ${colourDetail} colour detail, ${way}, up to ${limit}`;
+  $('notice').textContent = `This connection carries about ${limit}. Moving pictures are softened so the session stays responsive.`;
   // A phone's pill is short enough to leave the trackpad's buttons beside it free; in the trackpad's column it
   // says only what the menu below it does not: no way, a state without its numbers, a transfer alone.
   const side = document.body.classList.contains('side');
-  const numbers = [`${frames} fps`, `${delay} ms`, ...(TOUCH ? [] : [`${megabits(received)} Mbit/s`]), ...(side ? [] : [way])];
-  const shown = problems.length ? ['View only', ...(side ? [] : TOUCH ? numbers.slice(0, 1) : numbers)] : numbers;
-  const transferring = transferWords();
-  $('pill-text').textContent = slow ? `Slow link${side ? '' : ` / ${megabits(allowed)} Mbit/s`}` : (side && transferring ? [transferring] : [...shown, ...(transferring ? [transferring] : [])]).join(' / ');
+  const transferring = transferWords(), viewOnly = problems.length > 0;
+  const numbers = [`${frames} fps`, `${delay} ms`, !TOUCH && rate, !side && way];
+  if (viewOnly && (side || TOUCH)) numbers.length = side ? 0 : 1;
+  const shown = slow ? ['Slow link', !side && limit] : side && transferring ? [transferring] :
+    [viewOnly && 'View only', ...numbers, transferring];
+  $('pill-text').textContent = shown.filter(Boolean).join(' / ');
   showTransfer();
   for (const [name, value] of Object.entries(parts)) {
     settings.querySelector(`.bar .${name}`).style.setProperty('--weight', Math.max(value, 0.5));
@@ -1633,7 +1636,6 @@ function connect(retrying = false) {
   };
   const carried = {
     [SOUND](data) { sound?.play(new Uint8Array(data, 1)); },
-    [PADDING]() {},  // only there to show the host what the link carries
     [FILE]: pieceArrived,
     [CLIPBOARD](data) {
       if (!incoming) return;
@@ -1673,6 +1675,7 @@ function connect(retrying = false) {
       return;
     }
     const piece = new Uint8Array(event.data), kind = piece[0];
+    if (kind === PADDING) return; // already counted in received
     if (Object.hasOwn(carried, kind)) return carried[kind](event.data);
     if (byUdp || awaited && !begins(piece)) return;
     awaited = false;

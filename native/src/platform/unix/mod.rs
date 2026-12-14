@@ -32,9 +32,6 @@ impl Drop for DisplayGuard {
     }
 }
 
-/// The service manager, systemd or launchd, keeps what the host says.
-pub fn serve_quietly() {}
-
 /// Runs `action` with terminal echo off, if standard input is a terminal.
 pub fn without_echo<T>(action: impl FnOnce() -> T) -> T {
     let mut terminal = unsafe { std::mem::zeroed::<libc::termios>() };

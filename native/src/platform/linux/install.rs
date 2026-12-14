@@ -209,9 +209,6 @@ fn port_is_reserved() -> bool {
     port() < unprivileged
 }
 
-/// Nothing has to stop before the binary changes: a running host keeps the file it was started from.
-pub fn stop_for_update() {}
-
 /// As root, once the binary has changed: the new file gets the capability the old one had, and the hosts
 /// start again from it, the one at the login screen and that of the user whose settings these are.
 pub fn start_updated() {
@@ -248,9 +245,6 @@ pub fn restart() {
         start_without_systemd();
     }
 }
-
-/// Linux asks its user to allow nothing that the install has not set up already.
-pub fn guide() {}
 
 /// Starts the host in a session of its own, so that it outlives this terminal; `setsid` leaves once it has
 /// started it.

@@ -107,6 +107,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
         return;
     }
     connection.set_patience(SILENCE_LIMIT);
+    #[cfg(target_os = "linux")]
     platform::wake_displays(&host.input);
 
     // A client that asked to match its device is shown a screen of its window's size, where one can be made;
@@ -129,6 +130,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
     // The client is told which screens there are and which it is shown, and its pointer is placed on that one.
     let selected = settings.screen.clone();
     let outbox = Arc::new(Outbox::default());
+    #[cfg(windows)]
     if let Some(screen) = &made {
         tell_scale(&outbox, screen);
     }
@@ -335,6 +337,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
                         Ok(()) => drop(host.screens.refresh()),
                         Err(error) => warn!("the screen keeps its size: {error}"),
                     }
+                    #[cfg(windows)]
                     tell_scale(&outbox, made);
                 }
             }
@@ -375,8 +378,9 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
                 if round_trip > 0 {
                     told.quietest.fetch_min(round_trip, Ordering::Relaxed);
                 }
-                if number(3) > 0 {
-                    *told.received.lock().unwrap() = Some((Instant::now(), number(3) as u64));
+                let received = number(3);
+                if received > 0 {
+                    *told.received.lock().unwrap() = Some((Instant::now(), received as u64));
                 }
                 outbox.push_control(ws::frame(ws::TEXT, &message));
             }
@@ -418,6 +422,7 @@ fn send(
     input: &Input,
 ) -> std::io::Result<()> {
     let write = |frame: &[u8]| connection.write(frame).map(|()| ws::payload_len(frame));
+    #[cfg(target_os = "linux")]
     let mut congestion = connection.congestion();
     let ceiling = told.ceiling.load(Ordering::Relaxed);
     let mut controller = Controller::new(Instant::now(), ceiling, 0);
@@ -491,26 +496,23 @@ fn send(
         }
         frames += left;
         let now = Instant::now();
+        #[cfg(target_os = "linux")]
         congestion.review(now);
         let (coarse, held_up) = (shared.coarse.swap(0, Ordering::Relaxed), outbox.take_held_up());
         let ceiling = told.ceiling.load(Ordering::Relaxed);
-        let fared = udp.as_mut().and_then(|udp| udp.measure(now));
-        let lost_bytes = fared.as_ref().map_or(0, |(_, stats)| stats.lost);
-        let (sent, received, round_trip) = match fared {
-            Some((sent, fared)) => (sent, Some(fared.arrived), fared.round_trip),
+        let (sent, received, round_trip, lost_bytes) = match udp.as_mut().and_then(|udp| udp.measure(now)) {
+            Some((sent, fared)) => (sent, Some(fared.arrived), fared.round_trip, fared.lost),
             None => {
                 let round_trip = Duration::from_millis(told.round_trip.load(Ordering::Relaxed).into());
-                (written, *told.received.lock().unwrap(), round_trip)
+                (written, *told.received.lock().unwrap(), round_trip, 0)
             }
         };
-        let round_trip = Some(round_trip).filter(|round_trip| !round_trip.is_zero());
-        let lost = udp.as_ref().map(|udp| udp.lately);
         let reading = Reading {
             now,
             written: sent,
             received,
-            round_trip,
-            lost,
+            round_trip: (!round_trip.is_zero()).then_some(round_trip),
+            lost: udp.as_ref().map(|udp| udp.lately),
             lost_bytes,
             frames: left,
             coarse,
@@ -532,7 +534,7 @@ fn send(
         shared.kbps.store((video as f64 * share) as u32, Ordering::Relaxed);
         shared.climbing.store(verdict.climbing, Ordering::Relaxed);
         if let Some(udp) = &mut udp {
-            let (confirmed, need) = udp.feedback(now, round_trip.unwrap_or_default(), cut);
+            let (confirmed, need) = udp.feedback(now, round_trip, cut);
             shared.confirmed.store(confirmed.map_or(0, |frame| frame + 1), Ordering::Relaxed);
             if let Some(need) = need {
                 controller.recovering(&reading);
@@ -551,8 +553,9 @@ fn send(
         } else {
             LOOK
         };
-        if reported.elapsed() >= REPORT {
-            sound = rate::kbps(spoken, reported.elapsed()) as u32;
+        let elapsed = reported.elapsed();
+        if elapsed >= REPORT {
+            sound = rate::kbps(spoken, elapsed) as u32;
             spoken = 0;
             let encode = shared.encode_micros.load(Ordering::Relaxed) as f64 / 1000.0;
             if frames > 0 {
@@ -584,7 +587,7 @@ fn send(
     Ok(())
 }
 
-/// Tells the client which scale the desktop gave the screen made for it, where the desktop says.
+#[cfg(windows)]
 fn tell_scale(outbox: &Outbox, screen: &VirtualScreen) {
     if let Some(percent) = screen.scale_percent() {
         outbox.push_json(&json!(["scale", percent]));

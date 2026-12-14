@@ -217,13 +217,9 @@ fn rose(now: Option<Duration>, before: Option<Duration>, limit: Duration) -> boo
 }
 
 /// The rate in kbit/s at which bytes arrived between two marks, if they are far enough apart to tell.
-fn carried(from: Option<Mark>, to: Option<Mark>) -> Option<f64> {
-    delivered(from?, to?, SHORTEST_MEASURE)
-}
-
-fn delivered((began, before): Mark, (ended, after): Mark, minimum: Duration) -> Option<f64> {
-    let time = ended.checked_duration_since(began).filter(|time| *time >= minimum)?;
-    Some(kbps(after.saturating_sub(before), time))
+fn delivered((began, before): Mark, (ended, after): Mark) -> Option<f64> {
+    let span = ended.checked_duration_since(began)?;
+    (span >= SHORTEST_MEASURE).then(|| kbps(after.saturating_sub(before), span))
 }
 
 impl Controller {
@@ -328,10 +324,12 @@ impl Controller {
         let &(at, (bytes, lost)) = self.deliveries.front()?;
         let to = reading.received?;
         let span = to.0.checked_duration_since(at)?;
-        if span >= SHORTEST_MEASURE || reading.now.saturating_duration_since(to.0) >= DELIVERY_SPAN {
+        if !(DELIVERY_SPAN..SHORTEST_MEASURE).contains(&span)
+            || reading.now.saturating_duration_since(to.0) >= DELIVERY_SPAN
+        {
             return None;
         }
-        let rate = delivered((at, bytes), to, DELIVERY_SPAN)?;
+        let rate = kbps(to.1.saturating_sub(bytes), span);
         (rate >= LOWEST as f64).then(|| (rate, kbps(reading.lost_bytes.saturating_sub(lost), span)))
     }
 
@@ -347,27 +345,23 @@ impl Controller {
         if lasted < DELIVERY_SPAN {
             return;
         }
-        let mut arrived = carried(self.window.arrived, reading.received);
+        let mut arrived = self.window.arrived.zip(reading.received).and_then(|(from, to)| delivered(from, to));
         let written = kbps(reading.written.saturating_sub(self.window.written), lasted);
         // Once the writer is blocked its send rate can fall to zero. Use the target
         // as demand in that case, still requiring a growing queue and a delivery sample.
         let backed_up = self.window.held_up > reading.patience;
-        let demand = if backed_up { self.kbps as f64 } else { written.min(self.kbps as f64) };
-        let queued = |limit| {
-            reading.lost.is_some()
-                && (self.window.frames > 0 || backed_up)
-                && rose(reading.round_trip, self.fastest.get(), limit)
-        };
-        let building = queued(QUEUE_WARNING);
         let target = self.kbps as f64;
+        let demand = if backed_up { target } else { written.min(target) };
+        let active = self.window.frames > 0 || backed_up;
+        let fastest = self.fastest.get();
+        let queued = |limit| active && reading.lost.is_some() && rose(reading.round_trip, fastest, limit);
+        let building = queued(QUEUE_WARNING);
         let busy = written >= USED * target;
         // A shallow queue drops excess packets without raising RTT. Require
         // both substantial new loss and a delivery deficit under load.
         let mut shedding = false;
         let delivery = self.recent_delivery(reading);
-        if (self.window.frames > 0 || backed_up)
-            && let Some((rate, dropped)) = delivery
-        {
+        if active && let Some((rate, dropped)) = delivery {
             shedding = dropped > (1.0 - USED) * target && rate < USED * target && rate + dropped >= USED * target;
             if shedding || (building && (busy || backed_up) && rate < demand / 2.0) {
                 arrived = Some(rate);
@@ -392,7 +386,7 @@ impl Controller {
         let contested = busy && building && arrived.is_some_and(|rate| rate < written);
         let congested = collapse
             || contested
-            || (queued(QUEUE_LIMIT) && arrived.is_some_and(|rate| rate < written * SHARE && rate < self.kbps as f64));
+            || (queued(QUEUE_LIMIT) && arrived.is_some_and(|rate| rate < written * SHARE && rate < target));
         // Train early on clean motion, or when a confirmed step towards a
         // previous rate still leaves most pictures short of bits.
         let coarse = self.window.coarse * 2 > self.window.frames;
@@ -408,7 +402,7 @@ impl Controller {
         let window = std::mem::replace(&mut self.window, Window::from(reading));
         self.growth = if busy { Some(STEP) } else { coarse.then_some(QUALITY_STEP) };
         // Without frames the round trip says nothing about what the video does to the link.
-        let late = window.frames > 0 && rose(reading.round_trip, self.fastest.get(), LATE_LIMIT);
+        let late = window.frames > 0 && rose(reading.round_trip, fastest, LATE_LIMIT);
         let dropping = window.frames > 0 && reading.lost.is_some_and(|lost| lost > HEAVY_LOSS);
         if !backed_up && !late && !dropping && !congested {
             // Only retry early after a full window of useful delivery and a
@@ -447,11 +441,11 @@ impl Controller {
         let link_rate = if contested { link_rate.min(was as f64 * SHARE) } else { link_rate };
         self.kbps = ((SHARE * link_rate) as u32).clamp(least, self.kbps);
         self.limited = true;
-        if dropping || reading.lost.is_some() && self.kbps < was {
-            // The loss is that of a second past, and goes on being told until one has passed at the new rate.
-            self.settled_at = reading.now + SETTLING;
-        }
         if reading.lost.is_some() {
+            // The loss measurement still includes traffic at the old rate.
+            if dropping || self.kbps < was {
+                self.settled_at = reading.now + SETTLING;
+            }
             self.congested_rtt = self.congested_rtt.max(reading.round_trip);
         }
         // A confirmed collapse below even the pre-probe rate cannot be explained by
@@ -554,8 +548,8 @@ impl Controller {
 
         // A probe that ran its time is measured in its second half, one cut short in what there was of it.
         let arrival_rate = match probe.halfway {
-            Some(halfway) if clear => carried(Some(halfway), Some(probe.latest)),
-            _ => carried(Some(probe.arrived), Some(arrived)),
+            Some(halfway) if clear => delivered(halfway, probe.latest),
+            _ => delivered(probe.arrived, arrived),
         };
         let kept_pace = clear && arrival_rate.is_some_and(|rate| rate >= CARRIED * probe.kbps as f64);
         // What arrived while the link was full is all it carries, even where that is less than the rate so

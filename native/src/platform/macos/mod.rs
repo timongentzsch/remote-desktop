@@ -6,7 +6,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-pub use super::unix::{fd, hostname, serve_quietly, without_echo};
+pub use super::unix::{fd, hostname, without_echo};
 use crate::screen::Screen;
 
 /// Where the password and the certificate are kept: the user's Application Support.

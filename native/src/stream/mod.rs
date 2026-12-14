@@ -464,7 +464,8 @@ impl Stream {
             return;
         }
         let now = Instant::now();
-        self.weighed.span += gap.unwrap_or(self.frame_interval());
+        let interval = self.frame_interval();
+        self.weighed.span += gap.unwrap_or(interval);
         let climbing = self.shared.climbing.load(Ordering::Relaxed);
         if climbing {
             self.needs_rate = false;
@@ -492,11 +493,11 @@ impl Stream {
             return;
         }
         let weighed = std::mem::take(&mut self.weighed);
-        let (average, budget) = (weighed.time / weighed.frames, self.frame_interval() / 2);
+        let average = weighed.time / weighed.frames;
         let mostly_coarse = weighed.coarse * 2 > weighed.frames;
         // Share the software preset cooldown. A slower source alone says
         // nothing about how quickly the next gesture can be encoded.
-        if self.settings.fps > STEADY_FPS && average > self.frame_interval() {
+        if self.settings.fps > STEADY_FPS && average > interval {
             self.effort_rest.begin(now);
             self.settings.fps = STEADY_FPS;
             self.motion_fps = STEADY_FPS;
@@ -526,7 +527,7 @@ impl Stream {
         if defer_effort {
             return;
         }
-        let effort = next_effort(self.effort, average, budget, mostly_coarse, self.effort_rest.over(now));
+        let effort = next_effort(self.effort, average, interval / 2, mostly_coarse, self.effort_rest.over(now));
         if effort != self.effort {
             if effort < self.effort {
                 self.effort_rest.begin(now);

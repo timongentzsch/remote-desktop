@@ -158,9 +158,6 @@ pub fn stop() {
     println!("macOS keeps its permissions for remote-desktop: remove them under System Settings, Privacy & Security.");
 }
 
-/// Tailscale on a Mac lets its user have certificates.
-pub fn allow_tailscale() {}
-
 #[cfg(test)]
 mod tests {
     use super::*;

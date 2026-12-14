@@ -213,6 +213,7 @@ fn replace(program: &[u8], version: &str) {
     let old = binary.with_extension("old");
     let serves = || crate::install::ask_host(crate::port(), crate::server::MANIFEST_PATH).is_some();
     let served = serves();
+    #[cfg(windows)]
     service::stop_for_update();
     let put = fs::rename(&binary, &old).and_then(|()| fs::write(&binary, program)).and_then(|()| executable(&binary));
     service::start_updated();
@@ -225,6 +226,7 @@ fn replace(program: &[u8], version: &str) {
         println!("Version {version} is installed and running.");
         return;
     }
+    #[cfg(windows)]
     service::stop_for_update();
     let back = fs::rename(&old, &binary);
     service::start_updated();

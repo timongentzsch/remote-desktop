@@ -79,7 +79,7 @@ fn listen_everywhere() -> String {
 fn main() {
     let mut arguments = std::env::args().skip(1);
     match (arguments.next().as_deref(), arguments.next()) {
-        (None, None) => status::show(),
+        (None, None) => status::show(status::ask()),
         (Some("serve"), address) => server::run(&address.unwrap_or_else(listen_everywhere)),
         // What the system service that `install` sets up runs.
         (Some("login-screen"), address) => platform::login_screen(&address.unwrap_or_else(listen_everywhere)),
