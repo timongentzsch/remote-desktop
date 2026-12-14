@@ -88,6 +88,18 @@ await withPhone(process.argv[2], async ({ command, connect, evaluate }) => {
   await tap(await middle(`$('pill')`), 300);
   r = await evaluate(`document.body.classList.contains('panel-open')`);
   say('a tap on the pill opens the panel', r, r === true);
+  r = await evaluate(`(() => {
+    const info = $('pointer-info');
+    info.style.minHeight = '100vh'; // Force overflow even on a tall phone.
+    const panel = settings.getBoundingClientRect(), actions = $('leave').getBoundingClientRect();
+    const visible = panel.top >= visualViewport.offsetTop && panel.bottom <= visualViewport.offsetTop + visualViewport.height
+      && actions.bottom <= panel.bottom && actions.height > 0;
+    settings.scrollTop = settings.scrollHeight;
+    const reachable = settings.scrollTop > 0 && info.getBoundingClientRect().bottom <= actions.top;
+    info.style.minHeight = '';
+    return visible && reachable && $('pill').getBoundingClientRect().left >= $('fit').getBoundingClientRect().right;
+  })()`);
+  say('settings scroll within the visible area, with actions and Fit reachable', r, r);
   await tap([150, padY], 300);
   // Fit, shown while the picture is zoomed, brings it back, and the keyboard's button still takes its tap.
   await tap(await middle(`$('fit')`), 200);
@@ -125,12 +137,26 @@ await withPhone(process.argv[2], async ({ command, connect, evaluate }) => {
   say('picture, three fingers then two, moved a pixel: the zoom does not jump', { zoom: after }, Math.abs(after - 3.33) < .05);
   r = await evaluate(`(() => {
     pointer.reset();
-    const point = $('point');
-    const heights = [1, 4].map(times => { zoom = times; place(); return point.offsetHeight; });
+    const point = $('point'), previous = sourceSize;
+    sourceSize = { width: 1920, height: 1080 };
+    const check = (width, height, x, y) => [1, 4, 12, 1].every(times => {
+      zoom = times; place();
+      const p = point.getBoundingClientRect(), c = canvas.getBoundingClientRect();
+      const sx = c.width / sourceSize.width, sy = c.height / sourceSize.height;
+      return Math.abs(p.width - width * sx) < .1 && Math.abs(p.height - height * sy) < .1
+        && Math.hypot(p.left + x * sx - c.left - shownAt.x * c.width, p.top + y * sy - c.top - shownAt.y * c.height) < .1;
+    });
+    const arrow = check(16, 24, 0, 0);
+    const packet = new Uint8Array(9 + 4 * 32 * 28);
+    packet.set([POINTER, 0, 32, 0, 28, 0, 7, 0, 12]);
+    pointer.update(packet.buffer);
+    const host = check(32, 28, 7, 12);
+    sourceSize = previous;
+    zoom = 4; place();
     pointer.reset(true);
-    return [...heights, getComputedStyle(point).display];
+    return { arrow, host, streamed: getComputedStyle(point).display };
   })()`);
-  say('readable local arrow at both zooms, no overlay in Streamed', r, r.join() === '24,24,none');
+  say('both pointer shapes zoom with the desktop around their hotspots', r, r.arrow && r.host && r.streamed === 'none');
   // Model a delayed frame, a missing frame and a resolution change during a fine drag.
   r = await evaluate(`(async () => {
     pointer.reset();

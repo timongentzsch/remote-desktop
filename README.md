@@ -85,8 +85,9 @@ updates without a picture, the host retries the same display once without shape 
 Streamed shows the actual pointer in the video, including movement by someone at the host.
 The session menu shows the active mode. Changing the setting reconnects.
 
-On a phone, hold the left button and slide a second finger on the trackpad to drag. The local
-pointer moves immediately during normal use. During a drag it follows the video with the zoomed view.
+On a phone, pinch the picture to zoom the desktop and pointer together. To drag, hold the left
+button and slide a second finger on the trackpad. The local pointer usually moves immediately.
+During a drag it follows the video with the zoomed view.
 If the picture stalls, the pointer can move ahead. It realigns when the host echoes a tracked move.
 
 On Hyprland, Local hides the pointer on the host. The first viewer sets the mode until everyone
