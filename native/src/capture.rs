@@ -36,8 +36,14 @@ pub struct Settings {
 /// The heights, largest first, that the stream shrinks a picture to a step at a time while the link is weak.
 pub const HEIGHTS: [usize; 4] = [1080, 720, 540, 360];
 
+/// Cover several queued compositor frames even when touch input arrives at 120 Hz.
+#[cfg(windows)]
+const MOVE_HISTORY: usize = 16;
+
 impl Shared {
     pub fn moved(&self, count: u32) {
+        #[cfg(windows)]
+        self.record_move(count);
         #[cfg(target_os = "linux")]
         {
             *self.moved_at.lock().unwrap() = Some(Instant::now());
@@ -58,6 +64,8 @@ pub struct Shared {
     pub screens: std::sync::Arc<crate::screen::Layout>,
     /// Latest move injected for a touch client. Its video echoes the count so drags follow the picture.
     pub touch_move: AtomicU32,
+    #[cfg(windows)]
+    pub move_times: std::sync::Mutex<[(i64, u32); MOVE_HISTORY]>,
     /// X11 can report damage for the preceding move while the next one is being processed.
     #[cfg(target_os = "linux")]
     pub moved_at: std::sync::Mutex<Option<Instant>>,
