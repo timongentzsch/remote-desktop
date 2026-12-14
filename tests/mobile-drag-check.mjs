@@ -54,7 +54,8 @@ async function measure(seconds) {
     return Math.abs(tip - box.left - (x + offset) * box.width);
   };
   const times = [], moveToRefreshMs = [], driftPx = [];
-  const finger = { clientX: 110, clientY: 645, pointerId: 3, isPrimary: true, preventDefault() {} };
+  const { left, top, width, height } = pad.getBoundingClientRect();
+  const finger = { clientX: left + width / 2, clientY: top + height / 2, pointerId: 1, isPrimary: true, preventDefault() {} };
   let request, start, changedColour = false;
   function observe() {
     changedColour ||= colourDetail !== 'reduced';
