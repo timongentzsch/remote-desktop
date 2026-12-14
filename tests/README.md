@@ -45,6 +45,10 @@ The default is TCP at 2 Mbit/s. `UDP=1` allows WebTransport. Check `picture` for
 and resolution. The delayed run holds back WebSocket input to check that UDP moves cannot start a
 drag before the button press. Set `IDLE_SECONDS` to observe resolution changes after motion stops.
 
+Use `WHEEL_STEP=120` for an XTest bridge that emits one button event per wheel notch.
+The default 11-unit input models fractional scrolling. On that bridge, 300 such inputs produce
+only 27 ticks. Compare runs with the same wheel step.
+
 Compare `updates` and the p95, p99 and worst gaps in milliseconds. The test samples visible position
 changes on browser refreshes. Several draws can reach the same refresh. Click times run from button
 press to a visible colour change. Repeat each run with the same viewport, host, display mode and link.

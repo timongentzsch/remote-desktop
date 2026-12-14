@@ -97,12 +97,15 @@ export async function withPage(address, check, evaluateOptions = { awaitPromise:
     // DevTools can publish the target URL while its execution context is still about:blank.
     const wait = async condition => {
       const deadline = Date.now() + 15000;
-      while (!await evaluate(condition)) {
+      while (!await evaluate(condition).catch(error => {
+        if (/Cannot find default execution context|Execution context was destroyed/.test(error.message)) return false;
+        throw error;
+      })) {
         if (Date.now() >= deadline) throw Error('Timed out waiting for ' + condition);
         await sleep(100);
       }
     };
-    await wait("location.href !== 'about:blank' && document.readyState === 'complete'");
+    await wait("typeof connected === 'function' && document.readyState === 'complete'");
     // Logs in as the page's Connect button does, without going full screen, with the password in PASSWORD_FILE if
     // that is set; `before` chooses settings first.
     const password = process.env.PASSWORD_FILE && `login.password.value = ${JSON.stringify(readFileSync(process.env.PASSWORD_FILE, 'utf8').trimEnd())};`;

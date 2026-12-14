@@ -50,7 +50,9 @@ async function measure(seconds) {
   const error = x => {
     if (!point.getClientRects().length) throw Error('Local pointer is hidden');
     const box = canvas.getBoundingClientRect();
-    const tip = point.getBoundingClientRect().left - (parseFloat(getComputedStyle(point).translate) || 0);
+    // The hotspot offset is in the cursor's own pixels, before zoom and desktop fitting.
+    const cursor = point.getBoundingClientRect(), hotX = -parseFloat(getComputedStyle(point).translate) || 0;
+    const tip = cursor.left + hotX * cursor.width / point.offsetWidth;
     return Math.abs(tip - box.left - (x + offset) * box.width);
   };
   const times = [], moveToRefreshMs = [], driftPx = [];
