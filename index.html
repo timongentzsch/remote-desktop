@@ -180,7 +180,8 @@
   /* On a phone: the picture is moved and zoomed under a pointer that stays in the middle of what is seen of it,
      above a trackpad a quarter opaque that takes the fingers. A bar has the keys a phone's keyboard lacks. */
   .pad, .keybar, .point, .typing { display: none; }
-  .touch canvas { position: fixed; left: 0; top: 0; width: auto; height: auto; transform-origin: 0 0; pointer-events: none; }
+  .touch canvas, .point { position: fixed; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; }
+  .touch canvas { width: auto; height: auto; }
   .touch.connected .pad { display: flex; }
   /* While connected the fingers are the page's alone (see "Fingers" in the script): the browser neither zooms
      nor pans the page, marks nothing of it as text and offers no menu for what is pressed long. The panel
@@ -193,20 +194,27 @@
   .buttons { position: absolute; left: 0; right: 0; bottom: 0; display: flex; border-top: 1px solid var(--text); }
   .pad .buttons button { flex: 1 1 0; height: var(--field); border: 0; background: none; }
   .pad .buttons button + button { border-left: 1px solid var(--text); }
-  .touch .overlay { bottom: calc(var(--below, 0px) + var(--pad, 0px) - var(--control) - var(--inset)); padding: 0 var(--inset); align-items: flex-end; }
+  /* Constrain the whole menu between the visible edges and the trackpad controls, including Safari's toolbar. */
+  .touch .overlay { top: calc(var(--above, 0px) + var(--inset)); bottom: calc(var(--below, 0px) + var(--pad, 0px)); padding: 0 var(--inset); align-items: flex-end; justify-content: flex-end; }
+  .touch .offer { flex: none; }
   /* A window wider than tall has the trackpad as a column beside the picture, which takes the whole height.
      The keyboard's button and the pill share the column's top row, as they share the trackpad's top row below
      a picture; the menu opens downwards from there (see `place`), and the pill gives way to the button. */
-  .touch.side .pad { top: 0; left: auto; width: var(--side); height: auto; border-top: 0; border-left: 1px solid var(--text); }
-  .touch.side .overlay { top: var(--inset); bottom: auto; flex-direction: column-reverse; }
+  .touch.side .pad { top: var(--above, 0px); left: auto; width: var(--side); height: auto; border-top: 0; border-left: 1px solid var(--text); }
+  .touch.side .overlay { top: calc(var(--above, 0px) + 2 * var(--inset) + var(--control)); bottom: calc(var(--below, 0px) + var(--pad, 0px) + var(--inset)); flex-direction: column-reverse; }
   /* Too little left above the phone's keyboard for a trackpad: the picture and the key bar have it. */
   .touch.connected.cramped :is(.pad, .overlay) { display: none; }
   .touch.side #keys { width: var(--control); padding: 0; }
-  .touch.side .pill { max-width: calc(var(--side) - var(--control) - 2 * var(--inset) - 8px); }
-  .touch.side #pill-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .touch .panel { touch-action: pan-y; max-height: calc(100vh - var(--below, 0px) - var(--pad, 0px) - var(--edge)); overflow-y: auto; }
+  .pad .pill { min-width: 0; margin-left: auto; }
+  .pad #pill-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .touch .overlay .panel { touch-action: pan-y; overflow-y: auto; overscroll-behavior: contain; }
+  .touch .panel > * { flex: none; }
+  .touch .overlay :is(.stats, .delay, .display-info) { padding-block: 5px; }
+  .touch .actions { position: sticky; bottom: 0; border-top: 1px solid var(--line); }
+  .touch .setting:has([name=sound]) { grid-column: 1 / -1; }
+  .touch :is(.now, .legend) { flex-wrap: wrap; row-gap: 2px; }
   .touch.connected:not(.no-local-pointer) .point { display: block; }
-  .point { position: fixed; left: 0; top: 0; width: 16px; height: 24px; background: 0 0 / 100% 100% no-repeat url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 21"><path d="M.5.9v17l4.500-4 3.500 6.600 3-1.600-3.500-6.400h5.500z" fill="white" stroke="black"/></svg>'); pointer-events: none; }
+  .point { width: 16px; height: 24px; background: 0 0 / 100% 100% no-repeat url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 21"><path d="M.5.9v17l4.500-4 3.500 6.600 3-1.600-3.500-6.400h5.500z" fill="white" stroke="black"/></svg>'); }
   .touch.connected.keys .keybar { display: flex; }
   .keybar { position: fixed; left: 0; right: 0; bottom: var(--below, 0px); border-top: 1px solid var(--text); background: var(--ground); }
   .keybar button { flex: 1 1 0; min-width: 0; height: var(--key); padding: 0; border: 0; border-right: 1px solid var(--line); background: var(--ground); }
@@ -1023,6 +1031,7 @@ document.documentElement.addEventListener('pointerleave', () => showPill(atEdge 
 
 function showPanel(open) {
   settings.hidden = !open;
+  if (open) settings.scrollTop = 0;
   document.body.classList.toggle('panel-open', open);
 }
 
@@ -1040,7 +1049,7 @@ function setConnected(on, problem = '', warning = false) {
   setConnecting(false);
   if (on) {
     if (settings.closest('.connect')) {  // from the login; a reconnect leaves the panel as it is
-      $('pill').before(settings);
+      $('offer').after(settings);
       showPanel(false);
     }
     clearTimeout(peeking);
@@ -1371,8 +1380,9 @@ const pointer = (() => {
     const preferred = settings.cursor.value;
     const auto = 'Auto uses Local for control and Streamed for view-only sessions.';
     const choice = preferred === 'auto' ? auto : preferred === 'yes' ? video : local;
-    const active = streamed ? video : local;
-    const note = shared ? ' Hyprland shares one mode across viewers. Local hides the desktop pointer.' : '';
+    let active = streamed ? video : local;
+    const note = shared ? ' Hyprland shares one mode across viewers. Local hides the host pointer.' : '';
+    if (TOUCH && shared) active = streamed ? 'Streamed ·' : 'Local ·';
     info.textContent = (connected() ? active : choice) + note;
   }
   function resize() {
@@ -1381,11 +1391,6 @@ const pointer = (() => {
     const rect = canvas.getBoundingClientRect(), side = Math.max(width, height);
     const scale = clamp(pictureScale(rect.width, rect.height, sourceSize), MIN_SIDE / side, MAX_SIDE / side);
     const tip = [x, y].map(n => Math.round(n * scale));
-    if (TOUCH) {
-      Object.assign(point.style, { width: width * scale + 'px', height: height * scale + 'px',
-        translate: `-${tip[0]}px -${tip[1]}px` });
-      return;
-    }
     // Keep the native CSS cursor, even on high-DPI displays. Rebuild only when its bitmap changes size.
     const density = Math.min(devicePixelRatio, MAX_BITMAP / (side * scale));
     const w = Math.max(1, Math.round(width * scale * density)), h = Math.max(1, Math.round(height * scale * density));
@@ -1417,8 +1422,14 @@ const pointer = (() => {
     if (image.width !== width) image.width = width;
     if (image.height !== height) image.height = height;
     image.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(data, HEADER), width, height), 0, 0);
-    shape = { width, height, x: Math.min(x, width - 1), y: Math.min(y, height - 1) };
-    if (TOUCH) point.style.backgroundImage = `url(${image.toDataURL()})`;
+    const hotX = Math.min(x, width - 1), hotY = Math.min(y, height - 1);
+    if (TOUCH) {
+      // Anchor the bitmap at its hotspot so zooming never moves the click target.
+      Object.assign(point.style, { width: width + 'px', height: height + 'px', backgroundImage: `url(${image.toDataURL()})`,
+        transformOrigin: `${hotX}px ${hotY}px`, translate: `-${hotX}px -${hotY}px` });
+      return;
+    }
+    shape = { width, height, x: hotX, y: hotY };
     resize();
   }
   return { reset, update, resize, describe, get local() { return !streamed; } };
@@ -1439,6 +1450,7 @@ let viewport;
 function place() {
   if (TOUCH) {
     const seen = visualViewport, root = document.documentElement.style, keybar = $('keybar').offsetHeight;
+    root.setProperty('--above', `${seen.offsetTop}px`);
     root.setProperty('--below', `${Math.max(innerHeight - seen.height - seen.offsetTop, 0)}px`);
     const cramped = seen.height - keybar < CRAMPED, side = !cramped && innerWidth > innerHeight;
     document.body.classList.toggle('cramped', cramped);
@@ -1449,10 +1461,7 @@ function place() {
     const under = side || cramped ? keybar : $('pad').offsetHeight + keybar, height = Math.max(seen.height - under, 1);
     const scale = pictureScale(width, height) * zoom;
     viewport = { width, height, top: seen.offsetTop, scale, w: canvas.width * scale, h: canvas.height * scale };
-    // What the menu leaves free: below the pill in the trackpad's top row; in the column, the pill's row and the
-    // key bar.
-    const row = $('keys').offsetHeight + 2 * parseFloat(getComputedStyle($('pad')).paddingTop);
-    root.setProperty('--pad', `${side ? keybar + row : under}px`);
+    root.setProperty('--pad', `${under}px`);
     $('fit').hidden = zoom === 1;
     pan();
   }
@@ -1466,7 +1475,8 @@ function pan(position = shownAt) {
   const px = shownAt.x * w, py = shownAt.y * h;
   const x = begin(width, w, px), y = top + begin(height, h, py);
   canvas.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
-  $('point').style.transform = `translate(${x + px}px, ${y + py}px)`;
+  // Pointer dimensions are in host pixels, even when the video is downsampled.
+  $('point').style.transform = `translate(${x + px}px, ${y + py}px) scale(${w / sourceSize.width}, ${h / sourceSize.height})`;
 }
 addEventListener('resize', place);
 visualViewport.addEventListener('resize', place);
@@ -1963,6 +1973,7 @@ function fingerUp(event) {
   touch = null;
 }
 if (TOUCH) {
+  pad.append($('pill'));  // Share the row with Keyboard and Fit, even when the connection status is long.
   addEventListener('blur', resetFingers);
   // A finger's events go to what it first touched, and from there up to the window.
   addEventListener('pointerdown', fingerDown);
@@ -2162,7 +2173,7 @@ let displayKind, displayFallback = false, discovery, missingScreen = false, disp
 const virtualDisplay = () => settings.size.value === 'client' && !displayFallback && ['virtual', 'mirror'].includes(displayKind);
 function showDisplay() {
   const client = settings.size.value === 'client';
-  const shared = 'One screen is shared. People at the host can see your activity.';
+  const shared = 'People at the host can see this screen.';
   displayWarning = [displayFallback && 'Client sizing unavailable. Showing a host display.', missingScreen && !virtualDisplay() &&
     'Selected screen unavailable. Using the first available screen.'].filter(Boolean).join(' ');
   const message = client && !displayFallback ?
