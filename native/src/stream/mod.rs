@@ -361,7 +361,16 @@ impl Stream {
     /// A large rate cut can leave even a single full-size keyframe
     /// too big for the new link. Keep the old bits per pixel at the new budget.
     fn fit_cut(&mut self, rate: u32) {
-        if !self.settings.auto_size || rate == 0 || rate >= self.settings.kbps / 2 {
+        if !self.settings.auto_size || rate == 0 || rate >= self.settings.kbps {
+            return;
+        }
+        // At the floor a further cut has no smaller step to record its cost.
+        if self.settings.height == HEIGHTS.last().copied() {
+            let (_, failed) = self.sizes.last_mut().unwrap();
+            *failed = (*failed).min(rate);
+            return;
+        }
+        if rate >= self.settings.kbps / 2 {
             return;
         }
         // A cut to spare capacity need not disturb a light workload. A repair
@@ -381,7 +390,9 @@ impl Stream {
             self.settled = None;
             self.settings.height = Some(height);
             rest.begin(now);
-            *failed = rate;
+            // Skipped sizes did not all fail at the same bitrate. Estimate the
+            // budget for each from the pixel ratio used to choose the target.
+            *failed = rate.min((self.settings.kbps as f64 * (height as f64 / from as f64).powi(2)) as u32);
             self.reopen = true;
             if height as f64 <= target {
                 break;
@@ -475,7 +486,9 @@ impl Stream {
             self.adapt_size(now, &sample, took, true);
             return;
         }
-        if self.weighed.frames < window {
+        // A successful probe can finish just after a window boundary. Keep the
+        // motion sample until the resulting budget is known.
+        if self.weighed.frames < window || (climbing && self.settings.auto_size && self.settings.height.is_some()) {
             return;
         }
         let weighed = std::mem::take(&mut self.weighed);
@@ -878,6 +891,30 @@ mod tests {
         stream.weighed = Weighed::default();
         stream.fit_cut(200);
         assert_eq!(stream.settings.height, Some(360));
+    }
+
+    #[test]
+    fn a_second_cut_at_the_floor_does_not_lock_out_intermediate_sizes() {
+        let settings = Settings { kbps: 27_000, ..auto_size_settings() };
+        let mut stream = Stream::new(settings, Arc::new(Shared::default()), Box::new(|_| true));
+        stream.screen = (1920, 1080);
+        stream.shared.recover.store(true, Ordering::Relaxed);
+        stream.fit_cut(6_000);
+        assert_eq!(stream.settings.height, Some(360));
+        assert_eq!(stream.sizes.last().unwrap().1, 3_000);
+        stream.reopen = false;
+        stream.fit_cut(500);
+        assert!(!stream.reopen);
+
+        stream.shared.climbing.store(true, Ordering::Relaxed);
+        for _ in 0..EFFORT_FRAMES {
+            stream.weigh_effort(Some(stream.frame_interval()), Duration::ZERO, false, false);
+        }
+        assert!(!stream.reopen);
+        stream.shared.climbing.store(false, Ordering::Relaxed);
+        stream.settings.kbps = 1_250;
+        stream.weigh_effort(Some(stream.frame_interval()), Duration::ZERO, false, false);
+        assert_eq!(stream.settings.height, Some(540));
     }
 
     /// Retain only movement tags. A hosted capture stops after the first video frame.

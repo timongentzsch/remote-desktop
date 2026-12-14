@@ -23,6 +23,8 @@ Use the [test guide](../tests/README.md) for commands.
 - **Pacing.** At 120 fps, switch between slow and fast motion. Separate capture, decode and
   browser refresh rates. Check that a slow source does not cap the next gesture at 60 fps.
 - **Capacity.** Measure startup under load and after idle. Vary RTT and bandwidth together.
+  Record the first sustained resolution increase after capacity returns. Include a second
+  drop at the smallest size. Check that an RTT decrease alone cannot raise the bitrate.
   During sustained motion, step from 20 to 3 and back to 20 Mbit/s. Record visible
   updates, gaps, relative frame age and resolution after recovery. Check text after motion stops.
   On a high-delay link with a shallow queue, step from 12 to 4 and back to 12 Mbit/s. Check
@@ -38,7 +40,7 @@ Use the [test guide](../tests/README.md) for commands.
 
 ## Publishing
 
-Match the tag to the version in `native/Cargo.toml`. A candidate tag such as `v0.16.1-rc.11`
+Match the tag to the version in `native/Cargo.toml`. A candidate tag such as `v0.16.1-rc.12`
 publishes only the portable binaries as a prerelease. Check that the previous stable release
 still serves the installer and signed update manifest. Run the same checks on the stable build
 before tagging it.

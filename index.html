@@ -616,7 +616,8 @@ function videoPlayer(failed) {
           if (pending.length > 1 && (active || lastDraw - pending[0].arrived > interval + Math.max(jitterFloor, jitter))) drop();
           const next = pending.shift(), current = generation;
           if (stacked && unpacker) {
-            decodeTime += await unpacker(next.frame, (...args) => current === generation && draw(next.move, ...args));
+            const cost = await unpacker(next.frame, (...args) => current === generation && draw(next.move, ...args));
+            if (current === generation && decoded) decodeTime += cost;
           } else {
             draw(next.move, next.frame, next.frame.displayWidth, next.frame.displayHeight);
             next.frame.close();
@@ -1571,7 +1572,8 @@ function connect(retrying = false) {
     bytes = 0;
     const { frames, decode } = video.measure();
     if (!live || !host.kbps) return;
-    if (frames) send('decode', Math.round(decode * 1000));  // µs: the host weighs colour detail by it too
+    // An isolated keyframe after idle is a poor estimate of sustained decode cost.
+    if (frames > 1) send('decode', Math.round(decode * 1000));
     showStatistics(Math.round(frames * 1000 / elapsed), { encode: host.encode, send: host.send, network: roundTrip / 2, decode }, kbps, host.kbps, host.heldBack, byUdp ? 'UDP' : 'TCP');
   }, 1000);
 

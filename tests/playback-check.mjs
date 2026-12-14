@@ -62,9 +62,11 @@ assert.equal(timer, undefined);
 for (const fps of [60, 120]) {
   let paint, held = false, time = 0, closed = 0;
   const drawn = [];
+  let unpack;
   class VideoDecoder {
     constructor({ output }) { this.output = output; }
     configure() { this.state = 'configured'; }
+    reset() { this.state = 'unconfigured'; }
     decode({ timestamp }) { this.output({ timestamp, close() { closed++; } }); }
     close() {}
   }
@@ -77,6 +79,7 @@ for (const fps of [60, 120]) {
       performance: { now: () => time }, requestAnimationFrame(resolve) { paint = resolve; }, clearInterval,
       canvas: {}, context: { drawImage(frame) { drawn.push(frame.timestamp / 1000); } },
       drag: new Map(), buttonHeld: () => held,
+      unpacker(frame) { frame.close(); return new Promise(resolve => { unpack = resolve; }); },
     });
   const tick = async () => {
     time += 1000 / fps;
@@ -102,8 +105,23 @@ for (const fps of [60, 120]) {
   assert.equal(drawn.length, 3);
   await tick();
   assert.equal(drawn.at(-1), 5);
+  // Restoring motion resets the decoder while the idle colour planes are still copying.
+  const configure = stacked => {
+    tag[TAG_HEAD + 1] = 0;
+    tag[TAG_HEAD + 2] = +stacked;
+    player.feed(tag);
+    tag[TAG_HEAD + 1] = 1;
+  };
+  configure(true);
+  feed(6);
+  configure(false);
+  feed(7);
+  unpack(80);
+  await new Promise(setImmediate);
+  assert.equal(drawn.at(-1), 7);
+  assert.equal(player.measure().decode, 0);
   player.close();
-  assert.equal(closed, 5);
+  assert.equal(closed, 7);
 }
 
 let now = 0, closed = 0, connected;

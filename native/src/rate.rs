@@ -138,6 +138,8 @@ pub struct Controller {
     /// Last sustainable rate to retry after congestion.
     before: Option<u32>,
     fastest: Fastest,
+    /// Peak RTT during the last cut. Spent on the next probe.
+    congested_rtt: Option<Duration>,
 }
 
 struct Window {
@@ -240,6 +242,7 @@ impl Controller {
             patience: REST,
             raised: None,
             before: None,
+            congested_rtt: None,
             fastest: Fastest::new(now, MEMORY),
         }
     }
@@ -390,29 +393,37 @@ impl Controller {
         let congested = collapse
             || contested
             || (queued(QUEUE_LIMIT) && arrived.is_some_and(|rate| rate < written * SHARE && rate < self.kbps as f64));
-        // Train with actual motion. Require an entire RTT of clean delivery
-        // in the short history. Keep the normal window on longer paths.
-        let trained = busy
-            && !building
+        // Train early on clean motion, or when a confirmed step towards a
+        // previous rate still leaves most pictures short of bits.
+        let coarse = self.window.coarse * 2 > self.window.frames;
+        let trained = !building
             && !self.limited
             && self.window.frames > 0
             && reading.round_trip.is_some_and(|rtt| rtt <= DELIVERY_SPAN)
-            && delivery.is_some_and(|(rate, lost)| rate >= target * CARRIED && lost == 0.0);
+            && ((coarse && self.before.is_some() && reading.lost.is_some())
+                || (busy && delivery.is_some_and(|(rate, lost)| rate >= target * CARRIED && lost == 0.0)));
         if !backed_up && !congested && !trained && lasted < WINDOW {
             return;
         }
         let window = std::mem::replace(&mut self.window, Window::from(reading));
-        self.growth = if busy {
-            Some(STEP)
-        } else if window.coarse * 2 > window.frames {
-            Some(QUALITY_STEP)
-        } else {
-            None
-        };
+        self.growth = if busy { Some(STEP) } else { coarse.then_some(QUALITY_STEP) };
         // Without frames the round trip says nothing about what the video does to the link.
         let late = window.frames > 0 && rose(reading.round_trip, self.fastest.get(), LATE_LIMIT);
         let dropping = window.frames > 0 && reading.lost.is_some_and(|lost| lost > HEAVY_LOSS);
         if !backed_up && !late && !dropping && !congested {
+            // Only retry early after a full window of useful delivery and a
+            // clear RTT drop. The probe still has to prove the higher rate.
+            if self.limited
+                && !building
+                && window.frames > 0
+                && demand > 0.0
+                && self.growth.is_some()
+                && reading.lost.is_some()
+                && rose(self.congested_rtt, reading.round_trip, QUEUE_WARNING)
+                && arrived.is_some_and(|rate| rate >= demand * CARRIED)
+            {
+                self.resting_until = reading.now;
+            }
             return;
         }
         // TCP writes measure backpressure. UDP can stop writing while earlier packets drain.
@@ -439,6 +450,9 @@ impl Controller {
         if dropping || reading.lost.is_some() && self.kbps < was {
             // The loss is that of a second past, and goes on being told until one has passed at the new rate.
             self.settled_at = reading.now + SETTLING;
+        }
+        if reading.lost.is_some() {
+            self.congested_rtt = self.congested_rtt.max(reading.round_trip);
         }
         // A confirmed collapse below even the pre-probe rate cannot be explained by
         // a doubling probe alone. Retain the previous capacity for a stepped retry.
@@ -482,6 +496,7 @@ impl Controller {
             return None;
         }
         self.growth = None;
+        self.congested_rtt = None;
         self.window = Window::from(reading); // from here it shows what the probe does
         let mut factor = if self.before.is_none() { growth } else { STEP };
         // A doubled probe can build a full RTT of queue before the first ACK.
@@ -702,6 +717,39 @@ mod tests {
             });
             assert_eq!(trained.probing, early);
             assert_eq!(trained.kbps, START);
+        }
+    }
+
+    #[test]
+    fn a_clear_udp_window_after_an_rtt_drop_earns_one_probe() {
+        let start = Instant::now();
+        let now = start + WINDOW;
+        let bytes = bytes_per_second(START) * 3 / 4;
+        for (udp, rtt, delivered, probe) in [
+            (true, ROUND_TRIP, bytes, true),
+            (true, ROUND_TRIP, bytes / 2, false),
+            (true, ROUND_TRIP + QUEUE_WARNING, bytes, false),
+            (false, ROUND_TRIP, bytes, false),
+        ] {
+            let mut c = measured(start);
+            c.limited = true;
+            c.before = Some(HIGHEST);
+            c.congested_rtt = Some(ROUND_TRIP + QUEUE_LIMIT);
+            c.resting_until = start + REST;
+            let sample = Reading {
+                written: bytes,
+                received: Some((now, delivered)),
+                round_trip: Some(rtt),
+                lost: udp.then_some(0.0),
+                ..reading(now)
+            };
+            let verdict = c.step(&sample);
+            assert_eq!(verdict.probing, probe);
+            assert_eq!(verdict.kbps, START);
+            if probe {
+                assert_eq!(c.congested_rtt, None);
+                assert_eq!(c.probe.unwrap().kbps, START * 2);
+            }
         }
     }
 

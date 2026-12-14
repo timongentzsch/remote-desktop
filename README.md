@@ -114,10 +114,10 @@ the next session. The saved command contains no password.
 
 ## Picture and responsiveness
 
-Start with **Auto** for bitrate, size and colour detail. During motion, the host tests how much
-traffic the link can carry. It can reduce resolution after a sharp drop and restore full colour
-on a still desktop if the decoder supports it. Frame rate is a ceiling. At 120 fps a busy encoder
-can fall back to 60 and retry when it has spare capacity.
+Start with **Auto** for bitrate, size and colour detail. Resolution can drop quickly when
+bandwidth falls. During motion the host tests the link and can restore detail in steps.
+On a still desktop it can restore full colour if the decoder supports it. Frame rate is a
+ceiling. At 120 fps a busy encoder can fall back to 60 and retry when it has spare capacity.
 
 - **Dragging feels slow.** Move the slider toward **Response**. This can reduce text detail.
   Even with a Local pointer, the window needs a round trip. Check `tailscale ping <machine>` for a relay.
