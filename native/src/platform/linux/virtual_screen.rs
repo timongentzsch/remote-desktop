@@ -58,12 +58,14 @@ impl VirtualScreen {
 
     pub fn create(window: Window, fps: u32, _screen: Option<&str>) -> Result<Self, String> {
         let turn = DisplayGuard::take("another client has the screen made for it")?;
-        let made = if hyprland::running() {
+        // The compositor on this connection takes precedence over IPC sockets from
+        // other sessions in the same runtime directory, including a nested desktop's parent.
+        let made = if kde::offered() {
+            Made::Kwin(kwin::Output::create(window, fps)?)
+        } else if hyprland::running() {
             Made::Headless(headless::Output::create(window, fps)?)
         } else if sway_ipc::running() {
             Made::Sway(sway::Output::create(window, fps)?)
-        } else if kde::offered() {
-            Made::Kwin(kwin::Output::create(window, fps)?)
         } else if !compositor::available() {
             Made::Mode(Box::new(mode::Fitted::create(window, fps)?))
         } else if display_config::current().is_ok() {

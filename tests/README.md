@@ -3,11 +3,26 @@
 Run `cargo test --release` from [native/](../native/). For the checks below, work from `tests/` on
 a disposable desktop. Some checks send input, access the clipboard, transfer files or change display settings.
 
+Run `node playback-check.mjs` offline to check drag pacing, touch timeouts, audio recovery and queue limits.
+Run `node paired-check.mjs` with `rustc` on the path to test the host's packetizer against the
+browser's reassembly code. This test runs offline without a desktop. It covers missing, duplicated
+and reordered packets, transport resets, both WebTransport datagram APIs and the deadline
+for requesting a fresh frame. It also checks that a delayed packet can close a reported gap.
+
+On a disposable Windows or macOS desktop, set `RD_TEST_CAPTURE=1` and run
+`cargo test --release desktop_frame_echoes_input` from `native/`. This captures and encodes
+a desktop frame in memory and checks its movement tag. It runs automatically on GitHub-hosted
+Windows runners. It does not inject real input or save pixels.
+
 ## Browser checks
 
 Use Node.js 24 and Chrome. Set `CHROME` to the browser executable outside the default macOS location.
 Replace `https://HOST/` with the test host's address. Set `PASSWORD_FILE` to a file containing the
 password if needed. The runner uses a temporary browser profile and ignores certificate errors.
+
+For a [release comparison](../docs/release-candidate.md), run the base and candidate on separate
+ports. Keep display, settings and workload fixed. Alternate builds and confirm the transport
+in session statistics. Repeat across loss patterns and compare stalls as well as frame rate.
 
 ### Scrolling and dragging
 
@@ -34,6 +49,15 @@ Compare `updates` and the p95, p99 and worst gaps in milliseconds. The test samp
 changes on browser refreshes. Several draws can reach the same refresh. Click times run from button
 press to a visible colour change. Repeat each run with the same viewport, host, display mode and link.
 Close the fixture or create its stop file when done.
+
+With the same fixture, run `node mobile-drag-check.mjs https://HOST/ 7` for a three-pass drag
+at 3× zoom in mobile Chrome emulation. Set `TCP=1` to disable WebTransport. It uses host resolution,
+reduced colour and a local pointer. Arrays give the median, p95 and maximum. Compare visible updates
+per second, gaps and horizontal cursor drift in CSS pixels. At 750 ms and 3 s after release,
+check the window against both the visible pointer and the intended target. They can be
+aligned with each other while still short of the target.
+Move-to-refresh time covers only moves matched to a sampled window update. Check the match count
+and gaps together, since a freeze can hide slow moves.
 
 ### Display size and Windows scaling
 
@@ -68,7 +92,7 @@ pixel changes in the video. With input available, expect pointer pixels only in 
 Run `node fingers-check.mjs https://HOST/` for mobile Chrome emulation. It checks gestures and
 models delayed, skipped and missing frames during a zoomed drag. It intercepts input in the browser.
 
-Other browser checks cover [decoder recovery and fallback](decoder-check.mjs),
+Other browser checks cover [connection failures](startup-check.mjs), [decoder recovery and fallback](decoder-check.mjs),
 [clipboard](clipboard-check.mjs), [files](files-check.mjs) and [pointer latency](delay-check.mjs).
 
 ## Linux containers
@@ -89,4 +113,23 @@ LOSS="gemodel 1% 30%" ./loss-test.sh cubic 70 0 20 3
 The first two runs simulate random and burst loss with a 70 ms round trip and 3 ms jitter per direction.
 Compare refresh gaps as well as frame rate. Lateness is relative to the fastest frame in that run.
 The last check blocks UDP temporarily. Look for UDP, then TCP, then UDP with the session still connected.
+To vary both directions, run the same profiles on each build and alternate which runs first.
+
+```sh
+for seed in 811 933; do
+  for link in lan edge jitter upstream cellular burst long; do
+    SEED=$seed ./loss-test.sh cubic "$link" 20
+  done
+done
+```
+
+[Profiles](loss-test.sh) cover a fast LAN, a 20 ms round trip at 35 Mbit/s, jitter, input-path loss,
+a constrained link, clustered drops and long delay. They are synthetic. Seeds differ by direction.
+Use `TCP=1` for fallback, `DETAIL=1` for per-second samples. The numeric form still accepts
+RTT, loss percentage, duration and jitter. `SET` and `TELL` run JavaScript before and after the test.
+
+During continuous motion, `heldPct` counts the portion of each gap beyond 50 ms as a percentage
+of the full run, including startup and final gaps within the measurement window. This diagnostic
+is sensitive to pauses that average FPS can hide. Compare it with input delay and visible updates.
+
 See [quality-test.sh](quality-test.sh) for still-image PSNR and [rate-test.sh](rate-test.sh) for changing bandwidth.

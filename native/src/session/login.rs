@@ -55,8 +55,8 @@ impl Login {
             kbps: rate::start(ceiling),
             fps: fps.unwrap_or(FRAME_RATES[0]),
             cursor: login["cursor"] == CURSOR_PAINTED,
-            // Auto begins with full colour detail, which the stream gives up where it does not fit.
-            full_chroma: chroma != Some(CHROMA_REDUCED),
+            // Auto starts in 4:2:0 and refines stationary text in full colour.
+            full_chroma: chroma == Some(CHROMA_FULL),
             auto_chroma: !matches!(chroma, Some(CHROMA_FULL | CHROMA_REDUCED)),
             height: None,
             auto_size,
@@ -169,11 +169,12 @@ mod tests {
             "password": "secret", "fps": "30", "chroma": "auto", "size": "client", "window": [1512, 982, 2], "sound": "on"
         }));
         assert_eq!((login.password.as_str(), login.settings.fps, login.sound), ("secret", 30, true));
-        assert!(login.settings.full_chroma && login.settings.auto_chroma);
+        assert!(!login.settings.full_chroma && login.settings.auto_chroma);
         assert_eq!(login.device, Some(Window { width: 1512.0, height: 982.0, pixel_ratio: 2.0 }));
         let defaults = Login::read(&Value::Null);
         assert_eq!((defaults.settings.fps, defaults.patience, defaults.ceiling), (60, 100, rate::HIGHEST));
         assert!(defaults.settings.auto_chroma && defaults.device.is_none() && !defaults.sound);
+        assert!(Login::read(&serde_json::json!({"chroma": "444"})).settings.full_chroma);
         assert!(!Login::read(&serde_json::json!({"chroma": "420"})).settings.full_chroma);
         assert!(!Login::read(&serde_json::json!({"size": "host"})).settings.auto_size);
         assert!(!Login::read(&serde_json::json!({"size": "client"})).settings.auto_size);

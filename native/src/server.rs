@@ -122,9 +122,7 @@ impl Host {
 
 /// The host of a desktop session: serves it for as long as the session lasts.
 pub fn run(address: &str) -> ! {
-    platform::serve_quietly();
-    platform::await_desktop();
-    platform::restore_leftovers();
+    platform::prepare_desktop();
     let host = Host::open();
     thread::spawn({
         let host = host.clone();
@@ -398,8 +396,17 @@ mod tests {
 
     #[test]
     fn udp_follows_the_bound_tcp_address() {
-        let (tcp, udp) = super::listen("127.0.0.1:0");
-        assert_eq!(tcp[0].local_addr().unwrap(), udp.unwrap().local_addr().unwrap());
+        // An ephemeral port available to TCP may already belong to another UDP socket.
+        const PORT_ATTEMPTS: usize = 8;
+        for _ in 0..PORT_ATTEMPTS {
+            let (tcp, udp) = super::listen("127.0.0.1:0");
+            if matches!(&udp, Err(e) if e.kind() == std::io::ErrorKind::AddrInUse) {
+                continue;
+            }
+            assert_eq!(tcp[0].local_addr().unwrap(), udp.unwrap().local_addr().unwrap());
+            return;
+        }
+        panic!("could not find a free TCP and UDP port");
     }
 
     #[test]

@@ -67,8 +67,7 @@ const WRAPPING: u64 = 30;
 const TOKEN: usize = 16;
 const TOLD: usize = 8;
 const STATUS: u8 = 0;
-const LEGACY_MOVE: u8 = 1;
-const FIRST_MOVE: u8 = LEGACY_MOVE + 1;
+const FIRST_MOVE: u8 = STATUS + 1;
 pub const NOTHING: u32 = u32::MAX;
 
 /// What a session does with a move of the pointer that came over UDP: its count, x and y.
@@ -92,7 +91,7 @@ const KEEP_ALIVE: Duration = Duration::from_secs(5);
 
 /// Datagrams leave at this many times the session's bitrate, so that a large frame does not arrive as one
 /// burst at whatever is slowest on the way, and a small one is still out within a fraction of its interval.
-const PACE: u64 = 4;
+const PACE: u64 = 2;
 /// The most that may leave at once, in bytes: the thread wakes no more often than every millisecond.
 const BURST: f64 = 16.0 * 1024.0;
 /// How much may wait to be sent to one client. More than this is older than is worth sending.
@@ -228,9 +227,8 @@ fn configuration(counters: &Arc<Counters>) -> Result<(Arc<ServerConfig>, [u8; 32
     // Packets stay at the size every path takes. Trying larger ones pays little, and the connection takes
     // lost large packets for a path that drops them, which a link that merely loses packets is not.
     transport.mtu_discovery_config(None);
-    // A packet counts as lost when it is this many round trips late. Nothing is sent again here, so there is
-    // no hurry to know; and on a way whose round trip swings, the usual patience of an eighth more takes
-    // packets for lost that are merely late, which then looks like a link that loses heavily.
+    // Allow reordering, but retire losses promptly. They count against the video
+    // budget until declared lost and can otherwise delay the recovery frame.
     transport.time_threshold(LATE);
     transport.packet_threshold(OVERTAKEN);
     let mut configuration =
@@ -325,7 +323,8 @@ impl Link {
 
     /// How what was sent has fared. `None` while no client is bound.
     pub fn fared(&self, now: Instant) -> Option<Fared> {
-        let counts = self.counts.lock().unwrap().clone()?;
+        let guard = self.counts.lock().unwrap();
+        let counts = guard.as_ref()?;
         let (sent, acknowledged) = (counts.sent.load(Ordering::Relaxed), counts.acknowledged.load(Ordering::Relaxed));
         let lost = counts.lost.load(Ordering::Relaxed);
         let under_way = self.queued.load(Ordering::Relaxed) + counts.flight.load(Ordering::Relaxed);
@@ -342,12 +341,21 @@ impl Link {
         })
     }
 
-    /// Queues a datagram ahead of what waits: sound, which is small and must not wait behind a frame.
-    pub fn send_ahead(&self, datagram: Vec<u8>, kbps: u32) {
+    /// A restart or repair only depends on pictures the client already has.
+    /// Drop stale video and probe padding, preserving prioritized audio.
+    pub fn discard_video(&self) {
+        let mut waiting = self.waiting.lock().unwrap();
+        waiting.retain(|packet| packet.first() == Some(&crate::ws::SOUND));
+        self.queued.store(waiting.iter().map(|packet| packet.len() as u64).sum(), Ordering::Relaxed);
+    }
+
+    /// Prioritize sound over video without reversing a burst of audio packets.
+    pub fn send_sound(&self, datagram: Vec<u8>, kbps: u32) {
         self.kbps.store(kbps, Ordering::Relaxed);
         let mut waiting = self.waiting.lock().unwrap();
         self.queued.fetch_add(datagram.len() as u64, Ordering::Relaxed);
-        waiting.push_front(datagram);
+        let at = waiting.partition_point(|packet| packet.first() == Some(&crate::ws::SOUND));
+        waiting.insert(at, datagram);
         drop(waiting);
         self.shared.waker.wake();
     }
@@ -470,7 +478,7 @@ impl Client {
             }
             kind => {
                 if let Some((expected, moved)) = &*link.moved.lock().unwrap()
-                    && (kind == LEGACY_MOVE || kind == *expected)
+                    && kind == *expected
                 {
                     moved((value >> 32) as u32, (value >> 16) as u16, value as u16);
                 }
@@ -492,30 +500,33 @@ impl Client {
             return None; // what waits is for the connection that has the link
         }
         let link = self.link.as_ref()?;
-        let pace = (crate::rate::bytes_per_second(link.kbps.load(Ordering::Relaxed)) * PACE) as f64; // bytes a second
+        // A burst of recovery packets can overflow the same queue that lost the picture.
+        let factor = if link.status().1 == NOTHING { PACE } else { 1 };
+        let pace = (crate::rate::bytes_per_second(link.kbps.load(Ordering::Relaxed)) * factor) as f64;
         self.allowance = (self.allowance + pace * now.duration_since(self.paced).as_secs_f64()).min(BURST);
         self.paced = now;
         if let Some(room) = self.quic.datagrams().max_size() {
             link.room.store((room as u32).saturating_sub(1), Ordering::Relaxed); // less the byte that names the session
         }
         let mut waiting = link.waiting.lock().unwrap();
-        while let Some(next) = waiting.front() {
+        while !waiting.is_empty() {
             if self.allowance < 0.0 {
                 // The debt is paid off at the pace, a millisecond at the least.
                 let wait = Duration::from_secs_f64(-self.allowance / pace.max(1.0));
                 return Some(now + wait.max(Duration::from_millis(1)));
             }
-            self.allowance -= next.len() as f64;
-            link.queued.fetch_sub(next.len() as u64, Ordering::Relaxed);
-            let datagram: Bytes = [&[SESSION][..], next].concat().into();
+            let mut datagram = waiting.pop_front().unwrap();
+            let size = datagram.len();
+            self.allowance -= size as f64;
+            link.queued.fetch_sub(size as u64, Ordering::Relaxed);
+            datagram.reserve_exact(1); // video already reserved the prefix
+            datagram.insert(0, SESSION);
             // One too large for the path is simply lost.
-            if self.quic.datagrams().send(datagram, true).is_ok() {
-                self.counts.flight.fetch_add(next.len() as u64 + WRAPPING, Ordering::Relaxed);
+            if self.quic.datagrams().send(datagram.into(), true).is_ok() {
+                self.counts.flight.fetch_add(size as u64 + WRAPPING, Ordering::Relaxed);
             }
             // Do not let QUIC pack a small update and its repair shard in the same UDP packet.
-            let small = next.len() * 2 <= link.room();
-            waiting.pop_front();
-            if small && !waiting.is_empty() {
+            if size * 2 <= link.room() && !waiting.is_empty() {
                 return Some(now);
             }
         }

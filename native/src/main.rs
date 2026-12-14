@@ -46,6 +46,16 @@ remote-desktop password        set the password for others on the tailnet (Enter
 remote-desktop certificate     take Tailscale's certificate again, for a changed machine or tailnet name
 remote-desktop uninstall       remove what install set up";
 
+/// Wire fingerprints, UDP tokens and update hashes all use lowercase hexadecimal.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(text, "{byte:02x}").unwrap();
+    }
+    text
+}
+
 fn fail(message: &str) -> ! {
     warn!("{message}");
     std::process::exit(1)
@@ -69,7 +79,7 @@ fn listen_everywhere() -> String {
 fn main() {
     let mut arguments = std::env::args().skip(1);
     match (arguments.next().as_deref(), arguments.next()) {
-        (None, None) => status::show(),
+        (None, None) => status::show(status::ask()),
         (Some("serve"), address) => server::run(&address.unwrap_or_else(listen_everywhere)),
         // What the system service that `install` sets up runs.
         (Some("login-screen"), address) => platform::login_screen(&address.unwrap_or_else(listen_everywhere)),
@@ -78,7 +88,7 @@ fn main() {
             let given = |option: &str| options.iter().any(|given| given == option);
             let port = options.iter().find_map(|option| option.strip_prefix("--port="));
             let port = port.map(|port| port.parse().ok().filter(|&port| port != 0).unwrap_or_else(|| fail(HELP)));
-            let known = |option: &String| ["--tailscale", "--no-password", "--auto-update"].contains(&option.as_str());
+            let known = |option: &String| matches!(option.as_str(), "--no-password" | "--auto-update");
             if options.iter().any(|option| !known(option) && !option.starts_with("--port=")) {
                 fail(HELP);
             }
@@ -88,9 +98,7 @@ fn main() {
         (Some("update"), None) => update::update(),
         (Some("password"), None) => install::set_password(false),
         (Some("password"), Some(option)) if option == "--none" => install::set_password(true),
-        // --tailscale is what earlier versions needed, and is still taken.
         (Some("certificate"), None) => install::renew_certificate(),
-        (Some("certificate"), Some(option)) if option == "--tailscale" => install::renew_certificate(),
         // Not for users: what makes the virtual display on macOS (see platform/macos/virtual_screen.rs).
         #[cfg(target_os = "macos")]
         (Some(platform::virtual_screen::HELPER), Some(width)) => {

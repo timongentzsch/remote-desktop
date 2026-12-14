@@ -33,8 +33,18 @@ esac
 echo "before: $(state)"
 host_up
 login='{"password":"","size":"client","window":[1200,800,2],"bitrate":8000}'
-(sleep 3; echo "during, window 1200x800 at two pixels each: $(state)") &
-python3 wsclient.py "$login" 5 /tmp/c.flv >/dev/null; wait $!
+(
+  sleep 3
+  active=$(state)
+  echo "during, window 1200x800 at two pixels each: $active"
+  if [ "$1" = mutter ]; then
+    case "$active" in
+      *" 2400x1600 at "*) ;;
+      *) echo "wrong virtual screen size during GNOME capture" >&2; exit 1 ;;
+    esac
+  fi
+) &
+python3 wsclient.py "$login" 5 /tmp/c.flv >/dev/null; wait $! || exit 1
 sleep 1
 echo "after: $(state)"
 (sleep 4; echo "during, the window made 1000x700 a second in: $(state)") &

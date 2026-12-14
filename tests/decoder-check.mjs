@@ -9,6 +9,7 @@ import { sleep, withPage } from './browser.mjs';
 await withPage(process.argv[2], async ({ evaluate }) => {
   const resumed = await evaluate(`(async () => {
     let requests = 0, count = 0;
+    greeted = true;
     socket = { readyState: WebSocket.OPEN, send: data => { if (JSON.parse(data)[0] === 'refresh') requests++; } };
     window.VideoDecoder = class {
       configure() { this.state = 'configured'; }
@@ -57,20 +58,20 @@ const browsers = [
   ['fails on everything', '', standIn('() => true'), [false, '', 1, 'This browser cannot decode the video.']],
 ];
 for (const [browser, beforeLoading, prepared, expected] of browsers) {
-  await withPage(process.argv[2], async ({ command, connect, evaluate }) => {
+  await withPage(process.argv[2], async ({ command, connect, evaluate, wait }) => {
     if (beforeLoading) {
       await command('Page.enable', {});
       await command('Page.addScriptToEvaluateOnNewDocument', { source: beforeLoading });
       await command('Page.reload', {});
       await sleep(1000);
-      while (!await evaluate("document.readyState === 'complete'")) await sleep(100);
+      await wait("document.readyState === 'complete'");
     }
     await evaluate(prepared);
     await connect('settings.chroma.value = "444"');
     await sleep(7000);
-    const seen = JSON.parse(await evaluate(`JSON.stringify([
+    const seen = await evaluate(`[
       document.body.classList.contains('connected') && canvas.width > 300,
-      document.body.classList.contains('connected') ? colourDetail : '', opened, $('summary').textContent])`));
+      document.body.classList.contains('connected') ? colourDetail : '', opened, $('summary').textContent]`);
     const good = JSON.stringify(seen) === JSON.stringify(expected);
     console.log(good ? 'ok  ' : 'FAIL', browser, JSON.stringify(seen), good ? '' : `instead of ${JSON.stringify(expected)}`);
     if (!good) process.exitCode = 1;

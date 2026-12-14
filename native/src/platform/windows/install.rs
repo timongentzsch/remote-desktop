@@ -77,9 +77,6 @@ pub fn restart() {
     start_host(&binary()).unwrap_or_else(|error| fail(&format!("cannot start {}: {error}", binary().display())));
 }
 
-/// Windows asks its user to allow nothing that the install has not set up already.
-pub fn guide() {}
-
 /// The installed program may already be serving. A separate copy with the same name is a different host.
 pub fn check_port(port: u16) {
     check_tcp_port(port, || listens_on(&binary(), port)).unwrap_or_else(|error| fail(&error));
@@ -118,9 +115,6 @@ pub fn stop() {
     let _ = std::fs::remove_file(binary());
     let _ = std::fs::remove_file(binary().with_extension("old")); // what an update leaves (see update.rs)
 }
-
-/// Tailscale on Windows lets its user have certificates.
-pub fn allow_tailscale() {}
 
 /// Path values travel as environment data so quoting and special characters in user names are preserved.
 fn managed_command(program: &Path, script: &str) -> Command {

@@ -29,7 +29,7 @@ await withPage(address, async ({ command, connect, evaluate }) => {
       $('pill-text').textContent, 'bitrate ' + $('now-bitrate').textContent, $('now-fps').textContent, $('now-delay').textContent,
       document.body.classList.contains('slow') ? 'SLOW: ' + $('notice').textContent : '', $('now-picture').textContent,
       settings.screen.parentElement.hidden ? 'no screen choice' : 'screens ' + [...settings.screen.options].map(option => option.value) + ' -> ' + settings.screen.value,
-      speaker ? 'sound ' + Math.round((playAt - speaker.currentTime) * 1000) + ' ms ahead' : 'no sound',
+      speaker ? 'audio context ' + speaker.state : 'no sound',
     ].join(' | ')`));
   }
 }, { userGesture: true });

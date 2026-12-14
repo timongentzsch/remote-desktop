@@ -50,6 +50,8 @@ struct encoder *software_open(const struct encoder_setup *setup)
        backgrounds that text sits on. Without it the same rate factor gave the same quality at every effort,
        and superfast 0.4 dB more for its 17% fewer bits. */
     param.rc.i_aq_mode = X264_AQ_NONE;
+    /* Give the opening keyframe the full allowance, including after a resize. */
+    param.rc.f_vbv_buffer_init = 1.0f;
     set_rate(&param, setup->kbps, BUFFER_KBITS(setup->kbps, setup->buffer), setup->quality);
     param.vui.b_fullrange = 1;
     param.vui.i_colorprim = param.vui.i_transfer = param.vui.i_colmatrix = BT709;
@@ -101,9 +103,8 @@ static int software_encode(struct encoder *base, const struct encode_request *re
     x264_nal_t *nal;
     int count;
     x264_picture_t out;
-    int recover = request->kind == ENCODE_RECOVER && request->confirmed >= encoder->keyframe;
-    if (recover)
-        x264_encoder_invalidate_reference(encoder->x264, request->confirmed + 1);
+    int recover = request->kind == ENCODE_RECOVER && request->confirmed >= encoder->keyframe
+        && request->confirmed < request->id && x264_encoder_invalidate_reference(encoder->x264, request->confirmed + 1) == 0;
     for (int i = 0; i < encoder->picture.img.i_plane; i++)
         encoder->picture.img.plane[i] = request->planes[i];
     encoder->picture.i_pts = request->id;

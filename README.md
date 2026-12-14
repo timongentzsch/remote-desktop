@@ -71,22 +71,23 @@ the browser window. Phones use **Host** and zoom locally.
 | Windows | Uses a supported mode on the selected display and may change its scale. |
 | macOS | Mirrors a virtual desktop on the Mac’s displays. |
 | Linux on X11 | Can resize one unrotated display on a single-display desktop. |
-| Linux on Wayland | GNOME, KDE, Sway and Hyprland can create a virtual screen and try to disable local outputs. Reconnect to resize on GNOME. |
+| Linux on Wayland | GNOME, KDE, Sway and Hyprland can create a virtual screen and try to disable local outputs. Reconnect to resize on GNOME. KWin may keep a fixed size or fall back to a host screen. |
 
 On Linux the desktop session matters more than the distribution. Virtual desktops replace the screen
-picker. If setup fails, the host can share an existing screen instead. The host attempts to restore
-the layout on disconnect. No mode guarantees a black local screen.
+picker. If setup fails, the host can share the previously selected screen or the first available
+one. The host attempts to restore the layout on disconnect. No mode guarantees a black local screen.
 
 ### Pointer
 
 **Auto** chooses **Local** when you can control the desktop and **Streamed** for view-only sessions.
-Local uses the host's cursor shape when available, otherwise an arrow.
+Local uses the host's cursor shape when available, otherwise an arrow. If GNOME sends cursor
+updates without a picture, the host retries the same display once without shape updates.
 Streamed shows the actual pointer in the video, including movement by someone at the host.
 The session menu shows the active mode. Changing the setting reconnects.
 
 On a phone, hold the left button and slide a second finger on the trackpad to drag. The local
-pointer moves immediately during normal use. During drags, the pointer and zoomed view follow
-the video to keep the grabbed point aligned.
+pointer moves immediately during normal use. During a drag it follows the video with the zoomed view.
+If the picture stalls, the pointer can move ahead. It realigns when the host echoes a tracked move.
 
 On Hyprland, Local hides the pointer on the host. The first viewer sets the mode until everyone
 disconnects. If hiding fails, the host uses Streamed.
@@ -113,13 +114,15 @@ the next session. The saved command contains no password.
 
 ## Picture and responsiveness
 
-Start with **Auto** for bitrate, size and colour detail. The host checks delivery and encoder and
-decoder load before increasing picture size. It can refine a still picture. The selected frame rate
-is a target. Capture, encoding, the network and the browser's refresh rate all affect how often you see a new frame.
+Start with **Auto** for bitrate, size and colour detail. Resolution can drop quickly when
+bandwidth falls. During motion the host tests the link and can restore detail in steps.
+On a still desktop it can restore full colour if the decoder supports it. Frame rate is a
+ceiling. At 120 fps a busy encoder can fall back to 60 and retry when it has spare capacity.
 
-- **Dragging feels slow.** Move the slider toward **Response**. Even with a Local pointer, the window
-  needs a round trip. Check `tailscale ping <machine>` for a relay.
+- **Dragging feels slow.** Move the slider toward **Response**. This can reduce text detail.
+  Even with a Local pointer, the window needs a round trip. Check `tailscale ping <machine>` for a relay.
 - **Text looks soft.** Try **Full** colour detail or move toward **Quality**. Both can cost bandwidth.
+- **Other traffic slows the stream.** Try a bitrate ceiling below your available bandwidth.
 - **The picture stalls.** Check the transport in the session statistics. WebTransport uses UDP with
   recovery packets. If UDP is unavailable, video uses the WebSocket over TCP, where a lost packet can
   hold up later frames. Check that the chosen port allows both transports.
@@ -157,7 +160,8 @@ outside the tailnet. Run `remote-desktop install` to migrate them. For manual te
 
 Anyone who signs in can control the desktop and access its clipboard and files. Limit tailnet access
 accordingly. Devices owned by the same Tailscale user can sign in without a password. Tagged
-devices need the shared password. The browser stores it locally after a successful login.
+devices need the shared password. The browser stores it locally after a successful login and
+clears it if the host rejects the login. A network interruption keeps the saved password.
 
 On Linux, the udev rule grants local applications running as the user access to virtual input devices.
 With systemd and a supported display manager, the login service can share the graphical login screen
@@ -165,8 +169,10 @@ before sign-in. Disable it with `sudo systemctl disable --now remote-desktop-log
 
 ## Updates
 
-The installed host checks GitHub daily. The updater verifies the signed release list and the binary's
-SHA-256 hash. Automatic updates run as the user on Windows and as root on Linux. Remove the `update`
+Reload open browser tabs after updating the host. The page and host use the same protocol version.
+The installed host checks GitHub daily for stable releases. Test candidates are manual downloads.
+The updater verifies the signed release list and the binary's SHA-256 hash.
+Automatic updates run as the user on Windows and as root on Linux. Remove the `update`
 file from the settings directory to disable them. Update macOS manually and recheck permissions.
 For versions 0.11.0 and 0.11.1, rerun the installer to upgrade.
 

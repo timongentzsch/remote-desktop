@@ -79,11 +79,10 @@ pub fn line(mark: Mark, label: &str, text: &str) {
 }
 
 /// `remote-desktop`: the status, and what to do next.
-pub fn show() {
-    let installed = binary().exists();
-    let running = ask();
-    let mut lines = vec![if installed {
-        (Mark::Fine, "Installed", binary().display().to_string())
+pub fn show(running: Option<Running>) {
+    let binary = binary();
+    let mut lines = vec![if binary.exists() {
+        (Mark::Fine, "Installed", binary.display().to_string())
     } else {
         (Mark::InTheWay, "Installed", "no".into())
     }];

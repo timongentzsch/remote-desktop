@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { isIP } from 'node:net';
 import { request } from 'node:https';
-import { sleep, withPage } from './browser.mjs';
+import { withPage } from './browser.mjs';
 
 const address = new URL(process.argv[2]);
 const mcp = new URL('/mcp', address);
@@ -23,14 +23,7 @@ function post(method, params = {}, options = {}) {
   });
 }
 
-await withPage(address.href, async ({evaluate}) => {
-  const wait = async expression => {
-    for (let n = 0; n < 100; n++) {
-      if (await evaluate(expression)) return;
-      await sleep(100);
-    }
-    throw Error('Timed out waiting for ' + expression);
-  };
+await withPage(address.href, async ({ evaluate, wait }) => {
   assert.equal(await post('ping'), 403);
   await wait('!agent.hidden && !discovery && !toggle.disabled');
   await evaluate('agent.open = true');

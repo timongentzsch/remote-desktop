@@ -47,6 +47,13 @@ pub const STILL_QUALITY: u32 = 12;
 /// moving picture's frames less than this (see stream/mod.rs).
 pub const LONGEST_BUFFER: u32 = 200;
 
+// Give motion enough space for sharp text. Never exceed the still-picture budget.
+// Apply the same limit when opening and retuning, including after a GPU fallback.
+fn buffer_ms(gpu: bool, requested: u32) -> u32 {
+    let headroom = if gpu { requested / 2 } else { requested };
+    (requested + headroom).min(LONGEST_BUFFER)
+}
+
 /// What an encoder is opened with, as `struct encoder_setup` in encoder.h.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -144,15 +151,28 @@ pub struct Encoded<'a> {
     /// The access unit, as length-prefixed NAL units.
     pub unit: &'a [u8],
     pub keyframe: bool,
-    /// The bitrate cap, not the quality target, decided how good the frame is (x264 and VA-API say so), and its
-    /// budget held the frame back so far that its size says nothing of how good the picture is (VA-API, which
-    /// keeps the budget itself, says so).
+    /// The bitrate cap limited quality or the quantiser exceeded the readability threshold.
     pub coarse: bool,
+    /// VA-API held the frame back so far that its size says nothing about picture quality.
     pub held_back: bool,
     /// The frame's quantiser is so coarse that a smaller picture would show more (all three say so).
     pub poor: bool,
     /// Asked to recover, the encoder made a frame that refers to none after the one confirmed.
     pub recovered: bool,
+}
+
+impl<'a> Encoded<'a> {
+    fn new(unit: &'a [u8], keyframe: bool, flags: c_int) -> Self {
+        Self {
+            unit,
+            keyframe,
+            // NVENC reports only POOR. Both bitrate demand and colour selection need that signal.
+            coarse: flags & (FRAME_COARSE | FRAME_POOR) != 0,
+            held_back: flags & FRAME_HELD_BACK != 0,
+            poor: flags & FRAME_POOR != 0,
+            recovered: flags & FRAME_RECOVERED != 0,
+        }
+    }
 }
 
 /// How many levels of effort the software encoder has, as in encoder.h: 0 is the least work for a frame.
@@ -214,7 +234,8 @@ impl Encoder {
         gpu_can_encode().then(|| Self::open_on(true, setup)).flatten().or_else(|| Self::open_on(false, setup))
     }
 
-    fn open_on(gpu: bool, setup: Setup) -> Option<Self> {
+    fn open_on(gpu: bool, mut setup: Setup) -> Option<Self> {
+        setup.buffer = buffer_ms(gpu, setup.buffer as u32) as c_int;
         let raw = if gpu { gpu_open(&setup) } else { unsafe { software_open(&setup) } };
         // Built only on success: dropping an `Encoder` closes the pointer it holds.
         if raw.is_null() {
@@ -267,7 +288,8 @@ impl Encoder {
         // bitrate at that rate. The most one frame may take is BUFFER_KBITS in encoder.h.
         let opened_fps = unsafe { (*self.raw).fps } as i64;
         let scaled_kbps = (kbps as i64 * opened_fps / fps as i64) as c_int;
-        let buffer_kbits = (kbps as i64 * buffer as i64 / 1000) as c_int;
+        let buffer = buffer_ms(self.gpu, buffer);
+        let buffer_kbits = (kbps as i64 * buffer as i64 / super::MILLIS_PER_SECOND as i64) as c_int;
         unsafe { (self.ops.set_rate)(self.raw, scaled_kbps, buffer_kbits, quality as c_int) == 0 }
     }
 
@@ -304,14 +326,7 @@ impl Encoder {
         let (mut data, mut keyframe, mut flags) = (ptr::null_mut(), 0, 0);
         let size = unsafe { (self.ops.encode)(self.raw, &request, &mut data, &mut keyframe, &mut flags) };
         // The access unit stays valid until the next call into the encoder, which needs `&mut self`.
-        (size > 0).then(|| Encoded {
-            unit: unsafe { slice::from_raw_parts(data, size as usize) },
-            keyframe: keyframe != 0,
-            coarse: flags & FRAME_COARSE != 0,
-            held_back: flags & FRAME_HELD_BACK != 0,
-            poor: flags & FRAME_POOR != 0,
-            recovered: flags & FRAME_RECOVERED != 0,
-        })
+        (size > 0).then(|| Encoded::new(unsafe { slice::from_raw_parts(data, size as usize) }, keyframe != 0, flags))
     }
 }
 
@@ -327,6 +342,15 @@ mod tests {
 
     use super::super::{REFINE_FPS, Still};
     use super::*;
+
+    #[test]
+    fn software_gets_more_room_for_motion_but_never_more_than_a_still() {
+        let moving = LONGEST_BUFFER / 2;
+        assert_eq!(buffer_ms(true, moving), moving + moving / 2);
+        assert_eq!(buffer_ms(true, LONGEST_BUFFER), LONGEST_BUFFER);
+        assert_eq!(buffer_ms(false, moving), LONGEST_BUFFER);
+        assert_eq!(buffer_ms(false, LONGEST_BUFFER), LONGEST_BUFFER);
+    }
 
     /// Held by a test while it uses the GPU's encoder, which only one can have at a time.
     static GPU: Mutex<()> = Mutex::new(());
@@ -438,8 +462,7 @@ mod tests {
         recovers(encoder);
     }
 
-    /// x264, and NVIDIA's encoder where there is one, in H.264 and in HEVC, recover the same way, from any of the
-    /// last frames, and with a keyframe from one they no longer keep.
+    /// Each encoder must provide a usable restart after loss.
     #[test]
     fn the_last_frames_are_kept_to_recover_from() {
         let _alone = GPU.lock();
@@ -457,6 +480,7 @@ mod tests {
     fn recovers(mut encoder: Encoder) {
         let name = format!("{} {}", encoder.name, encoder.codec.name());
         let vaapi = encoder.name == VAAPI;
+        let restart = encoder.name == NVENC && encoder.codec == Codec::H264;
         draw_detail(&mut encoder);
         let mut encode = |id, want, confirmed| {
             encoder.planes()[0][id as usize * 100] ^= 0xFF; // a little changes from frame to frame
@@ -468,6 +492,11 @@ mod tests {
             encode(id, Want::Next, None);
         }
         let (size, keyframe, recovered, nal_type) = encode(5, Want::Recover, Some(2));
+        if restart {
+            assert_eq!((keyframe, recovered), (true, false), "{name}: restart without a frame number gap");
+            assert!(!encode(6, Want::Next, Some(5)).1);
+            return;
+        }
         assert_eq!((keyframe, recovered), (false, true), "{name}: a frame that refers to frame 2");
         assert!(size * 4 < first, "{name}: and is far smaller than a keyframe: {size} against {first}");
         println!("{name}: a frame that goes on from frame 2 takes {size} bytes, a keyframe {first}");
@@ -484,6 +513,19 @@ mod tests {
         }
         let (_, keyframe, recovered, _) = encode(40, Want::Recover, Some(10));
         assert_eq!((keyframe, recovered), (true, false), "{name}: frame 10 is no longer kept");
+        let (_, keyframe, recovered, _) = encode(41, Want::Recover, Some(41));
+        assert_eq!((keyframe, recovered), (true, false), "{name}: cannot confirm an unsent frame");
+    }
+
+    #[test]
+    fn poor_frames_always_count_as_coarse() {
+        let quality = |flags| {
+            let frame = Encoded::new(&[], false, flags);
+            (frame.coarse, frame.poor)
+        };
+        assert_eq!(quality(FRAME_POOR), (true, true), "NVENC");
+        assert_eq!(quality(FRAME_COARSE), (true, false));
+        assert_eq!(quality(FRAME_RECOVERED), (false, false));
     }
 
     /// A bitrate cap forces a detailed picture out coarse at first. Encoding it again at the pace of refinement

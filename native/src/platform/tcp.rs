@@ -1,66 +1,92 @@
-//! The kernel's side of a TCP connection: how much it may hold unsent, what it knows of the path, and which of
-//! its congestion controls it uses.
+//! Bound unsent TCP data on Unix and choose congestion control on Linux.
 
+#[cfg(unix)]
 use std::net::TcpStream;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
-use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
+#[cfg(any(target_os = "linux", test))]
+use std::{ffi::CStr, time::Duration};
 
-use crate::tls::Control;
-
+/// Without a limit a slow connection can buffer seconds of stale video in the kernel.
 #[cfg(unix)]
-pub fn limit_unsent(socket: &TcpStream, bytes: i32) {
+pub fn limit_unsent(socket: &TcpStream) {
     #[cfg(target_os = "linux")]
     use libc::TCP_NOTSENT_LOWAT;
     #[cfg(target_os = "macos")]
     const TCP_NOTSENT_LOWAT: libc::c_int = 0x201; // <netinet/tcp.h>
-    set(socket, TCP_NOTSENT_LOWAT, (&raw const bytes).cast(), size_of_val(&bytes));
+    const LIMIT: i32 = 16 * 1024;
+    set(socket, TCP_NOTSENT_LOWAT, &LIMIT.to_ne_bytes());
 }
 
-#[cfg(windows)]
-pub fn limit_unsent(_socket: &TcpStream, _bytes: i32) {}
-
-/// What the kernel knows of a connection's path: its round trip, and how many segments it sent a second time.
-pub struct Path {
-    pub round_trip: Duration,
-    pub retransmitted: u32,
-}
-
-#[cfg(target_os = "linux")]
-pub fn path(socket: &TcpStream) -> Option<Path> {
-    let mut info = std::mem::MaybeUninit::<libc::tcp_info>::zeroed();
-    let mut size = size_of::<libc::tcp_info>() as u32;
-    let read = unsafe {
-        libc::getsockopt(socket.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_INFO, info.as_mut_ptr().cast(), &mut size)
-    };
-    (read == 0).then(|| {
-        let info = unsafe { info.assume_init() };
-        Path { round_trip: Duration::from_micros(info.tcpi_rtt.into()), retransmitted: info.tcpi_total_retrans }
-    })
-}
-
-/// Puts the connection on `control`. Where the kernel does not have it, or does not let this user choose it,
-/// the connection stays as it is.
-#[cfg(target_os = "linux")]
-pub fn set_control(socket: &TcpStream, control: Control) {
-    let name = match control {
-        Control::Bbr => c"bbr",
-        Control::Cubic => c"cubic",
-    };
-    let name = name.to_bytes();
-    set(socket, libc::TCP_CONGESTION, name.as_ptr().cast(), name.len());
-}
-
+/// If a socket option isn't supported, keep the kernel default.
 #[cfg(unix)]
-fn set(socket: &TcpStream, option: libc::c_int, value: *const libc::c_void, length: usize) {
-    unsafe { libc::setsockopt(socket.as_raw_fd(), libc::IPPROTO_TCP, option, value, length as u32) };
+fn set(socket: &TcpStream, option: libc::c_int, value: &[u8]) {
+    unsafe { libc::setsockopt(socket.as_raw_fd(), libc::IPPROTO_TCP, option, value.as_ptr().cast(), value.len() as _) };
 }
 
-/// Only Linux currently reads TCP path information and chooses congestion control per connection.
-#[cfg(not(target_os = "linux"))]
-pub fn path(_socket: &TcpStream) -> Option<Path> {
-    None
+/// BBR handles losses well, but its periodic RTT probes can stall a busy stream.
+/// Prefer Cubic on longer paths once retransmissions stop.
+#[cfg(any(target_os = "linux", test))]
+fn suited(round_trip: Duration, calm: Duration) -> &'static CStr {
+    const NEAR: Duration = Duration::from_millis(5);
+    const CALM: Duration = Duration::from_secs(8);
+    if round_trip < NEAR || calm < CALM { c"bbr" } else { c"cubic" }
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn set_control(_socket: &TcpStream, _control: Control) {}
+#[cfg(target_os = "linux")]
+pub struct Congestion<'a> {
+    socket: &'a TcpStream,
+    control: Option<&'static CStr>,
+    reviewed: Instant,
+    retransmitted: u32,
+    lost: Instant,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> Congestion<'a> {
+    pub fn new(socket: &'a TcpStream) -> Self {
+        let now = Instant::now();
+        Self { socket, control: None, reviewed: now, retransmitted: 0, lost: now }
+    }
+
+    pub fn review(&mut self, now: Instant) {
+        const REVIEW: Duration = Duration::from_secs(1);
+        if now.duration_since(self.reviewed) < REVIEW {
+            return;
+        }
+        self.reviewed = now;
+        let mut info = std::mem::MaybeUninit::<libc::tcp_info>::zeroed();
+        let mut size = size_of::<libc::tcp_info>() as libc::socklen_t;
+        let read = unsafe {
+            libc::getsockopt(
+                self.socket.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                info.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if read != 0 {
+            return;
+        }
+        let info = unsafe { info.assume_init() };
+        if info.tcpi_total_retrans != self.retransmitted {
+            (self.retransmitted, self.lost) = (info.tcpi_total_retrans, now);
+        }
+        let control = suited(Duration::from_micros(info.tcpi_rtt.into()), now.duration_since(self.lost));
+        if Some(control) != self.control {
+            self.control = Some(control);
+            set(self.socket, libc::TCP_CONGESTION, control.to_bytes());
+        }
+    }
+}
+
+#[test]
+fn each_path_gets_the_congestion_control_that_suits_it() {
+    let (near, far) = (Duration::from_millis(2), Duration::from_millis(30));
+    assert_eq!(suited(near, Duration::from_secs(8)), c"bbr");
+    assert_eq!(suited(far, Duration::from_secs(8)), c"cubic");
+    assert_eq!(suited(far, Duration::from_secs(7)), c"bbr");
+}

@@ -1,7 +1,7 @@
 //! Screen capture on X11. The server copies the root window into shared memory when asked, and its damage
 //! extension says when the screen has changed, so a still screen costs nothing here either.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
@@ -14,6 +14,20 @@ use super::memory::Memory;
 use crate::capture::{Shape, next_frame};
 use crate::platform::linux::xserver::{self, Events};
 use crate::stream::Stream;
+
+// The window manager can still be moving a window after X has moved the pointer.
+// Allow the rest of this interval once per capture, even if more input arrives.
+const TOUCH_PAINT: Duration = Duration::from_micros(650);
+
+fn paint_wait(moved: Option<Instant>, now: Instant) -> Option<Duration> {
+    TOUCH_PAINT.checked_sub(now.saturating_duration_since(moved?))
+}
+
+// A streamed pointer can move without XDamage. Poll on the capture clock during
+// motion, but leave the next capture immediately available after an idle poll.
+fn cursor_poll(due: Instant, started: Instant, interval: Duration) -> Instant {
+    if due > started { due } else { started + interval }
+}
 
 pub fn run(mut stream: Stream) -> Result<(), String> {
     // A screen that changes size is simply captured anew.
@@ -104,6 +118,13 @@ fn capture(stream: &mut Stream) -> Result<Ended, Box<dyn std::error::Error>> {
         }
         let started = Instant::now();
         if stale && started >= due {
+            if stream.shared.movement() != 0 {
+                let moved = *stream.shared.moved_at.lock().unwrap();
+                if let Some(wait) = paint_wait(moved, Instant::now()) {
+                    std::thread::sleep(wait);
+                }
+            }
+            let movement = stream.shared.movement();
             x.damage_subtract(damage, x11rb::NONE, x11rb::NONE)?;
             let copied =
                 x.shm_get_image(root, left, top, width, height, !0, ImageFormat::Z_PIXMAP.into(), segment, 0)?.reply();
@@ -118,7 +139,7 @@ fn capture(stream: &mut Stream) -> Result<Ended, Box<dyn std::error::Error>> {
             if let Some(pointer) = &pointer {
                 paint(pointer, (left, top), memory.bytes(), width as usize, height as usize);
             }
-            stream.picture(memory.bytes(), width as usize * 4, width as usize, height as usize);
+            stream.picture(memory.bytes(), width as usize * 4, width as usize, height as usize, movement);
             // Capture and encoding are part of this frame's interval.
             stale = false;
             due = next_frame(due, started, stream.frame_interval());
@@ -126,10 +147,9 @@ fn capture(stream: &mut Stream) -> Result<Ended, Box<dyn std::error::Error>> {
         stale |= stream.refine();
 
         let mut wait = stream.patience();
-        if stale {
-            wait = wait.min(due.saturating_duration_since(Instant::now()));
-        } else if stream.settings.cursor {
-            wait = wait.min(stream.frame_interval());
+        if stale || stream.settings.cursor {
+            let next = if stale { due } else { cursor_poll(due, started, stream.frame_interval()) };
+            wait = wait.min(next.saturating_duration_since(Instant::now()));
         }
         events.wait(&x, None, wait)?;
     }
@@ -165,6 +185,27 @@ fn paint(pointer: &GetCursorImageReply, origin: (i16, i16), picture: &mut [u8], 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_only_motion_keeps_the_frame_clock_without_spinning_when_idle() {
+        let start = Instant::now();
+        let interval = Duration::from_secs(1) / 120;
+        let due = start + interval;
+        let late = start + Duration::from_millis(1);
+        assert_eq!(cursor_poll(due, late, interval), due);
+        assert_eq!(cursor_poll(due, due, interval), due + interval);
+        let idle = due + Duration::from_secs(1);
+        assert_eq!(cursor_poll(due, idle, interval), idle + interval);
+    }
+
+    #[test]
+    fn only_the_remaining_touch_paint_interval_can_delay_capture() {
+        let now = Instant::now();
+        assert_eq!(paint_wait(None, now), None);
+        assert_eq!(paint_wait(Some(now), now), Some(TOUCH_PAINT));
+        assert_eq!(paint_wait(Some(now), now + TOUCH_PAINT / 2), Some(TOUCH_PAINT / 2));
+        assert_eq!(paint_wait(Some(now), now + TOUCH_PAINT * 2), None);
+    }
 
     #[test]
     fn the_pointer_is_blended_over_the_picture_and_clipped_at_its_edges() {

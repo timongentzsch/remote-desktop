@@ -15,6 +15,15 @@ const AUDIO_BACKLOG: usize = 10;
 /// link takes it.
 const BULK_BACKLOG: usize = 512 << 10;
 
+/// Control and audio always have priority. Transfers share the TCP video budget,
+/// but can continue while only the datagram path is full.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Room {
+    All,
+    TcpOnly,
+    Priority,
+}
+
 /// The queue between a session's sources and its writer. It holds at most one piece of video, so a slow link makes the
 /// capture skip frames instead of queueing them, while control messages and sound are never stuck behind video.
 /// Sound that cannot leave in time is dropped: late sound is worse than a gap. The pieces of a large transfer, such
@@ -127,14 +136,15 @@ impl Outbox {
         self.changed.notify_all();
     }
 
-    /// The next thing to send, waiting up to `patience` for one: control messages first, then sound, then video,
-    /// unless `video` says that the way it takes has no room for it now.
-    pub fn next(&self, patience: Duration, video: bool) -> Next {
+    /// Wait up to `patience` for a message that can leave on its transport.
+    pub fn next(&self, patience: Duration, room: Room) -> Next {
+        let video = room == Room::All;
+        let bulk = room != Room::Priority;
         let idle = |pending: &mut Pending| {
             (pending.video.is_none() || !video)
                 && pending.audio.is_empty()
                 && pending.control.is_empty()
-                && pending.bulk.is_empty()
+                && (pending.bulk.is_empty() || !bulk)
                 && !pending.closed
         };
         let (mut pending, _) = self.changed.wait_timeout_while(self.pending.lock().unwrap(), patience, idle).unwrap();
@@ -146,7 +156,8 @@ impl Outbox {
             return Next::Closed;
         } else if let Some(packet) = pending.audio.pop_front() {
             Next::Sound(packet)
-        } else if !(pending.bulk_last && video && pending.video.is_some())
+        } else if bulk
+            && !(pending.bulk_last && video && pending.video.is_some())
             && let Some((_, piece)) = pending.bulk.pop_front()
         {
             pending.bulk_last = true;
@@ -191,8 +202,8 @@ mod tests {
         let outbox = Outbox::default();
         outbox.push_control(vec![1]);
         outbox.close();
-        assert_eq!(outbox.next(Duration::ZERO, true), Next::Send(vec![1]));
-        assert_eq!(outbox.next(Duration::ZERO, true), Next::Closed);
+        assert_eq!(outbox.next(Duration::ZERO, Room::All), Next::Send(vec![1]));
+        assert_eq!(outbox.next(Duration::ZERO, Room::All), Next::Closed);
     }
 
     #[test]
@@ -208,7 +219,7 @@ mod tests {
         while outbox.take_held_up().is_zero() {
             thread::yield_now();
         }
-        let next = || match outbox.next(Duration::from_millis(10), true) {
+        let next = || match outbox.next(Duration::from_millis(10), Room::All) {
             Next::Send(bytes) => Some((bytes, false)),
             Next::Video(bytes, _, _) => Some((bytes, true)),
             other => {
@@ -216,15 +227,26 @@ mod tests {
                 None
             }
         };
-        assert_eq!(outbox.next(Duration::ZERO, false), Next::Send(vec![2]));
-        assert_eq!(outbox.next(Duration::ZERO, false), Next::Nothing, "video waits where it is told to");
+        assert_eq!(outbox.next(Duration::ZERO, Room::Priority), Next::Send(vec![2]));
+        assert_eq!(outbox.next(Duration::ZERO, Room::Priority), Next::Nothing, "video waits where it is told to");
         assert_eq!(next(), Some((vec![1], true)));
         assert!(second.join().unwrap());
         assert_eq!(next(), Some((vec![3], true)));
         assert_eq!(next(), None, "an empty outbox is not waited on for longer than asked");
         outbox.close();
-        assert_eq!(outbox.next(Duration::from_secs(60), true), Next::Closed);
+        assert_eq!(outbox.next(Duration::from_secs(60), Room::All), Next::Closed);
         assert!(!outbox.push_video(vec![4], None));
+    }
+
+    #[test]
+    fn a_full_tcp_path_pauses_bulk_transfers_but_a_full_udp_path_does_not() {
+        let outbox = Outbox::default();
+        outbox.push_transfer(1, vec![0], [vec![1], vec![2]]);
+        let take = |room| outbox.next(Duration::ZERO, room);
+        assert_eq!(take(Room::Priority), Next::Send(vec![0]));
+        assert_eq!(take(Room::Priority), Next::Nothing);
+        assert_eq!(take(Room::TcpOnly), Next::Send(vec![1]));
+        assert_eq!(take(Room::All), Next::Send(vec![2]));
     }
 
     #[test]
@@ -235,7 +257,7 @@ mod tests {
         assert!(outbox.push_video(vec![20], None));
         let mut sent = Vec::new();
         loop {
-            match outbox.next(Duration::ZERO, true) {
+            match outbox.next(Duration::ZERO, Room::All) {
                 Next::Send(bytes) => sent.push(bytes[0]),
                 Next::Video(bytes, _, _) => {
                     sent.push(bytes[0]);
@@ -266,11 +288,11 @@ mod tests {
         assert!(!third.is_finished());
         // A new image replaces only images.
         outbox.push_transfer(1, vec![0], [vec![1]]);
-        assert_eq!(outbox.next(Duration::ZERO, true), Next::Send(vec![0]));
-        assert_eq!(outbox.next(Duration::ZERO, true), Next::Send(piece.clone()));
+        assert_eq!(outbox.next(Duration::ZERO, Room::All), Next::Send(vec![0]));
+        assert_eq!(outbox.next(Duration::ZERO, Room::All), Next::Send(piece));
         assert!(third.join().unwrap());
         outbox.drop_transfer(2);
-        assert_eq!(outbox.next(Duration::ZERO, true), Next::Send(vec![1]));
-        assert_eq!(outbox.next(Duration::ZERO, true), Next::Nothing);
+        assert_eq!(outbox.next(Duration::ZERO, Room::All), Next::Send(vec![1]));
+        assert_eq!(outbox.next(Duration::ZERO, Room::All), Next::Nothing);
     }
 }

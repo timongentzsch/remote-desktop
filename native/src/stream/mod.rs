@@ -24,19 +24,21 @@ use flv::Packet;
 /// than the frame rate, so that each of these frames may take a correspondingly larger share of the bitrate cap:
 /// with a frame's ordinary share an encoder soon finds nothing it can add.
 pub const REFINE_FPS: u32 = 10;
-/// For how many seconds at most a still picture is refined.
-const REFINE_SECONDS: u32 = 20;
+/// At most twenty seconds of still-picture refinements.
+const REFINEMENTS: u32 = 20 * REFINE_FPS;
 /// The longest the capture waits for the screen to change before it looks whether it is still wanted.
 const LONGEST_WAIT: Duration = Duration::from_millis(250);
-const REFINE_INTERVAL: Duration = Duration::from_millis(1000 / REFINE_FPS as u64);
-/// For how many milliseconds of the bitrate cap one frame may take what it allows (see `encode::LONGEST_BUFFER`).
-/// A refinement has nothing close behind it and may take the longest. A new picture's frame has others close
-/// behind it, which wait while it leaves: it may take half the client's patience, so that on a link that
-/// carries little more than the rate they do not wait for longer than that, and never less than two frames'
-/// worth.
+const MILLIS_PER_SECOND: u32 = 1000;
+const REFINE_INTERVAL: Duration = Duration::from_millis((MILLIS_PER_SECOND / REFINE_FPS) as u64);
+/// Bound moving frames to a third of the delay budget or at least one frame.
+/// Still pictures can use the entire encoder buffer while refining.
+const BUFFER_SHARE: u32 = 3;
 fn moving_buffer(patience: u32, fps: u32) -> u32 {
-    (patience / 2).clamp(2000 / fps, LONGEST_BUFFER)
+    (patience / BUFFER_SHARE).clamp(MILLIS_PER_SECOND.div_ceil(fps), LONGEST_BUFFER)
 }
+
+/// Ignore small fluctuations in repair overhead, which otherwise reconfigure the encoder every frame.
+const RATE_GRANULARITY: u32 = 64;
 
 /// Tells when refining a still picture has stopped paying. An encoder goes on spending a little on a picture
 /// that does not change, and how much depends on its settings, the picture's size and the machine's cores, so
@@ -77,43 +79,26 @@ impl Still {
     }
 }
 
-/// The software encoder can put more work into a frame, which makes it look better at the same size. It is
-/// asked to where that shows and fits: when the bitrate cap, not the quality target, decided how good most
-/// of the last `EFFORT_FRAMES` new frames were, and a frame would still be done in half the time until the
-/// next if it took `STEP_COST` times as long. Frames made while the bitrate is still climbing do not count:
-/// they are coarse on any link. When frames take longer than that half, it goes a step back and does not try
-/// again; so a screen too large for the first effort is soon given the least.
+/// Raise software effort only if the estimated cost still fits half a frame interval.
+/// Exclude startup and probes when judging quality. After a missed budget let the load settle before retrying.
 const EFFORT_FRAMES: u32 = 60;
+/// A quarter of a window of poor frames can trigger a size reduction.
+const POOR_WINDOW_DIVISOR: u32 = 4;
 const STEP_COST: u32 = 2;
 
-/// More frames a second than this are kept only where they fit (see `keeps_pace`): the rate otherwise falls back
-/// to it.
+/// Fallback for high refresh rates the encoder cannot sustain.
 const STEADY_FPS: u32 = 60;
 /// The effort a stream begins at: superfast, whose fewer bits are worth its little more time where that fits.
 const FIRST_EFFORT: u32 = 1;
 
-/// Full colour detail (4:4:4) keeps coloured text and thin lines crisp, for twice the samples of 4:2:0 to
-/// convert, encode, send and decode, stacked in a picture of twice the height (see convert.rs), which the page
-/// unpacks after decoding it, so the client's time counts as well.
-/// Where the client leaves the choice to the host, the stream begins with it and weighs it with the effort: it
-/// gives full colour up first, when new frames take longer than the budget or the bitrate cap decided most of
-/// them, since a coarse picture loses more than colour detail does. It tries again when frames are done in a
-/// `FULL_CHROMA_COST`th of the budget and fine as they are, after a `Rest`.
-const FULL_CHROMA_COST: u32 = 2;
-/// The largest picture, in pixels, that full colour detail is sent for: stacked at twice the height it must fit a
-/// decoder at H.264's level 5.1 (36864 blocks of 16x16), or HEVC's at 5.0 and 5.1, which every decoder the page
-/// uses takes.
+/// Stacked colour doubles the pixel count. Save that work for still text in Auto.
+const RESTORE_COLOUR_AFTER: Duration = Duration::from_secs(4);
+const MIN_MOTION_FPS: u32 = 20;
+/// Pixel limits for stacked H.264 level 5.1 and HEVC levels 5.0/5.1.
 const STACKED_MOST: usize = 36864 * 256;
 const STACKED_MOST_HEVC: usize = 8912896;
 
-/// Where the client leaves the picture's size to the host, a settled bitrate cap at which most new
-/// frames come out poor (see encoder.h) makes the picture a step smaller (see `capture::HEIGHTS`): fewer pixels,
-/// each given more of the bits. Merely coarse frames at the screen's own size show text better than fine ones
-/// of a smaller picture. After a `Rest`, motion that encodes well can gain a step. A still picture
-/// that has finished refining can go straight back to native detail.
-///
-/// The rest before something given up is tried again, which doubles each time it has to be given up anew up to
-/// the limit, so that a link it does not suit is not put through a keyframe again and again.
+/// Back off after repeated size or effort reductions to avoid costly keyframes.
 const REST: Duration = Duration::from_secs(30);
 const REST_LIMIT: Duration = Duration::from_secs(600);
 /// How long a reduced desktop must stay still before restoring the screen's native text detail.
@@ -141,18 +126,18 @@ impl Rest {
     }
 }
 
-/// Budget for a larger picture at the same cadence, with room for motion and a new keyframe.
-/// A renewed link may bypass the cooldown only after its video budget has doubled.
+/// Leave room for motion and the keyframe when increasing resolution.
 const GROWTH_SHARE: f64 = 0.8;
-const RECOVERY_GAIN: u32 = 2;
+/// A larger budget can shorten the cooldown for a size that proved too expensive.
+const RECOVERY_GAIN: f64 = 1.5;
 
 /// The next height for a moving picture. Step down when most frames are poor at a settled bitrate,
 /// and up after a rest when they are fine.
 fn next_height(height: Option<usize>, screen_height: usize, poor: bool, fine: bool, rested: bool) -> Option<usize> {
-    let steps = HEIGHTS.into_iter().filter(|&step| step < screen_height);
+    let mut steps = HEIGHTS.into_iter().filter(|&step| step < screen_height);
     let now = height.unwrap_or(screen_height);
     if poor {
-        steps.clone().find(|&step| step < now).or(height)
+        steps.find(|&step| step < now).or(height)
     } else if fine && rested && height.is_some() {
         steps.rev().find(|&step| step > now)
     } else {
@@ -160,16 +145,7 @@ fn next_height(height: Option<usize>, screen_height: usize, poor: bool, fine: bo
     }
 }
 
-/// Whether to go on with full colour detail.
-fn next_chroma(full: bool, average: Duration, budget: Duration, mostly_coarse: bool, rested: bool) -> bool {
-    if full {
-        average <= budget && !mostly_coarse
-    } else {
-        rested && !mostly_coarse && average * FULL_CHROMA_COST < budget
-    }
-}
-
-/// What the new frames since the encoder's effort was last looked at added up to.
+/// Frame costs and quality since the last adaptation.
 #[derive(Default)]
 struct Weighed {
     frames: u32,
@@ -177,35 +153,39 @@ struct Weighed {
     poor: u32,
     time: Duration,
     bytes: u64,
-    /// Of the gaps between those frames, how many came at the wanted rate, and how many at `STEADY_FPS`.
-    quick: u32,
-    steady: u32,
+    span: Duration,
 }
 
 impl Weighed {
+    // Estimate sustained source demand, not the viewer's maximum. A pause or a
+    // few keystrokes must not make the next resolution look cheap.
+    fn cadence(&self, limit: u32) -> Option<u32> {
+        let fps = self.frames as f64 / self.span.as_secs_f64();
+        (fps >= MIN_MOTION_FPS.min(limit) as f64 && fps.is_finite()).then(|| limit.min(fps.ceil() as u32))
+    }
+
+    // Let slower motion spend up to two frame intervals. Ignore idle time.
+    fn motion_fps(&self, limit: u32) -> u32 {
+        self.cadence(limit).unwrap_or(limit).max(limit.div_ceil(2))
+    }
+
     fn fits(&self, height: usize, next: usize, fps: u32, kbps: u32) -> bool {
-        let growth = (next as f64 / height as f64).powi(2);
+        // Edges grow with the side, textures with the area. Use their geometric mean.
+        let ratio = next as f64 / height as f64;
+        let growth = ratio * ratio.sqrt();
         let per_second = self.bytes as f64 * fps as f64 / self.frames as f64;
         per_second * growth <= crate::rate::bytes_per_second(kbps) as f64 * GROWTH_SHARE
     }
 }
 
-/// Whether more frames a second than `STEADY_FPS` keep their pace: each is encoded within its interval, and the
-/// screen gives them that often. A screen that refreshes at the steady rate showed many gaps of that length
-/// among the last frames (`steady`) and none shorter (`quick`); frames merely far apart, as typing makes them,
-/// say nothing.
-fn keeps_pace(fps: u32, average: Duration, quick: u32, steady: u32) -> bool {
-    fps <= STEADY_FPS || (average <= Duration::from_secs(1) / fps && (quick > 0 || steady < EFFORT_FRAMES / 2))
-}
-
-/// The effort to go on with, and the most that may be tried from then on.
-fn next_effort(effort: u32, most: u32, average: Duration, budget: Duration, mostly_coarse: bool) -> (u32, u32) {
-    if average > budget && effort > 0 {
-        (effort - 1, effort - 1)
-    } else if mostly_coarse && effort < most && average * STEP_COST < budget {
-        (effort + 1, most)
+/// Give software encoding another chance after a transient load spike.
+fn next_effort(effort: u32, average: Duration, budget: Duration, coarse: bool, rested: bool) -> u32 {
+    if average > budget {
+        effort.saturating_sub(1)
+    } else if coarse && rested && effort + 1 < EFFORTS && average * STEP_COST < budget {
+        effort + 1
     } else {
-        (effort, most)
+        effort
     }
 }
 
@@ -220,6 +200,7 @@ enum Frame {
 
 pub struct Stream {
     pub settings: Settings,
+    requested_fps: u32,
     pub shared: Arc<Shared>,
     /// Set by a capture whose pixels come red, green, blue, as some renderers read them, not blue, green, red.
     pub red_first: bool,
@@ -236,15 +217,16 @@ pub struct Stream {
     /// The height that poor motion had come down to before a still picture went back to the screen's own.
     settled: Option<usize>,
     encoder: Option<Encoder>,
-    /// How much work the software encoder puts into a frame and the most it may (see `EFFORT_FRAMES`).
+    /// Software preset and when a more expensive one can be retried.
     effort: u32,
-    most_effort: u32,
+    effort_rest: Rest,
     weighed: Weighed,
+    /// Software rate control charges each picture for this many frames per second.
+    motion_fps: u32,
     /// When capture supplied the last source picture. Refinement and recovery frames do not reset this clock.
     last_picture: Option<Instant>,
-    /// With colour detail left to the stream: when full colour may be tried again, and the rest after the
-    /// next time it has to be given up.
-    chroma_rest: Rest,
+    /// Ignore isolated updates like a blinking caret when restoring full colour.
+    last_motion: Instant,
     /// Each step remembers the rate at which the next larger picture failed.
     sizes: [(Rest, u32); HEIGHTS.len()],
     needs_rate: bool,
@@ -252,9 +234,8 @@ pub struct Stream {
     /// full-size colour planes they are packed from (see convert.rs).
     stacked: bool,
     colour: Vec<u8>,
-    /// The bitrate cap in kbit/s, the frames a second, the quality target and the buffer in milliseconds that
-    /// the encoder was last told.
-    rate: (u32, u32, u32, u32),
+    /// Applied frame rate, quality and buffer. The active bitrate lives in settings.
+    tuning: (u32, u32, u32),
     /// A bitrate cap can force a frame out coarser than wanted. The screen may then stay still, and no further
     /// frame would ever improve it, so the same picture is encoded again until that stops paying.
     refinements_left: u32,
@@ -278,6 +259,7 @@ impl Stream {
     pub fn new(settings: Settings, shared: Arc<Shared>, sink: Sink) -> Self {
         let now = Instant::now();
         Self {
+            requested_fps: settings.fps,
             settings,
             shared,
             red_first: false,
@@ -289,15 +271,16 @@ impl Stream {
             settled: None,
             encoder: None,
             effort: FIRST_EFFORT,
-            most_effort: EFFORTS - 1,
+            effort_rest: Rest::new(now),
             weighed: Weighed::default(),
+            motion_fps: 0,
             last_picture: None,
-            chroma_rest: Rest::new(now),
+            last_motion: now,
             sizes: std::array::from_fn(|_| (Rest::new(now), u32::MAX)),
             needs_rate: false,
             stacked: false,
             colour: Vec::new(),
-            rate: (0, 0, 0, 0),
+            tuning: (0, 0, 0),
             refinements_left: 0,
             still: Still::default(),
             encoded: now,
@@ -335,11 +318,17 @@ impl Stream {
         Duration::from_secs(1) / self.settings.fps
     }
 
+    /// Wait one extra interval before spending bits on a still image. A click or keystroke
+    /// during a short pause would otherwise queue behind a large refinement.
+    fn refinement_interval(&self) -> Duration {
+        if self.refinements_left == REFINEMENTS { REFINE_INTERVAL * 2 } else { REFINE_INTERVAL }
+    }
+
     /// How long the capture may wait for the screen to change before it calls `refine` and looks at `wanted`
     /// again: a still screen sends nothing, so not long, and no longer than until the next refinement is due.
     pub fn patience(&self) -> Duration {
         let refinement = if self.refinements_left > 0 {
-            REFINE_INTERVAL.saturating_sub(self.encoded.elapsed())
+            self.refinement_interval().saturating_sub(self.encoded.elapsed())
         } else {
             Duration::MAX
         };
@@ -348,13 +337,12 @@ impl Stream {
 
     /// Encodes a new picture of the screen. `pixels` holds its rows, `stride` bytes apart, each pixel as blue,
     /// green, red and a fourth byte that is ignored.
-    pub fn picture(&mut self, pixels: &[u8], stride: usize, width: usize, height: usize) {
+    pub fn picture(&mut self, pixels: &[u8], stride: usize, width: usize, height: usize, movement: u32) {
         if let Some(shot) = &self.shared.snapshot {
             self.ended = Some(shot.save(pixels, stride, width, height, self.red_first));
             return;
         }
         let started = Instant::now();
-        let movement = self.shared.touch_move.load(Ordering::Relaxed);
         if !self.ready(width, height) {
             return;
         }
@@ -363,13 +351,63 @@ impl Stream {
         let size = (encoder.width, if self.stacked { encoder.height / 2 } else { encoder.height });
         let stacked = self.stacked.then_some(&mut self.colour);
         convert::bgrx_to_yuv(source, stride, size, encoder.planes(), stacked, self.red_first);
-        self.touch_move = movement;
-        self.encode_picture(started);
+        self.encode_picture(started, movement);
     }
 
-    /// Whether an encoder is open for a screen of `width` x `height`, opening one where none is or another is
-    /// due; where that fails, the stream ends.
+    fn repair_requested(&self) -> bool {
+        self.shared.fresh.load(Ordering::Acquire) || self.shared.recover.load(Ordering::Acquire)
+    }
+
+    /// A large rate cut can leave even a single full-size keyframe
+    /// too big for the new link. Keep the old bits per pixel at the new budget.
+    fn fit_cut(&mut self, rate: u32) {
+        if !self.settings.auto_size || rate == 0 || rate >= self.settings.kbps {
+            return;
+        }
+        // At the floor a further cut has no smaller step to record its cost.
+        if self.settings.height == HEIGHTS.last().copied() {
+            let (_, failed) = self.sizes.last_mut().unwrap();
+            *failed = (*failed).min(rate);
+            return;
+        }
+        if rate >= self.settings.kbps / 2 {
+            return;
+        }
+        // A cut to spare capacity need not disturb a light workload. A repair
+        // can cost a full keyframe even when the preceding motion was cheap.
+        if !self.repair_requested()
+            && (self.weighed.span.is_zero() || crate::rate::kbps(self.weighed.bytes, self.weighed.span) <= rate as f64)
+        {
+            return;
+        }
+        let from = self.settings.height.unwrap_or_else(|| self.fit_display(self.screen).1);
+        let target = from as f64 * (rate as f64 / self.settings.kbps as f64).sqrt();
+        let now = Instant::now();
+        for (height, (rest, failed)) in HEIGHTS.into_iter().zip(&mut self.sizes) {
+            if height >= from {
+                continue;
+            }
+            self.settled = None;
+            self.settings.height = Some(height);
+            rest.begin(now);
+            // Skipped sizes did not all fail at the same bitrate. Estimate the
+            // budget for each from the pixel ratio used to choose the target.
+            *failed = rate.min((self.settings.kbps as f64 * (height as f64 / from as f64).powi(2)) as u32);
+            self.reopen = true;
+            if height as f64 <= target {
+                break;
+            }
+        }
+        if self.reopen {
+            self.settings.kbps = rate;
+        }
+    }
+
+    /// Open the encoder on the first frame or after a change of size or settings.
     fn ready(&mut self, width: usize, height: usize) -> bool {
+        if self.encoder.is_some() {
+            self.fit_cut(self.shared.kbps.load(Ordering::Relaxed));
+        }
         if (self.encoder.is_none() || self.screen != (width, height) || self.reopen)
             && let Err(reason) = self.open(width, height)
         {
@@ -379,10 +417,7 @@ impl Stream {
         true
     }
 
-    /// A buffer on the GPU for a screen of `width` x `height` to be copied into, where the encoder takes its
-    /// pictures that way, and which encoder it belongs to (see `gpu_picture`). None where it does not, or where
-    /// the pictures carry full colour detail, which is packed in memory: the capture then hands over pictures in
-    /// memory (`picture`).
+    /// Offer a GPU buffer and its encoder generation. Snapshots and stacked colour require CPU pixels.
     #[cfg(target_os = "linux")]
     pub fn gpu_buffer(&mut self, width: usize, height: usize) -> Option<(encode::GpuBuffer, u64)> {
         if self.shared.snapshot.is_some() || !self.ready(width, height) || self.stacked {
@@ -392,22 +427,30 @@ impl Stream {
         Some((buffer, self.opened))
     }
 
-    /// Encodes the new picture of the screen in the buffer on the GPU of encoder `opened`, made at its size
-    /// there. False, with nothing encoded, where that encoder is gone or another size is due: the capture
-    /// then asks for a new buffer.
+    /// Return false if capture must request a fresh buffer after a resize or encoder change.
     #[cfg(target_os = "linux")]
-    pub fn gpu_picture(&mut self, opened: u64) -> bool {
+    pub fn gpu_picture(&mut self, opened: u64, movement: u32) -> bool {
         let started = Instant::now();
         if opened != self.opened || self.reopen || !self.encoder.as_mut().is_some_and(Encoder::take_gpu_picture) {
             return false;
         }
-        self.touch_move = self.shared.touch_move.load(Ordering::Relaxed);
-        self.encode_picture(started);
+        self.encode_picture(started, movement);
         true
     }
 
-    fn encode_picture(&mut self, started: Instant) {
+    fn encode_picture(&mut self, started: Instant, movement: u32) {
+        self.touch_move = movement;
         let gap = self.last_picture.replace(started).map(|previous| started - previous);
+        if gap.is_some_and(|gap| gap <= Duration::from_secs(1) / MIN_MOTION_FPS.min(self.settings.fps)) {
+            self.last_motion = started;
+            if self.stacked && self.settings.auto_chroma {
+                self.settings.full_chroma = false;
+                self.reopen = true;
+            }
+        }
+        if gap.is_some_and(|gap| gap < self.frame_interval() * 5 / 4) {
+            self.motion_fps = self.settings.fps;
+        }
         self.refine_anew();
         if let Some((took, coarse, poor, bytes)) = self.encode(started, Frame::New) {
             self.weighed.bytes += bytes as u64;
@@ -415,13 +458,14 @@ impl Stream {
         }
     }
 
-    /// Counts a new frame and, every `EFFORT_FRAMES` of them, reconsiders the frame rate, the picture's height
-    /// and the colour detail where they are the stream's to choose, and else the software encoder's effort.
+    /// Reconsider the frame rate, resolution and software preset over a window of new pictures.
     fn weigh_effort(&mut self, gap: Option<Duration>, took: Duration, coarse: bool, poor: bool) {
+        if self.reopen {
+            return;
+        }
         let now = Instant::now();
-        let steady = Duration::from_secs(1) / STEADY_FPS;
-        self.weighed.quick += gap.is_some_and(|gap| gap < steady * 3 / 4) as u32;
-        self.weighed.steady += gap.is_some_and(|gap| gap >= steady * 3 / 4 && gap < steady * 5 / 4) as u32;
+        let interval = self.frame_interval();
+        self.weighed.span += gap.unwrap_or(interval);
         let climbing = self.shared.climbing.load(Ordering::Relaxed);
         if climbing {
             self.needs_rate = false;
@@ -430,75 +474,99 @@ impl Stream {
         self.weighed.coarse += (coarse && !climbing) as u32;
         self.weighed.poor += (poor && !climbing) as u32;
         self.weighed.time += took;
-        if self.weighed.frames < EFFORT_FRAMES.min(self.settings.fps) {
+        // A collapsed link cannot wait a full window at the old resolution.
+        // Require a sustained run of poor motion, never just a large keyframe.
+        let window = EFFORT_FRAMES.min(self.settings.fps);
+        if self.settings.auto_size
+            && !climbing
+            && self.settings.height != HEIGHTS.last().copied()
+            && self.weighed.poor >= window.div_ceil(POOR_WINDOW_DIVISOR)
+            && self.weighed.poor * 2 > self.weighed.frames
+        {
+            let sample = std::mem::take(&mut self.weighed);
+            self.adapt_size(now, &sample, took, true);
+            return;
+        }
+        // A successful probe can finish just after a window boundary. Keep the
+        // motion sample until the resulting budget is known.
+        if self.weighed.frames < window || (climbing && self.settings.auto_size && self.settings.height.is_some()) {
             return;
         }
         let weighed = std::mem::take(&mut self.weighed);
-        let (average, budget) = (weighed.time / weighed.frames, self.frame_interval() / 2);
+        let average = weighed.time / weighed.frames;
         let mostly_coarse = weighed.coarse * 2 > weighed.frames;
-        if !keeps_pace(self.settings.fps, average, weighed.quick, weighed.steady) {
-            warn!("{} frames a second do not fit here: {STEADY_FPS} from now on", self.settings.fps);
+        // Share the software preset cooldown. A slower source alone says
+        // nothing about how quickly the next gesture can be encoded.
+        if self.settings.fps > STEADY_FPS && average > interval {
+            self.effort_rest.begin(now);
             self.settings.fps = STEADY_FPS;
+            self.motion_fps = STEADY_FPS;
+            return;
+        }
+        if self.settings.fps < self.requested_fps
+            && self.effort_rest.over(now)
+            && average * STEP_COST < Duration::from_secs(1) / self.requested_fps
+        {
+            self.settings.fps = self.requested_fps;
+            self.motion_fps = self.requested_fps;
             return;
         }
         self.needs_rate = false;
-        let decode = Duration::from_micros(self.shared.decode_micros.load(Ordering::Relaxed).into());
-        let cost = average.max(decode);
-        if self.settings.auto_chroma {
-            let full = self.settings.full_chroma;
-            let wanted = next_chroma(
-                full,
-                cost,
-                budget,
-                mostly_coarse,
-                !climbing && self.settings.height.is_none() && self.chroma_rest.over(now),
-            );
-            if wanted != full {
-                if full {
-                    self.chroma_rest.begin(now);
-                }
-                self.settings.full_chroma = wanted;
-                self.reopen = true;
-                return;
-            }
-        }
         if climbing {
             return;
         }
-        if self.settings.auto_size && self.adapt_size(now, &weighed, cost, mostly_coarse) {
-            return;
-        }
+        let decode = Duration::from_micros(self.shared.decode_micros.load(Ordering::Relaxed).into());
+        let cost = average.max(decode);
+        let defer_effort = self.settings.auto_size && self.adapt_size(now, &weighed, cost, mostly_coarse);
         if self.encoder.as_ref().is_none_or(|encoder| encoder.gpu) {
             return;
         }
-        let (effort, most) = next_effort(self.effort, self.most_effort, average, budget, mostly_coarse);
+        // Keep tracking slower sources while waiting for a larger picture.
+        // Rapid updates restore the configured cap in encode_picture.
+        self.motion_fps = weighed.motion_fps(self.settings.fps);
+        if defer_effort {
+            return;
+        }
+        let effort = next_effort(self.effort, average, interval / 2, mostly_coarse, self.effort_rest.over(now));
         if effort != self.effort {
+            if effort < self.effort {
+                self.effort_rest.begin(now);
+            }
+            self.effort = effort;
             self.reopen = true;
         }
-        (self.effort, self.most_effort) = (effort, most);
     }
 
     /// A size change or a request for more bandwidth takes priority over tuning the encoder.
     fn adapt_size(&mut self, now: Instant, sample: &Weighed, cost: Duration, coarse: bool) -> bool {
-        let poor = sample.poor * 2 > sample.frames || cost > self.frame_interval();
-        // Resume motion at its previous size in one step after a still-picture refinement.
-        let back = self.settled.take_if(|_| poor);
+        let cadence = sample.cadence(self.settings.fps);
+        let interval = Duration::from_secs(1) / sample.motion_fps(self.settings.fps);
+        let poor = sample.poor * 2 > sample.frames || cost > interval;
+        // Only the first window after a still-picture refinement can restore the old size.
+        let back = self.settled.take().filter(|_| poor);
         let (height, rate) = (self.settings.height, self.settings.kbps);
         let step = |height| HEIGHTS.iter().position(|&h| Some(h) == height);
-        let rested = cost < self.frame_interval() / 2
-            && step(height).is_some_and(|i| {
-                let (rest, previous) = &self.sizes[i];
-                rest.over(now) || rate >= previous.saturating_mul(RECOVERY_GAIN)
-            });
-        let native = self.display_height();
-        let wanted = back.or_else(|| next_height(height, native, poor, !coarse, rested));
+        let affordable = cost < interval / 2;
+        let previous = step(height).map(|i| &self.sizes[i]);
+        let rested = affordable
+            && previous.is_some_and(|(rest, failed)| rest.over(now) || rate as f64 >= *failed as f64 * RECOVERY_GAIN);
+        let (_, native) = self.fit_display(self.screen);
+        let wanted = back.or_else(|| next_height(height, native, poor, !coarse || cadence.is_some(), rested));
         if wanted == height {
+            // Sustained motion at a reduced size can look fine while using very few bits.
+            // Keep testing capacity during cooldown, without reopening the encoder early.
+            self.needs_rate = height.is_some() && !poor && !rested && affordable && cadence.is_some();
             return false;
         }
         let (from, to) = (height.unwrap_or(native), wanted.unwrap_or(native));
         if to > from {
-            // A small picture can look good without using the available rate. Probe before enlarging it.
-            if !sample.fits(from, to, self.settings.fps, rate) {
+            // A quality-targeted encoder can spend the entire recovered budget at the low
+            // resolution. Retry once the rate per pixel beats the last failed attempt.
+            let recovered = cadence.is_some()
+                && previous.is_some_and(|&(_, failed)| {
+                    failed > 0 && rate as f64 >= failed as f64 * (to as f64 / from as f64).powi(2)
+                });
+            if !recovered && (coarse || !sample.fits(from, to, cadence.unwrap_or(self.settings.fps), rate)) {
                 self.needs_rate = true;
                 return true;
             }
@@ -516,22 +584,32 @@ impl Stream {
 
     /// Starts refining the latest picture from the beginning: it is new, or a client begins with it.
     fn refine_anew(&mut self) {
-        (self.refinements_left, self.still) = (REFINE_SECONDS * REFINE_FPS, Still::default());
+        (self.refinements_left, self.still) = (REFINEMENTS, Still::default());
     }
 
     /// Refines the current picture while idle. Returns true once if capture must supply native pixels
     /// to apply new encoder settings and the desktop has stopped producing frames on its own. Until it
     /// does, the encoder that is open goes on serving a client that needs a frame.
     pub fn refine(&mut self) -> bool {
-        if self.encoder.is_none() {
-            return false;
+        let Some(encoder) = &self.encoder else { return false };
+        let idle = self.encoded.elapsed() >= self.refinement_interval();
+        let still = self.last_picture.map_or(Duration::ZERO, |source| source.elapsed());
+        // Start Auto at low latency. Spend extra bits on fine colour once motion stops.
+        if idle
+            && self.settings.auto_chroma
+            && !self.settings.full_chroma
+            && self.settings.height.is_none()
+            && self.last_motion.elapsed() >= RESTORE_COLOUR_AFTER
+            && self.can_stack(encoder.width, encoder.height)
+        {
+            self.settings.full_chroma = true;
+            self.reopen = true;
         }
-        let idle = self.encoded.elapsed() >= REFINE_INTERVAL;
         if idle
             && self.settings.auto_size
             && self.settings.height.is_some_and(|height| height < self.screen.1)
             && self.still.level_frames >= Still::LEVEL_FRAMES
-            && self.last_picture.is_some_and(|source| source.elapsed() >= RESTORE_NATIVE_AFTER)
+            && still >= RESTORE_NATIVE_AFTER
         {
             // A stationary desktop can spend the whole refinement budget on a single native image.
             self.settled = self.settings.height.take();
@@ -541,7 +619,7 @@ impl Stream {
             self.asked = true;
             return true;
         }
-        if self.shared.fresh.load(Ordering::Relaxed) || self.shared.recover.load(Ordering::Relaxed) {
+        if self.repair_requested() {
             self.refine_anew();
             self.encode(Instant::now(), Frame::New);
         } else if self.refinements_left > 0 && idle {
@@ -551,14 +629,22 @@ impl Stream {
         false
     }
 
-    /// Apply the browser display cap before choosing steps, so each step changes the picture.
-    fn display_height(&self) -> usize {
-        let (width, height) = self.screen;
-        let longest = width.max(height);
-        self.settings.longest.filter(|&limit| limit < longest).map_or(height, |limit| height * limit / longest)
+    /// Apply the same browser display cap to actual frames and candidate sizes.
+    fn fit_display(&self, (width, height): (usize, usize)) -> (usize, usize) {
+        let longer = width.max(height);
+        match self.settings.longest {
+            Some(limit) if limit < longer => (width * limit / longer, height * limit / longer),
+            _ => (width, height),
+        }
     }
 
-    /// Opens the encoder for a screen of this size and sends the stream's header and decoder configuration.
+    /// Full colour doubles the encoded height and must still fit the decoder.
+    fn can_stack(&self, width: usize, height: usize) -> bool {
+        let most = if self.settings.hevc { STACKED_MOST_HEVC } else { STACKED_MOST };
+        2 * width * height <= most
+    }
+
+    /// Open the encoder and send its decoder configuration.
     fn open(&mut self, width: usize, height: usize) -> Result<(), String> {
         // Release the old hardware session before asking for a new one; some encoders admit just one.
         self.encoder = None;
@@ -575,19 +661,13 @@ impl Stream {
             Some(most) if height > most => (width * most / height, most),
             _ => (width, height),
         };
-        let longer = width.max(height);
-        let (width, height) = match self.settings.longest {
-            Some(most) if longer > most => (width * most / longer, height * most / longer),
-            _ => (width, height),
-        };
+        let (width, height) = self.fit_display((width, height));
         let shrinking = (width, height) != self.screen;
         // 4:2:0 needs even dimensions; an odd last row or column is dropped.
         let (width, height) = (width & !1, height & !1);
         self.shrinker = if shrinking { Some(Shrinker::new(self.screen, (width, height))?) } else { None };
         let (fps, kbps) = (self.settings.fps, self.settings.kbps);
-        // Full colour detail doubles the encoded picture's height, which decoders take up to a size.
-        let most = if self.settings.hevc { STACKED_MOST_HEVC } else { STACKED_MOST };
-        self.stacked = self.settings.full_chroma && 2 * width * height <= most;
+        self.stacked = self.settings.full_chroma && self.can_stack(width, height);
         let buffer = moving_buffer(self.shared.patience.load(Ordering::Relaxed), fps);
         let encoded_height = if self.stacked { 2 * height } else { height };
         let setup = Setup {
@@ -597,7 +677,8 @@ impl Stream {
         };
         let mut encoder = Encoder::open(setup).ok_or("could not open the encoder")?;
         self.opened += 1;
-        self.rate = (kbps, fps, MOVING_QUALITY, buffer);
+        self.motion_fps = fps;
+        self.tuning = (fps, MOVING_QUALITY, buffer);
         let how = match (encoder.gpu, self.effort) {
             (true, _) => format!("as {} on the GPU with {}", encoder.codec.name(), encoder.name),
             (false, effort) => format!("with x264, effort {effort} of {}", EFFORTS - 1),
@@ -633,13 +714,15 @@ impl Stream {
         };
         let (fps, quality, buffer) = match frame {
             Frame::New => {
-                let fps = self.settings.fps;
+                let fps = self.motion_fps;
                 (fps, MOVING_QUALITY, moving_buffer(self.shared.patience.load(Ordering::Relaxed), fps))
             }
             Frame::Refined => (REFINE_FPS, STILL_QUALITY, LONGEST_BUFFER),
         };
-        if self.rate != (wanted, fps, quality, buffer) && encoder.set_rate(wanted, fps, quality, buffer) {
-            self.rate = (wanted, fps, quality, buffer);
+        let retune =
+            self.tuning != (fps, quality, buffer) || self.settings.kbps.abs_diff(wanted) > wanted / RATE_GRANULARITY;
+        if retune && encoder.set_rate(wanted, fps, quality, buffer) {
+            self.tuning = (fps, quality, buffer);
             self.settings.kbps = wanted;
         }
         let id = self.next_id;
@@ -658,10 +741,10 @@ impl Stream {
         let took = started.elapsed();
         self.shared.encode_micros.store(took.as_micros() as u32, Ordering::Relaxed);
         // Only a new picture says whether the bitrate holds the video back: a refined one aims higher than that.
-        if frame == Frame::New {
-            self.shared.coarse.fetch_add((coarse || self.needs_rate) as u32, Ordering::Relaxed);
+        if frame == Frame::New && (coarse || poor || self.needs_rate) {
+            self.shared.coarse.fetch_add(1, Ordering::Relaxed);
         }
-        if self.still.finished(size, Still::share(self.rate.0), held_back) {
+        if self.still.finished(size, Still::share(self.settings.kbps), held_back) {
             self.refinements_left = 0;
         }
         self.encoded = Instant::now();
@@ -691,6 +774,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_smallest_moving_buffer_holds_a_whole_frame() {
+        for fps in MILLIS_PER_SECOND.div_ceil(LONGEST_BUFFER)..=MILLIS_PER_SECOND {
+            let buffer = moving_buffer(0, fps);
+            assert!(buffer * fps >= MILLIS_PER_SECOND && (buffer - 1) * fps < MILLIS_PER_SECOND);
+        }
+    }
+
+    #[test]
     fn a_still_picture_is_finished_when_its_frames_stop_shrinking() {
         let share = Still::share(3000);
         let finished_after = |sizes: &[usize]| {
@@ -708,38 +799,54 @@ mod tests {
     }
 
     #[test]
-    fn more_frames_than_the_steady_rate_are_kept_only_where_they_fit() {
-        let (quick, slow) = (Duration::from_millis(6), Duration::from_millis(11));
-        assert!(keeps_pace(60, slow * 2, 0, 59), "the steady rate always");
-        assert!(keeps_pace(120, quick, 40, 10), "frames that came quickly and were encoded in time");
-        assert!(!keeps_pace(120, slow, 40, 10), "encoded too slowly");
-        assert!(!keeps_pace(120, quick, 0, 50), "a screen that refreshes 60 times a second");
-        assert!(keeps_pace(120, quick, 0, 5), "frames far apart say nothing");
+    fn slow_content_does_not_cap_future_motion_but_a_slow_encoder_does() {
+        let settings = Settings { fps: 120, auto_size: false, ..auto_size_settings() };
+        let mut stream = Stream::new(settings, Arc::new(Shared::default()), Box::new(|_| true));
+        for (cost, expected) in [(6, 120), (11, 60), (3, 60), (2, 120)] {
+            if cost == 2 {
+                stream.effort_rest.until = Instant::now();
+            }
+            for _ in 0..EFFORT_FRAMES {
+                stream.weigh_effort(Some(Duration::from_secs(1) / 60), Duration::from_millis(cost), false, false);
+            }
+            assert_eq!(stream.settings.fps, expected);
+        }
     }
 
     #[test]
-    fn effort_goes_up_where_it_shows_and_fits_and_down_for_good() {
+    fn effort_recovers_after_a_rest_only_when_useful_and_affordable() {
         let (budget, quick, slow) = (Duration::from_millis(8), Duration::from_millis(3), Duration::from_millis(9));
-        assert_eq!(next_effort(0, 2, quick, budget, true), (1, 2), "coarse frames and time to spare");
-        assert_eq!(next_effort(0, 2, quick, budget, false), (0, 2), "good frames need no more work");
-        assert_eq!(next_effort(0, 2, Duration::from_millis(5), budget, true), (0, 2), "twice as long would not fit");
-        assert_eq!(next_effort(2, 2, quick, budget, true), (2, 2), "there is no more");
-        assert_eq!(next_effort(1, 2, slow, budget, true), (0, 0), "too slow: back, and not tried again");
-        assert_eq!(next_effort(0, 0, quick, budget, true), (0, 0));
-        assert_eq!(next_effort(0, 2, slow, budget, true), (0, 2), "nothing below the least");
+        let next = |effort, time, coarse, rested| next_effort(effort, time, budget, coarse, rested);
+        assert_eq!(next(1, slow, true, true), 0);
+        assert_eq!(next(0, slow, true, false), 0);
+        assert_eq!(next(0, quick, true, false), 0);
+        assert_eq!(next(0, quick, false, true), 0);
+        assert_eq!(next(0, budget / STEP_COST, true, true), 0);
+        assert_eq!(next(0, quick, true, true), 1);
+        assert_eq!(next(EFFORTS - 1, quick, true, true), EFFORTS - 1);
     }
 
     #[test]
-    fn full_colour_detail_stays_where_it_fits_and_returns_after_a_rest() {
-        let (budget, quick, middling, slow) =
-            (Duration::from_millis(8), Duration::from_millis(3), Duration::from_millis(5), Duration::from_millis(9));
-        assert!(next_chroma(true, middling, budget, false, false), "fits: kept");
-        assert!(!next_chroma(true, slow, budget, false, true), "over the budget: given up");
-        assert!(!next_chroma(true, quick, budget, true, true), "the bitrate decides: given up");
-        assert!(next_chroma(false, quick, budget, false, true), "time to spare after the rest: again");
-        assert!(!next_chroma(false, quick, budget, false, false), "not before the rest is over");
-        assert!(!next_chroma(false, middling, budget, false, true), "twice the work would not fit");
-        assert!(!next_chroma(false, quick, budget, true, true), "coarse frames want the bits elsewhere");
+    fn auto_colour_starts_light_sharpens_idle_text_and_steps_back_on_motion() {
+        let settings = Settings { auto_chroma: true, ..auto_size_settings() };
+        let mut stream = Stream::new(settings, Arc::new(Shared::default()), Box::new(|_| true));
+        assert!(!stream.can_stack(3840, 2160));
+        let pixels = vec![90; 128 * 128 * 4];
+        let picture = |stream: &mut Stream| stream.picture(&pixels, 128 * 4, 128, 128, 0);
+        picture(&mut stream);
+        assert!(!stream.stacked);
+        stream.last_motion = Instant::now() - RESTORE_COLOUR_AFTER;
+        stream.encoded = Instant::now() - stream.refinement_interval();
+        stream.last_picture = Some(stream.encoded);
+        assert!(stream.refine());
+        assert!(!stream.refine());
+        picture(&mut stream);
+        assert!(stream.stacked);
+        stream.last_picture = Some(Instant::now());
+        picture(&mut stream);
+        assert!(stream.reopen);
+        picture(&mut stream);
+        assert!(!stream.stacked);
     }
 
     /// A stream's settings with Size on Auto and nothing else asked for.
@@ -760,14 +867,139 @@ mod tests {
     }
 
     #[test]
+    fn only_large_cuts_shrink_auto_size_and_they_can_skip_steps() {
+        let mut stream = Stream::new(auto_size_settings(), Arc::new(Shared::default()), Box::new(|_| true));
+        stream.screen = (1920, 1080);
+        stream.settled = Some(720);
+        stream.fit_cut(0);
+        stream.fit_cut(1500);
+        stream.settings.auto_size = false;
+        stream.fit_cut(500);
+        assert!(!stream.reopen);
+        stream.settings.auto_size = true;
+        stream.weighed.span = Duration::from_secs(1);
+        stream.weighed.bytes = crate::rate::bytes_per_second(500);
+        stream.fit_cut(500);
+        assert!(!stream.reopen, "the new budget still fits");
+        stream.weighed.bytes *= 2;
+        stream.fit_cut(500);
+        assert!(stream.reopen);
+        assert_eq!(stream.settled, None);
+        assert_eq!(stream.settings.height, Some(540));
+        assert_eq!(stream.settings.kbps, 500);
+
+        stream.shared.recover.store(true, Ordering::Relaxed);
+        stream.weighed = Weighed::default();
+        stream.fit_cut(200);
+        assert_eq!(stream.settings.height, Some(360));
+    }
+
+    #[test]
+    fn a_second_cut_at_the_floor_does_not_lock_out_intermediate_sizes() {
+        let settings = Settings { kbps: 27_000, ..auto_size_settings() };
+        let mut stream = Stream::new(settings, Arc::new(Shared::default()), Box::new(|_| true));
+        stream.screen = (1920, 1080);
+        stream.shared.recover.store(true, Ordering::Relaxed);
+        stream.fit_cut(6_000);
+        assert_eq!(stream.settings.height, Some(360));
+        assert_eq!(stream.sizes.last().unwrap().1, 3_000);
+        stream.reopen = false;
+        stream.fit_cut(500);
+        assert!(!stream.reopen);
+
+        stream.shared.climbing.store(true, Ordering::Relaxed);
+        for _ in 0..EFFORT_FRAMES {
+            stream.weigh_effort(Some(stream.frame_interval()), Duration::ZERO, false, false);
+        }
+        assert!(!stream.reopen);
+        stream.shared.climbing.store(false, Ordering::Relaxed);
+        stream.settings.kbps = 1_250;
+        stream.weigh_effort(Some(stream.frame_interval()), Duration::ZERO, false, false);
+        assert_eq!(stream.settings.height, Some(540));
+    }
+
+    /// Retain only movement tags. A hosted capture stops after the first video frame.
+    fn movement_tags(keep_going: bool) -> (Sink, std::sync::mpsc::Receiver<Vec<u8>>) {
+        let (send, receive) = std::sync::mpsc::channel();
+        let sink: Sink = Box::new(move |output| {
+            if let Output::Video(tag, Some(_)) = output {
+                send.send(tag[8..11].to_vec()).unwrap();
+                return keep_going;
+            }
+            true
+        });
+        (sink, receive)
+    }
+
+    #[test]
+    #[cfg(not(target_os = "linux"))]
+    fn desktop_frame_echoes_input() {
+        // Only capture automatically on a disposable hosted Windows runner.
+        let hosted = cfg!(windows) && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
+        if !hosted && std::env::var_os("RD_TEST_CAPTURE").is_none() {
+            return;
+        }
+        let shared = Arc::new(Shared::default());
+        shared.moved(42);
+        let (sink, receive) = movement_tags(false);
+        crate::platform::capture(auto_size_settings(), shared, sink).unwrap();
+        assert_eq!(receive.try_recv().unwrap(), [0, 0, 42]);
+    }
+
+    #[test]
+    fn recovery_echoes_the_captured_move_even_if_input_has_advanced() {
+        let shared = Arc::new(Shared::default());
+        let (sink, frames) = movement_tags(true);
+        let mut stream = Stream::new(auto_size_settings(), shared.clone(), sink);
+        shared.moved(1);
+        let captured = shared.movement();
+        shared.moved(2);
+        stream.picture(&[90; 64 * 64 * 4], 64 * 4, 64, 64, captured);
+        shared.fresh.store(true, Ordering::Relaxed);
+        stream.refine();
+        assert_eq!(frames.try_iter().collect::<Vec<_>>(), [[0, 0, 1]; 2]);
+    }
+
+    #[test]
+    fn rate_changes_accumulate_until_they_warrant_reconfiguration() {
+        let shared = Arc::new(Shared::default());
+        let mut stream = Stream::new(auto_size_settings(), shared.clone(), Box::new(|_| true));
+        let start = stream.settings.kbps;
+        let tolerance = start / RATE_GRANULARITY;
+        for (change, expected) in [(0, start), (1, start), (tolerance + 1, start - tolerance - 1)] {
+            shared.kbps.store(start - change, Ordering::Relaxed);
+            stream.picture(&[90; 64 * 64 * 4], 64 * 4, 64, 64, 0);
+            assert_eq!(stream.settings.kbps, expected);
+        }
+    }
+
+    #[test]
+    fn only_sustained_motion_requests_capacity_during_a_size_cooldown() {
+        let mut stream = Stream::new(auto_size_settings(), Arc::new(Shared::default()), Box::new(|_| true));
+        stream.screen = (1920, 1080);
+        let now = Instant::now();
+        let cost = Duration::from_millis(1);
+        let mut sample = Weighed { frames: EFFORT_FRAMES, poor: EFFORT_FRAMES, ..Weighed::default() };
+        assert!(stream.adapt_size(now, &sample, cost, true));
+        sample.poor = 0;
+        for seconds in [10, 2, 10] {
+            sample.span = Duration::from_secs(seconds);
+            assert!(!stream.adapt_size(now, &sample, cost, false));
+            assert_eq!(stream.settings.height, Some(720));
+            assert_eq!(stream.needs_rate, seconds == 2);
+        }
+    }
+
+    #[test]
     fn recovery_respects_each_failed_size_and_the_cost_of_more_pixels() {
         let mut stream = Stream::new(auto_size_settings(), Arc::new(Shared::default()), Box::new(|_| true));
         stream.screen = (1920, 1080);
         let mut motion = |rate, poor, bytes| {
             stream.settings.kbps = rate;
+            stream.reopen = false; // stand in for opening the new size
             for _ in 0..EFFORT_FRAMES {
                 stream.weighed.bytes += bytes;
-                stream.weigh_effort(None, Duration::from_millis(1), poor, poor);
+                stream.weigh_effort(Some(Duration::from_secs(1)), Duration::from_millis(1), poor, poor);
             }
             stream.settings.height
         };
@@ -775,10 +1007,77 @@ mod tests {
         assert_eq!(motion(1_500, true, 0), Some(540));
         assert_eq!(motion(500, true, 0), Some(360));
         assert_eq!(motion(2_000, false, 3_000), Some(360), "not enough room for 540p");
-        assert_eq!(motion(6_000, false, 3_000), Some(540));
+        assert_eq!(motion(3_500, false, 3_000), Some(540));
         assert_eq!(motion(12_000, false, 6_000), Some(720));
         assert_eq!(motion(16_000, false, 8_000), Some(720), "1080p failed at a similar rate");
-        assert_eq!(motion(30_000, false, 8_000), None);
+        assert_eq!(motion(23_000, false, 8_000), None);
+    }
+
+    #[test]
+    fn healthy_motion_retires_the_size_from_before_idle() {
+        let mut stream = Stream::new(auto_size_settings(), Arc::new(Shared::default()), Box::new(|_| true));
+        stream.screen = (1920, 1080);
+        stream.settled = Some(360);
+        for poor in [false, true] {
+            for _ in 0..EFFORT_FRAMES {
+                stream.weigh_effort(Some(stream.frame_interval()), Duration::ZERO, poor, poor);
+            }
+        }
+        assert_eq!(stream.settings.height, Some(720));
+    }
+
+    #[test]
+    fn waiting_for_a_larger_picture_still_tracks_source_cadence() {
+        let settings = Settings { height: Some(540), ..auto_size_settings() };
+        let mut stream = Stream::new(settings, Arc::new(Shared::default()), Box::new(|_| true));
+        stream.open(128, 720).unwrap();
+        for _ in 0..EFFORT_FRAMES {
+            stream.weigh_effort(Some(Duration::from_millis(34)), Duration::ZERO, true, false);
+        }
+        assert!(stream.needs_rate && !stream.reopen);
+        assert_eq!(stream.motion_fps, if stream.encoder.unwrap().gpu { 60 } else { 30 });
+    }
+
+    #[test]
+    fn poor_motion_steps_down_early_but_a_keyframe_alone_does_not() {
+        let mut stream = Stream::new(auto_size_settings(), Arc::new(Shared::default()), Box::new(|_| true));
+        stream.screen = (1920, 1080);
+        for i in 1..=EFFORT_FRAMES / POOR_WINDOW_DIVISOR {
+            stream.weigh_effort(Some(stream.frame_interval()), Duration::ZERO, true, true);
+            assert_eq!(stream.reopen, i == EFFORT_FRAMES / POOR_WINDOW_DIVISOR);
+        }
+        assert_eq!(stream.settings.height, Some(720));
+    }
+
+    #[test]
+    fn size_estimate_uses_video_cadence_but_ignores_idle_gaps() {
+        let mut sample = Weighed { frames: 60, bytes: 600_000, span: Duration::from_secs(2), ..Weighed::default() };
+        assert_eq!(sample.motion_fps(60), 30);
+        assert_eq!(sample.motion_fps(120), 60);
+        assert!(sample.fits(720, 1080, 30, 6000));
+        assert!(!sample.fits(720, 1080, 60, 6000));
+        sample.span += Duration::from_secs(2);
+        assert_eq!(sample.cadence(60), None);
+        assert_eq!(sample.motion_fps(60), 60);
+    }
+
+    #[test]
+    fn sustained_motion_can_outgrow_a_saturated_low_resolution() {
+        let mut stream = Stream::new(auto_size_settings(), Arc::new(Shared::default()), Box::new(|_| true));
+        stream.screen = (1920, 1080);
+        let mut sample = Weighed { frames: EFFORT_FRAMES, poor: EFFORT_FRAMES, ..Weighed::default() };
+        let (now, cost) = (Instant::now(), Duration::from_millis(1));
+        stream.adapt_size(now, &sample, cost, true);
+        assert_eq!(stream.settings.height, Some(720));
+        stream.settings.kbps *= 3;
+        sample.poor = 0;
+        sample.span = Duration::from_secs(10);
+        sample.bytes = crate::rate::bytes_per_second(stream.settings.kbps);
+        stream.adapt_size(now, &sample, cost, false);
+        assert_eq!(stream.settings.height, Some(720));
+        sample.span = Duration::from_secs(2);
+        stream.adapt_size(now, &sample, cost, true);
+        assert_eq!(stream.settings.height, None);
     }
 
     #[test]
@@ -797,7 +1096,7 @@ mod tests {
         );
         let (width, height) = (128, 720);
         let pixels = vec![90; width * height * 4];
-        let picture = |stream: &mut Stream| stream.picture(&pixels, width * 4, width, height);
+        let picture = |stream: &mut Stream| stream.picture(&pixels, width * 4, width, height, 0);
         let poor_motion = |stream: &mut Stream| {
             stream.weighed = Weighed::default();
             for _ in 0..EFFORT_FRAMES {
@@ -814,12 +1113,14 @@ mod tests {
 
         // Quiet alone is not enough while the encoder is still adding detail.
         stream.last_picture = Some(Instant::now() - RESTORE_NATIVE_AFTER);
-        stream.encoded = Instant::now() - REFINE_INTERVAL;
+        assert_eq!(stream.refinement_interval(), REFINE_INTERVAL * 2);
+        stream.encoded = Instant::now() - stream.refinement_interval();
         assert!(!stream.refine());
+        assert_eq!(stream.refinement_interval(), REFINE_INTERVAL);
         picture(&mut stream);
         // Let the ordinary still-picture encoder settle without waiting for the motion cooldown.
         while stream.refinements_left > 0 {
-            stream.encoded = Instant::now() - REFINE_INTERVAL;
+            stream.encoded = Instant::now() - stream.refinement_interval();
             assert!(!stream.refine());
         }
         assert!(stream.still.level_frames >= Still::LEVEL_FRAMES);
@@ -845,12 +1146,12 @@ mod tests {
         let settings = Settings { longest: Some(633), ..auto_size_settings() };
         let mut stream = Stream::new(settings, Arc::new(Shared::default()), Box::new(|_| true));
         let (width, height) = (864, 558); // the shape of a 3456x2234 screen, a quarter of it
-        stream.picture(&vec![90; width * height * 4], width * 4, width, height);
+        stream.picture(&vec![90; width * height * 4], width * 4, width, height, 0);
         let encoder = stream.encoder.as_ref().unwrap();
         assert_eq!((encoder.width, encoder.height), (632, 408), "the longer side fits the display, the shape kept");
         stream.settings.longest = Some(1000);
         stream.reopen = true;
-        stream.picture(&vec![90; width * height * 4], width * 4, width, height);
+        stream.picture(&vec![90; width * height * 4], width * 4, width, height, 0);
         let encoder = stream.encoder.as_ref().unwrap();
         assert_eq!((encoder.width, encoder.height), (width, height), "a larger display takes the screen as it is");
         assert!(stream.shrinker.is_none());

@@ -7,37 +7,33 @@ use std::time::{Duration, Instant};
 use crate::capture::Frame;
 use crate::fec;
 use crate::quic::{self, Link};
-use crate::stream;
+use crate::{rate, stream};
 
-/// Over UDP a piece of video gets spare datagrams for what the link loses (see fec.rs). The link is taken to
-/// lose at least this share, however little it lost lately: loss comes in runs.
+/// Budget for occasional bursts even on a clean link.
 const LEAST_LOSS: f64 = 0.01;
-/// A confirmed hole despite FEC indicates clustered loss. Temporarily budget extra parity, decaying
-/// with the loss estimate. Only the real loss goes to congestion control.
+/// Raise parity on a confirmed gap without inflating measured loss.
 const BURST_STEP: f64 = 0.10;
 const BURST_LIMIT: f64 = 0.20;
-/// Over UDP the link has room for more when all that it was given up to a round trip and the client's patience
-/// ago has arrived or is given up as lost. The round trip is the shortest of late: one that a queue has made
-/// longer would make room for that queue. What the rate sends in this many milliseconds may be older and
-/// still under way: packets that are lost count as under way until the connection gives them up, which it
-/// takes its time over.
+/// Allow this many milliseconds of unacknowledged packets awaiting loss detection.
 const STRAGGLERS: u64 = 30;
-/// On a way whose round trip swings by itself, the patience is at least this many times the usual swing: a
-/// round trip of 45 to 210 ms, as a relay showed, would else look like a full link most of the time.
+/// Jitter allowance in multiples of measured RTT variation.
 const SWINGS: u32 = 4;
-/// How long a client that is behind but misses nothing it knows of may stand still, a round trip apart, before
-/// it is given a frame to begin with: the latest piece may have been lost, which nothing after it shows.
-const STUCK: Duration = Duration::from_millis(300);
-/// How long a client that says it misses a piece may wait, a round trip apart, for what was asked for it before
-/// it is asked for again: the answer itself may have been lost.
-const ASKED: Duration = Duration::from_millis(100);
+/// Extra wait beyond one RTT for a lost tail or an unanswered repair request.
+const STUCK: Duration = Duration::from_millis(150);
+pub(super) const ASKED: Duration = Duration::from_millis(50);
 
-/// How much the spares' share keeps of what it was with each piece, so that it follows the last few dozen;
+// Only bytes that take longer than the normal retry allowance need extra time.
+fn repair_delay(bytes: usize, kbps: u32) -> Duration {
+    Duration::from_secs_f64(bytes as f64 / rate::bytes_per_second(kbps).max(1) as f64).min(STUCK).saturating_sub(ASKED)
+}
+
+/// Per-piece decay of the measured payload and wire sizes.
 const KEPT: f64 = 0.95;
-/// how often the loss is worked out, and how much of a higher loss each new measure keeps.
 const MEASURE: Duration = Duration::from_secs(1);
 const LOSS_KEPT: f64 = 0.8;
-/// How many of the frames sent last are remembered with the piece that carried each.
+/// Try shared repair briefly after ordinary parity failed.
+const PAIR_WINDOW: Duration = MEASURE.saturating_mul(3);
+/// Match the browser’s recovery history (MOST_OPEN).
 const MOST_CARRIED: usize = 512;
 
 /// What a client that lost its place in the stream needs.
@@ -45,7 +41,7 @@ const MOST_CARRIED: usize = 512;
 pub(super) enum Need {
     /// A frame to begin with,
     Keyframe,
-    /// or one that goes on from the latest frame it has (`Datagrams::confirmed`).
+    /// or one that goes on from the latest frame it has.
     Recover,
 }
 
@@ -81,8 +77,11 @@ impl Carried {
 /// The session's video on its way over UDP.
 pub(super) struct Datagrams<'a> {
     pub(super) link: &'a Link,
+    pair_until: Instant,
+    previous: Vec<u8>,
+    configuration: Option<Vec<u8>>,
     /// How many bytes were handed to the link, and the number of the next piece.
-    pub(super) written: u64,
+    written: u64,
     pub(super) pieces: u32,
     /// Of the pieces sent lately, how many bytes they had and how many their datagrams took, spares included.
     plain: f64,
@@ -97,13 +96,12 @@ pub(super) struct Datagrams<'a> {
     fresh_from: u32,
     recovering: Option<u32>,
     carried: Carried,
-    /// The number of the next packet of sound, and the packet before it, which goes along once more.
-    spoken: (u32, Vec<u8>),
+    spoken: Audio,
     /// What the client last said of the pieces it has, and since when it should have said something else.
     status: (u32, u32),
     since: Instant,
     /// How much the link had been given in all at moments in the last round trip or so.
-    given: VecDeque<(Instant, u64)>,
+    given: VecDeque<rate::Mark>,
 }
 
 impl<'a> Datagrams<'a> {
@@ -111,6 +109,9 @@ impl<'a> Datagrams<'a> {
         let now = Instant::now();
         Self {
             link,
+            pair_until: now,
+            previous: Vec::new(),
+            configuration: None,
             written: 0,
             pieces: 0,
             plain: 1.0,
@@ -121,21 +122,23 @@ impl<'a> Datagrams<'a> {
             fresh_from: 0,
             recovering: None,
             carried: Carried::default(),
-            spoken: (0, Vec::new()),
+            spoken: Audio::default(),
             status: link.status(),
             since: now,
             given: VecDeque::new(),
         }
     }
 
-    /// Video changes its way. What the link counted so far, perhaps while nothing got through, is left behind,
-    /// and a frame to begin with is on its way.
+    /// Preserve sequence numbers across path changes, but never replay old audio after TCP.
+    /// Start a new video reference chain and discard old congestion samples.
     pub(super) fn begin(&mut self, now: Instant) {
-        (self.fresh_from, self.since, self.loss, self.lately) = (self.pieces, now, 0.0, 0.0);
-        self.recovering = None;
-        self.plain = 1.0;
-        self.cut = 1.0;
-        self.given.clear();
+        *self = Self {
+            fresh_from: self.pieces,
+            pieces: self.pieces,
+            written: self.written,
+            spoken: Audio { next: self.spoken.next, ..Audio::default() },
+            ..Self::new(self.link)
+        };
         if let Some(fared) = self.link.fared(now) {
             self.counted = (now, fared.sent, fared.lost);
         }
@@ -147,43 +150,54 @@ impl<'a> Datagrams<'a> {
         bytes
     }
 
-    /// Sends a piece of video. While a probe offers the link a `surplus` beyond the rate, as a share of it,
-    /// the piece gets that many more spares, which take the place of the probe's padding: where the link
-    /// drops what it does not carry, the probe then costs fewer of the frames sent during it. They are the
-    /// probe's, and do not count towards the spares' share of the rate.
-    /// A frame that goes on from an earlier one carries in front, in the same piece, which piece that was: a
-    /// client that lost pieces since that one goes on from there.
-    pub(super) fn piece(&mut self, piece: &[u8], frame: Option<Frame>, kbps: u32, surplus: f64) {
-        if !self.behind() {
-            self.since = Instant::now(); // from here on the client has something to catch up with
+    /// Substitute parity for probe padding. Exclude it from the normal repair budget.
+    /// Prefix recovery frames with the piece number of their reference.
+    pub(super) fn piece(&mut self, mut piece: Vec<u8>, frame: Option<Frame>, kbps: u32, surplus: f64) {
+        // UDP starts at a configuration, skipping the file header. Deliver each decoder
+        // reset with its keyframe so a lost picture cannot acknowledge an empty reset.
+        let Some(Frame { id, after }) = frame else {
+            self.configuration = (piece.first() == Some(&crate::ws::VIDEO)).then_some(piece);
+            return;
+        };
+        let standalone = self.configuration.is_some() || after.is_some();
+        let prefix = if let Some(after) = after {
+            self.carried.forget_after(after);
+            self.carried.piece(after).map(stream::resume)
+        } else {
+            self.configuration.take()
+        };
+        if let Some(mut prefix) = prefix {
+            prefix.extend_from_slice(&piece);
+            piece = prefix;
         }
-        let mut resumed = None;
-        if let Some(Frame { id, after }) = frame {
-            if let Some(after) = after {
-                self.carried.forget_after(after);
-                resumed = self.carried.piece(after).map(|at| [&stream::resume(at)[..], piece].concat());
-            }
-            self.carried.note(self.pieces, id);
+        self.carried.note(self.pieces, id);
+        let mut datagrams = fec::cut(self.pieces, &piece, self.link.room(), self.loss.max(LEAST_LOSS), surplus);
+        if !standalone && Instant::now() < self.pair_until {
+            fec::pair(&mut self.previous, &mut datagrams);
+        } else {
+            self.previous.clear();
         }
-        let piece = resumed.as_deref().unwrap_or(piece);
-        let datagrams = fec::cut(self.pieces, piece, self.link.room(), self.loss.max(LEAST_LOSS), surplus);
+        if standalone {
+            self.link.discard_video();
+        }
         let took = self.send(datagrams, kbps);
+        if standalone {
+            self.since = Instant::now() + repair_delay(took, kbps);
+        } else if !self.behind() {
+            self.since = Instant::now();
+        }
         if surplus == 0.0 {
             (self.plain, self.cut) = (KEPT * self.plain + piece.len() as f64, KEPT * self.cut + took as f64);
         }
         self.pieces += 1;
     }
 
-    /// Sends a packet of sound (a message as the connection carries it: the kind, then the packet) ahead of
-    /// what waits, and the packet before it once more: one datagram lost then costs nothing. A datagram is the
-    /// kind, the packet's number, its length, the packet, and the one before.
-    pub(super) fn sound(&mut self, message: &[u8], kbps: u32) {
-        let (kind, packet) = message.split_at(1);
-        let (number, before) = &mut self.spoken;
-        let datagram = [kind, &number.to_be_bytes(), &(packet.len() as u16).to_be_bytes(), packet, before].concat();
-        (*number, *before) = (*number + 1, packet.to_vec());
-        self.written += datagram.len() as u64;
-        self.link.send_ahead(datagram, kbps);
+    pub(super) fn sound(&mut self, message: Vec<u8>, kbps: u32) -> u64 {
+        let datagram = self.spoken.pack(message, self.link.room(), Instant::now() < self.pair_until);
+        let bytes = datagram.len() as u64;
+        self.written += bytes;
+        self.link.send_sound(datagram, kbps);
+        bytes
     }
 
     /// The share of the rate that is left for video itself, beside its spares and what datagrams begin with.
@@ -191,32 +205,40 @@ impl<'a> Datagrams<'a> {
         self.plain / self.cut
     }
 
-    /// Works out anew, once a second, how much the link loses. A rise counts at once; it is forgotten slowly.
-    pub(super) fn measure(&mut self, now: Instant) {
+    /// Use the same snapshot for congestion control and the once-per-second loss estimate.
+    pub(super) fn measure(&mut self, now: Instant) -> Option<(u64, quic::Fared)> {
+        let fared = self.link.fared(now)?;
         let (at, sent, lost) = self.counted;
-        if now.duration_since(at) >= MEASURE
-            && let Some(fared) = self.link.fared(now)
-        {
+        if now.duration_since(at) >= MEASURE {
             // Another connection may have taken the link, whose counts begin anew.
             let (more_sent, more_lost) = (fared.sent.saturating_sub(sent), fared.lost.saturating_sub(lost));
             let lately = more_lost as f64 / (more_sent as f64).max(1.0);
-            (self.loss, self.lately) = (lately.max(LOSS_KEPT * self.loss), lately);
+            (self.loss, self.lately) = (lately.min(BURST_LIMIT).max(LOSS_KEPT * self.loss), lately);
             self.counted = (now, fared.sent, fared.lost);
         }
+        Some((self.written, fared))
     }
 
     /// Whether the link has taken what it was given, but for the latest and for stragglers.
     pub(super) fn has_room(&mut self, now: Instant, kbps: u32, patience: Duration) -> bool {
         let Some(fared) = self.link.fared(now) else { return true };
-        self.given.push_back((now, self.written));
-        // Of the moments noted, the latest that is long enough ago says what should be done with by now.
-        let long_ago = |at: Instant| now.duration_since(at) >= fared.shortest + patience.max(SWINGS * fared.swing);
-        while self.given.get(1).is_some_and(|&(at, _)| long_ago(at)) {
-            self.given.pop_front();
+        // Repeated polls while blocked add no new delivery deadline.
+        if self.given.back().is_none_or(|&(_, bytes)| bytes != self.written) {
+            self.given.push_back((now, self.written));
         }
-        let done =
-            self.written.saturating_sub(fared.under_way) + crate::rate::bytes_per_second(kbps) * STRAGGLERS / 1000;
-        self.given.front().is_none_or(|&(at, given)| !long_ago(at) || done >= given)
+        // Of the moments noted, the latest that is long enough ago says what should be done with by now.
+        // A growing queue also increases measured jitter. Do not let it extend its own deadline indefinitely.
+        let margin = patience.min(fared.shortest.max(rate::QUEUE_WARNING));
+        let slack = margin.max((SWINGS * fared.swing).min(STUCK));
+        let deadline = fared.shortest + slack;
+        rate::trim_history(&mut self.given, now, deadline);
+        let done = self.written.saturating_sub(fared.under_way) + rate::bytes_per_second(kbps) * STRAGGLERS / 1000;
+        self.given.front().is_none_or(|&(at, given)| now.duration_since(at) < deadline || done >= given)
+            || self.given.back().is_some_and(|&(at, _)| {
+                // Lost tails can stay in flight for several RTTs. Allow one new frame to elicit
+                // an acknowledgement after both sending and delivery have fallen silent.
+                now.duration_since(at.max(fared.arrived.0)) >= fared.round_trip.max(ASKED)
+            })
     }
 
     /// Whether the client has not got all that was sent.
@@ -225,43 +247,97 @@ impl<'a> Datagrams<'a> {
         missing != quic::NOTHING || (self.pieces > 0 && used != self.pieces - 1)
     }
 
-    /// What the client needs that has not been asked for yet, if it lost its place in the stream: it says a
-    /// piece is missing, or it is behind and has stood still for too long. That is how it shows when the latest
-    /// piece got lost, after which nothing comes that would show the gap, or the frame asked for itself. It
-    /// goes on from the latest frame it has where one is known, unless that was asked for already and it has
-    /// used nothing since.
-    pub(super) fn needs(&mut self, now: Instant, round_trip: Duration) -> Option<Need> {
-        let status = self.link.status();
-        if status != self.status {
-            (self.status, self.since) = (status, now);
+    /// Resolve one status report into the latest usable frame and any repair it needs.
+    pub(super) fn feedback(&mut self, now: Instant, round_trip: Duration, cut: bool) -> (Option<u64>, Option<Need>) {
+        let (used, missing) = self.link.status();
+        if (used, missing) != self.status {
+            self.status = (used, missing);
+            self.since = now;
         }
-        let gap = status.1 != quic::NOTHING && status.1 >= self.fresh_from;
-        if gap {
-            self.loss = self.loss.max((self.loss + BURST_STEP).min(BURST_LIMIT));
+        let confirmed = if used == quic::NOTHING { None } else { self.carried.latest(used) };
+        if cut && missing != quic::NOTHING {
+            // Retire the old delivery deadlines with the unusable video. Waiting for
+            // those packets to expire would also block the first affordable repair.
+            self.given.clear();
+            self.link.discard_video();
         }
-        let patience = if status.1 == quic::NOTHING { STUCK } else { ASKED };
-        let stuck = self.behind() && now.duration_since(self.since) > patience + round_trip;
-        if !gap && !stuck {
-            return None;
+        if missing != quic::NOTHING && (cut || missing >= self.fresh_from) {
+            self.pair_until = now + PAIR_WINDOW;
+            self.loss = (self.loss + BURST_STEP).min(BURST_LIMIT);
+        } else {
+            // A lost tail may leave no later packet to reveal the gap.
+            let patience = if missing == quic::NOTHING { STUCK } else { ASKED };
+            if !self.behind() || now <= self.since + patience + round_trip {
+                return (confirmed, None);
+            }
         }
         (self.fresh_from, self.since) = (self.pieces, now);
-        let used = status.0;
-        let need =
-            if self.confirmed().is_none() || self.recovering == Some(used) { Need::Keyframe } else { Need::Recover };
-        self.recovering = (need == Need::Recover).then_some(used);
-        Some(need)
+        // Escalate to a keyframe if the last repair failed.
+        let recover = confirmed.is_some() && self.recovering != Some(used);
+        self.recovering = recover.then_some(used);
+        (confirmed, Some(if recover { Need::Recover } else { Need::Keyframe }))
     }
+}
 
-    /// The latest frame the client has, as far as its last word says.
-    pub(super) fn confirmed(&self) -> Option<u64> {
-        let used = self.status.0;
-        if used == quic::NOTHING { None } else { self.carried.latest(used) }
+/// Repeat one Opus packet, or two after a burst. Never displace fresh audio for a copy.
+#[derive(Default)]
+struct Audio {
+    next: u32,
+    previous: [Vec<u8>; 2],
+}
+
+impl Audio {
+    fn pack(&mut self, message: Vec<u8>, room: usize, burst: bool) -> Vec<u8> {
+        let [older, last] = &self.previous;
+        let packets = [&message, last, older];
+        let mut size = 1 + size_of::<u32>();
+        let mut count = 0;
+        for packet in packets.iter().take(if burst { packets.len() } else { 2 }) {
+            if packet.is_empty() {
+                break;
+            }
+            let next = size + size_of::<u16>() + packet.len() - 1;
+            if count > 0 && next > room {
+                break;
+            }
+            size = next;
+            count += 1;
+        }
+        self.next += 1;
+        let mut data = Vec::with_capacity(size + 1);
+        data.push(crate::ws::SOUND);
+        data.extend((self.next - count as u32).to_be_bytes());
+        for packet in packets[..count].iter().rev() {
+            data.extend(((packet.len() - 1) as u16).to_be_bytes());
+            data.extend_from_slice(&packet[1..]);
+        }
+        self.previous.rotate_left(1);
+        self.previous[1] = message;
+        data
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repair_wait_tracks_the_wire_size_but_has_a_deadline() {
+        assert_eq!(repair_delay(1_000, 1000), Duration::ZERO);
+        assert_eq!(repair_delay(10_000, 1000), Duration::from_millis(80) - ASKED);
+        assert_eq!(repair_delay(100_000, 500), STUCK - ASKED);
+    }
+
+    #[test]
+    fn sound_protects_bursts_without_crowding_out_the_current_packet() {
+        let mut audio = Audio::default();
+        let mut send = |byte, room, burst| audio.pack(vec![crate::ws::SOUND, byte], room, burst);
+        assert_eq!(send(10, 20, false), [8, 0, 0, 0, 0, 0, 1, 10]);
+        assert_eq!(send(11, 20, false)[5..], [0, 1, 10, 0, 1, 11]);
+        assert_eq!(send(12, 14, true)[5..], [0, 1, 10, 0, 1, 11, 0, 1, 12]);
+        assert_eq!(send(13, 13, true), [8, 0, 0, 0, 2, 0, 1, 12, 0, 1, 13]);
+        assert_eq!(send(14, 8, true), [8, 0, 0, 0, 4, 0, 1, 14]);
+    }
 
     #[test]
     fn the_pieces_a_client_used_tell_the_latest_frame_it_has() {

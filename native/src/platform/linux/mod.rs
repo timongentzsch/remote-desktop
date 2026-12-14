@@ -20,7 +20,7 @@ mod typing;
 pub mod virtual_screen;
 mod xserver;
 
-pub use super::unix::{fd, hostname, serve_quietly, without_echo};
+pub use super::unix::{fd, hostname, without_echo};
 pub use install::{data_directory, downloads};
 
 use std::path::PathBuf;
@@ -28,12 +28,6 @@ use std::process::{Command, Output};
 
 use super::wait_for;
 use crate::screen::Screen;
-
-/// Undoes what a host that ended without undoing it, as one that crashed would, left changed in the desktop.
-pub fn restore_leftovers() {
-    virtual_screen::restore_leftover();
-    pointer::restore_leftover();
-}
 
 /// The login session's runtime directory, where Hyprland and Sway keep their sockets.
 fn runtime_directory() -> PathBuf {

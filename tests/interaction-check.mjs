@@ -1,6 +1,6 @@
 // Run against a desktop displaying the motion-window fixture. Measures actual changes to the scrolling page and
 // dragged window sampled on browser refreshes, and click-to-colour response on the same browser clock.
-import { percentile, sleep, withPage } from './browser.mjs';
+import { cadence, percentiles, sleep, withPage } from './browser.mjs';
 
 const [address, seconds = '8'] = process.argv.slice(2);
 const duration = Number(seconds), idle = Number(process.env.IDLE_SECONDS ?? 0);
@@ -9,29 +9,23 @@ if (!address || !Number.isFinite(duration) || duration <= 0 || !Number.isFinite(
   throw Error('Expected an HTTPS address and a positive gesture duration');
 if (!(dragDelay >= 0 && dragDelay < duration * 1000) || (dragDelay && !udp))
   throw Error('A delayed drag needs UDP=1 and a delay shorter than the gesture');
-const result = await withPage(address, async ({ connect, evaluate }) => {
+const result = await withPage(address, async ({ connect, evaluate, wait }) => {
   await connect(`${udp ? '' : 'window.WebTransport = undefined;'} settings.bitrate.value = ${JSON.stringify(process.env.KBPS ?? '2000')};
     if (!settings.bitrate.value) throw Error('Choose a fixed bitrate supported by the settings menu');
     settings.size.value = 'auto'; settings.cursor.value = 'no'; settings.fps.value = '60'; settings.sound.value = 'off'`);
-  for (let tries = 0; tries < 100 && !await evaluate('connected() && canvas.width > 360'); tries++) await sleep(100);
-  if (!await evaluate('connected()')) throw Error('Desktop connection failed');
+  await wait('connected() && canvas.width > 360');
   await sleep(1500);
   return evaluate(`(${measure.toString()})(${duration}, ${idle}, ${dragDelay})`);
 });
 
-function at(values, share) {
-  const sorted = values.filter(value => value !== null).sort((a,b) => a-b);
-  return sorted.length ? +percentile(sorted, share).toFixed(1) : null;
-}
 for (const phase of [result.scroll, result.drag]) {
-  const gaps = phase.changes.map((t, i) => t - (i ? phase.changes[i-1] : 0));
-  gaps.push(phase.elapsed - (phase.changes.at(-1) ?? 0));
-  phase.updates = phase.changes.length;
+  const { gaps, over50, heldPct } = cadence(phase.changes, 0, phase.elapsed);
+  const [p50, p95, p99, worst] = percentiles(gaps, [.5, .95, .99, 1]);
+  Object.assign(phase, { updates: phase.changes.length, p50, p95, p99, worst, over50, heldPct });
   delete phase.changes;
-  Object.assign(phase, {p50: at(gaps,.5), p95: at(gaps,.95), p99: at(gaps,.99),
-                        worst: at(gaps,1), over50: gaps.filter(gap => gap > 50).length});
 }
-console.log(JSON.stringify({...result, clickP50: at(result.click,.5), clickP95: at(result.click,.95)}));
+const [clickP50, clickP95] = percentiles(result.click, [.5, .95]);
+console.log(JSON.stringify({ ...result, clickP50, clickP95 }));
 if (dragDelay && !result.picture.includes('UDP')) throw Error('Delayed drag needs a working UDP path');
 if (result.scroll.updates < 4 || result.drag.updates < 4 || result.click.some(delay => delay === null))
   throw Error('Fixture did not respond to the actions');

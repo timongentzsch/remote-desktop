@@ -358,7 +358,7 @@
         </select>
       </label>
       <label class="setting">Colour detail
-        <select name="chroma" title="Full keeps coloured text and thin lines crisp, for more work on both ends and more data. Reduced halves colour detail. Auto keeps it full where that fits.">
+        <select name="chroma" title="Full keeps coloured text and thin lines crisp, for more work on both ends and more data. Reduced halves colour detail. Auto reduces colour during motion and sharpens stationary text.">
           <option value="auto">Auto</option>
           <option value="444">Full</option>
           <option value="420">Reduced</option>
@@ -426,22 +426,27 @@ const SAVED = ['bitrate', 'patience', 'fps', 'size', 'chroma', 'cursor', 'sound'
 // data, size again:4]. Video's tag type is its kind.
 const PADDING = 0, POINTER = 7, SOUND = 8, VIDEO = 9, CLIPBOARD = 10, FILE = 11;
 const FLV_SIGNATURE = 0x46, FLV_HEADER = 13, TAG_HEAD = 11, TAG_TAIL = 4, VIDEO_HEAD = 5;
+const MASK24 = 0xFFFFFF;
+const read24 = (bytes, at) => bytes[at] << 16 | bytes[at + 1] << 8 | bytes[at + 2];
 // A video tag's codec, in its first byte's low four bits: H.264, or HEVC (stream/flv.rs).
 const AVC = 7, HEVC = 12;
 // Sound as audio.rs encodes it, and the range pointer positions are told in (screen.rs's POINTER_RANGE).
 const SOUND_RATE = 48000, SOUND_CHANNELS = 2;
 const POINTER_RANGE = 65535;
+const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 // The longest message the host reads (ws.rs), less room for the message's own wrapping.
 const LONGEST_MESSAGE = 60000;
 
-let socket, stop;  // the current session's connection, and what ends it
+let socket, stop, greeted;  // commands must follow the login, even while checking HEVC support
 let path = null;    // its session to the host's UDP side, where there is one
 let moves = 0;      // how many moves of the pointer were sent
 const connected = () => document.body.classList.contains('connected');
 // A device that is worked with fingers and has no pointer of its own gets the trackpad (see "Fingers").
 const TOUCH = matchMedia('(hover: none) and (pointer: coarse)').matches;
 document.body.classList.toggle('touch', TOUCH);
-const send = (...message) => socket?.readyState === WebSocket.OPEN && socket.send(JSON.stringify(message));
+const utf8 = new TextEncoder();
+const canSend = (way = socket) => greeted && way === socket && way.readyState === WebSocket.OPEN;
+const send = (...message) => canSend() && socket.send(JSON.stringify(message));
 
 // ---- Video ----
 
@@ -568,11 +573,13 @@ function videoPlayer(failed) {
     if (drag.size) followDrag(move);
     frames++;
   };
-  // Present at most one frame per refresh during motion. Keep one in reserve for jitter, but never
+  // Usually present one frame per refresh during motion. Keep one in reserve for jitter, but never
   // replay a backlog. A first update after idle goes straight to the canvas for click response.
   const pending = [], interval = 1000 / settings.fps.value;
+  const jitterFloor = interval / 3;
   let previous, jitter = 0, refresh;
-  let presenting = false, generation = 0, last = -Infinity;
+  let presenting = false, generation = 0, lastDraw = -Infinity;
+  const dragging = () => drag.size || buttonHeld();
   const drop = () => pending.shift().frame.close();
   function discard() {
     clearInterval(refresh);
@@ -582,7 +589,7 @@ function videoPlayer(failed) {
     decoded = decodeTime = 0;
     previous = undefined;
     jitter = 0;
-    last = -Infinity;
+    lastDraw = -Infinity;
   }
   const decoder = new VideoDecoder({
     async output(frame) {
@@ -600,17 +607,21 @@ function videoPlayer(failed) {
       if (presenting) return;
       presenting = true;
       try {
+        // Wait only once per paint. A drag may start or end while we wait.
+        if (!stacked && !dragging() && arrived - lastDraw < 2 * interval) await new Promise(requestAnimationFrame);
         while (pending.length) {
-          if (!stacked && pending[0].arrived - last < 2 * interval) await new Promise(requestAnimationFrame);
-          if (!pending.length) break;  // reconfigured or closed
-          if (pending.length > 1 && performance.now() - pending[0].arrived > interval + Math.max(interval / 3, jitter)) drop();
+          const active = dragging();
+          // When a drag catches up in a burst, present its newest complete position.
+          lastDraw = performance.now();
+          if (pending.length > 1 && (active || lastDraw - pending[0].arrived > interval + Math.max(jitterFloor, jitter))) drop();
           const next = pending.shift(), current = generation;
-          last = next.arrived;
           if (stacked && unpacker) {
-            decodeTime += await unpacker(next.frame, (...args) => current === generation && draw(next.move, ...args));
+            const cost = await unpacker(next.frame, (...args) => current === generation && draw(next.move, ...args));
+            if (current === generation && decoded) decodeTime += cost;
           } else {
             draw(next.move, next.frame, next.frame.displayWidth, next.frame.displayHeight);
             next.frame.close();
+            if (active || pending.length) await new Promise(requestAnimationFrame);
           }
         }
       } finally {
@@ -624,8 +635,8 @@ function videoPlayer(failed) {
     // script). Video tag data is [frame type | codec, packet type, composition time:3, payload].
     feed(stream) {
       for (let at = stream[0] === FLV_SIGNATURE ? FLV_HEADER : 0; at < stream.length;) {
-        const size = stream[at + 1] << 16 | stream[at + 2] << 8 | stream[at + 3];
-        const data = stream.subarray(at + TAG_HEAD, at + TAG_HEAD + size);
+        const end = at + TAG_HEAD + read24(stream, at + 1);
+        const data = stream.subarray(at + TAG_HEAD, end);
         if (stream[at] === VIDEO && data[1] === 0) {         // the decoder configuration: avcC or hvcC
           discard();
           if (decoder.state === 'configured') decoder.reset();
@@ -649,15 +660,14 @@ function videoPlayer(failed) {
             return;
           }
           // A touch session carries the last injected move in the tag's three stream ID bytes.
-          const move = stream[at + 8] << 16 | stream[at + 9] << 8 | stream[at + 10];
-          submitted.push({ time: now, move });
+          submitted.push({ time: now, move: read24(stream, at + 8) });
           decoder.decode(new EncodedVideoChunk({
             type: data[0] >> 4 === 1 ? 'key' : 'delta',
-            timestamp: (stream[at + 7] * 0x1000000 + (stream[at + 4] << 16 | stream[at + 5] << 8 | stream[at + 6])) * 1000,
+            timestamp: (stream[at + 7] * (MASK24 + 1) + read24(stream, at + 4)) * 1000,
             data: data.subarray(VIDEO_HEAD),
           }));
         }
-        at += TAG_HEAD + size + TAG_TAIL;
+        at = end + TAG_TAIL;
       }
     },
     // How many frames were drawn since the last call, and how long decoding one took on average, in ms.
@@ -680,12 +690,14 @@ function videoPlayer(failed) {
 // and adds m spares to each block (see fec.rs in the host); any k of a block's k + m datagrams give it back.
 // A datagram is: 9, the piece's number (4 bytes), its length (3), how many of the piece's shards come before
 // this block (2), k, m, which of the block's k + m this is, then the shard.
-const HEAD = 13, MASK24 = 0xFFFFFF, NOTHING = 0xFFFFFFFF, DATAGRAM_BACKLOG = 4096;
+// Paired repair uses the index high bit on the first spare. Row 64
+// follows all ordinary spare rows, even when probing (see fec::pair).
+const PAIRED = 0x80, EXTRA_ROW = 64;
+const HEAD = 13, NOTHING = 0xFFFFFFFF, DATAGRAM_BACKLOG = 4096;
 // Datagrams to the host, as quic.rs reads them: the token, a kind, and 8 bytes for what that kind tells.
-const TOKEN_LENGTH = 16, STATUS_KIND = 0, FIRST_MOVE = 2, DATAGRAM_LENGTH = TOKEN_LENGTH + 1 + 8;
+const TOKEN_LENGTH = 16, STATUS_KIND = 0, FIRST_MOVE = STATUS_KIND + 1, DATAGRAM_LENGTH = TOKEN_LENGTH + 1 + 8;
 
-// Kind 1 is the original unsequenced move. Change the kind on each button event so a UDP move
-// cannot overtake a press or release still on the WebSocket. See Link::button in quic.rs.
+// Change the kind on each button event so UDP moves cannot overtake a press or release on the WebSocket.
 let moveKind = FIRST_MOVE;
 
 // The spares are sums of the shards, each times a factor, calculated byte by byte in the field of 256 elements,
@@ -710,9 +722,9 @@ function add(to, from, by) {
 // what the shards that are there add to it, is a sum of the missing ones: as many equations as unknowns, solved
 // by elimination.
 function rebuild(shards, k) {
+  if (shards.length === k) return;  // all k arrivals were originals
   const missing = [], spares = [];
   for (let index = 0; index < k; index++) if (!shards[index]) missing.push(index);
-  if (!missing.length) return;
   for (let index = k; index < shards.length; index++) if (shards[index]) spares.push(index - k);
   const sums = spares.map(spare => {
     const sum = shards[k + spare];
@@ -748,32 +760,32 @@ const after = piece => piece[0] === DATA ? new DataView(piece.buffer, piece.byte
 const MIN_GRACE = 4, MAX_GRACE = 16, GRACE_DECAY = .98, MOST_OPEN = 512;
 function pieceJoiner(use, ask) {
   const open = new Map();  // by number: the pieces under way and those whole but not yet due
+  let previous;            // last delivered single block, for a later shared spare
   let due = null;          // the number of the piece to hand on next; null until the stream has begun
   let from = 0;            // pieces before this one are from a way the video has left since
-  let used = NOTHING, missing = NOTHING, timer = 0, grace = MIN_GRACE;
-  let base = null, skipped = [];  // where the decoder last began, and the stretches of pieces passed over since
-  const has = number => number >= base && number <= used && !skipped.some(([first, end]) => number >= first && number < end);
-  const starts = bytes => begins(bytes) || (missing !== NOTHING && base !== null && after(bytes) !== null && has(after(bytes)));
+  let missing = NOTHING, timer = 0, grace = MIN_GRACE;
+  // Match the host's bounded history. A decoder reset invalidates even in-order references.
+  const references = new Set();
+  const starts = bytes => begins(bytes) || (missing !== NOTHING && references.has(after(bytes)));
   function watchGap() {
-    if (!timer && due !== null && missing === NOTHING) timer = setTimeout(lose, grace);
+    if (!timer && missing === NOTHING) timer = setTimeout(lose, grace);
   }
   function lose() {
-    [timer, missing] = [0, due];
-    ask();
+    // Even before the first configuration, a later frame tells us where the gap starts.
+    [timer, missing] = [0, due ?? from];
     advance();
+    ask();
   }
   function advance() {
+    // A late original or shared repair can win the race with a requested recovery frame.
+    if (missing !== NOTHING && open.get(due)?.bytes) missing = NOTHING;
     if (due === null || missing !== NOTHING) {
       let start = Infinity;
       for (const [number, piece] of open) {
         if (piece.bytes && starts(piece.bytes)) start = Math.min(start, number);
       }
-      if (!Number.isFinite(start)) {
-        for (const [number, piece] of open) if (piece.bytes) open.delete(number);
-        return;
-      }
-      if (begins(open.get(start).bytes)) [base, skipped] = [start, []];
-      else if (skipped.push([missing, start]) > MOST_OPEN) skipped.shift();  // the host names none that old
+      // A complete frame may overtake its configuration or recovery point. Keep it in the bounded queue.
+      if (!Number.isFinite(start)) return;
       [due, missing] = [start, NOTHING];
       for (const number of open.keys()) if (number < due) open.delete(number);
     }
@@ -781,7 +793,10 @@ function pieceJoiner(use, ask) {
     if (!open.get(due)?.bytes) return;
     for (let piece; (piece = open.get(due))?.bytes; due++) {
       open.delete(due);
-      used = due;
+      if (begins(piece.bytes)) references.clear();
+      if (references.size === MOST_OPEN) references.delete(references.values().next().value);
+      references.add(due);
+      previous = piece.k ? piece : undefined;
       use(piece.bytes);
     }
     grace = timer ? Math.min(MAX_GRACE, grace * 2) : Math.max(MIN_GRACE, grace * GRACE_DECAY);
@@ -789,43 +804,81 @@ function pieceJoiner(use, ask) {
     timer = 0;
     if (open.size > (open.has(due) ? 1 : 0)) watchGap();
   }
+  function supply(piece, base, k, index, bytes) {
+    let block = piece.blocks.get(base);
+    if (!block) piece.blocks.set(base, block = { shards: [], have: 0 });
+    if (!block.shards || block.shards[index]) return;
+    block.shards[index] = bytes;
+    if (++block.have < k) return;
+    rebuild(block.shards, k);
+    for (let i = 0; i < k; i++) piece.data.set(block.shards[i], (base + i) * piece.size);
+    block.shards = null;
+    piece.shards += k;
+    if (piece.shards * piece.size >= piece.length) piece.bytes = piece.data.subarray(0, piece.length);
+  }
+  // A shared spare can arrive before either piece, or after the newer one is
+  // complete. Peel it only once, as soon as one side is known. Never extend grace.
+  function repair(number) {
+    const next = open.get(number);
+    if (!next?.pair) return;
+    const prior = number === due ? previous : open.get(number - 1);
+    if (!prior?.k || prior.size > next.size || !!prior.bytes === !!next.bytes) return;
+    const [known, target, row, index] = prior.bytes
+      ? [prior, next, EXTRA_ROW, next.k]
+      : [next, prior, 0, prior.k + EXTRA_ROW];
+    // Keep even a partial repair. The other neighbour may supply a second missing row.
+    const sum = next.pair, mask = sum.subarray(0, known.size);
+    next.pair = null;
+    for (let i = 0; i < known.k; i++) {
+      add(mask, known.data.subarray(i * known.size, (i + 1) * known.size), factor(row, i));
+    }
+    supply(target, 0, target.k, index, sum.subarray(0, target.size));
+    if (target.bytes) repair(target === next ? number + 1 : number - 1);
+  }
   return {
     take(datagram) {
       const view = new DataView(datagram.buffer, datagram.byteOffset);
-      const number = view.getUint32(1), length = view.getUint32(4) & MASK24, base = view.getUint16(8);
+      const number = view.getUint32(1), length = read24(datagram, 5), base = view.getUint16(8);
       const k = datagram[10], index = datagram[12], size = datagram.length - HEAD;
-      if (number < from || number < (missing !== NOTHING ? missing : due ?? 0)) return;
+      const expected = due ?? from;
+      if (number < expected) return;
       if (open.size > MOST_OPEN) open.clear();
-      if (number > due) watchGap();
+      if (number > expected) watchGap();
       let piece = open.get(number);
-      if (piece?.bytes) return;
+      if (piece?.bytes && !(index & PAIRED)) return;
       // A small update fits in the original datagram. Keep its view until the decoder takes it.
       if (index === 0 && size === length) {
         open.set(number, { bytes: datagram.subarray(HEAD) });
         return advance();
       }
-      if (!piece) open.set(number, piece = { blocks: new Map(), shards: 0, data: new Uint8Array(Math.max(1, Math.ceil(length / size)) * size) });
-      let block = piece.blocks.get(base);
-      if (!block) piece.blocks.set(base, block = { shards: [], have: 0 });
-      if (!block.shards || block.shards[index]) return;
-      block.shards[index] = datagram.subarray(HEAD);
-      if (++block.have < k) return;
-      rebuild(block.shards, k);
-      for (let shard = 0; shard < k; shard++) piece.data.set(block.shards[shard], (base + shard) * size);
-      block.shards = null;  // whole
-      piece.shards += k;
-      if (piece.shards * size < length) return;
-      piece.bytes = piece.data.subarray(0, length);
-      advance();
+      if (!piece) {
+        const count = Math.max(1, Math.ceil(length / size));
+        piece = { blocks: new Map(), shards: 0, size, length, data: new Uint8Array(count * size) };
+        if (k === count && k > 1) piece.k = k;
+        open.set(number, piece);
+      }
+      if (index & PAIRED) {
+        if (!piece.k || index !== (PAIRED | piece.k) || piece.pair !== undefined) return;
+        piece.pair = datagram.subarray(HEAD);
+      } else {
+        supply(piece, base, k, index, datagram.subarray(HEAD));
+      }
+      if (piece.k) {
+        if (piece.pair) repair(number);
+        if (open.size > 1) repair(number + 1);
+      }
+      if (piece.bytes || (piece.k && open.get(due)?.bytes)) advance();
     },
     // The video has gone another way and comes back, if it does, with piece `number`.
     restart(number) {
       clearTimeout(timer);
       open.clear();
+      previous = undefined;
+      references.clear();
       [from, due, missing, timer, grace] = [number, null, NOTHING, 0, MIN_GRACE];
     },
     // The last piece handed on and the first that is missing, as the host wants to know them.
-    status: () => [used, missing],
+    status: () => [due === null ? NOTHING : due - 1, missing],
     close: () => clearTimeout(timer),
   };
 }
@@ -844,26 +897,35 @@ function datagramPath(port, fingerprint, token, take, failed) {
     try {
       const pinned = { serverCertificateHashes: [{ algorithm: 'sha-256', value: bytes(fingerprint) }] };
       transport = new WebTransport(`https://${location.hostname}:${port}/`, pinned);
-      await transport.ready;
-      transport.datagrams.incomingHighWaterMark = DATAGRAM_BACKLOG;  // a frame's datagrams arrive together, and none is to be dropped
-      writer = transport.datagrams.writable.getWriter();
-      for (const reader = transport.datagrams.readable.getReader(); ;) {
+      // Some failures settle only closed. Observe both promises from the start.
+      const ready = await Promise.race([transport.ready.then(() => true), transport.closed.then(() => false)]);
+      if (closed || !ready) throw Error();
+      const d = transport.datagrams;
+      // Leave room for a whole frame, including on browsers with the older Streams API.
+      if ('incomingMaxBufferedDatagrams' in d) d.incomingMaxBufferedDatagrams = DATAGRAM_BACKLOG;
+      else d.incomingHighWaterMark = DATAGRAM_BACKLOG;
+      writer = (d.createWritable?.() ?? d.writable).getWriter();
+      for (const reader = d.readable.getReader(); ;) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (closed || done) break;
         take(value);
       }
     } catch {}
     writer = null;
-    if (!closed) timer = setTimeout(failed, AGAIN);
+    if (!closed) {
+      try { transport?.close(); } catch {}
+      timer = setTimeout(failed, AGAIN);
+    }
   })();
   // What goes to the host (quic.rs) begins with the token, which says who this is, and a byte for what follows;
   // `fill` writes the rest.
   const write = (kind, fill) => {
+    if (!writer || closed) return;
     const message = new Uint8Array(DATAGRAM_LENGTH);
     message.set(identity);
     message[TOKEN_LENGTH] = kind;
     fill(new DataView(message.buffer, TOKEN_LENGTH + 1));
-    writer?.write(message).catch(() => {});
+    writer.write(message).catch(() => {});
   };
   return {
     // How the video fares: the last piece used and the first missing.
@@ -883,8 +945,8 @@ function datagramPath(port, fingerprint, token, take, failed) {
 // Sound arrives as 20 ms Opus packets, each in a message of its own. It is scheduled CUSHION seconds ahead to
 // ride out uneven arrival; packets that would play more than MAX_AHEAD seconds from now are dropped, so the sound
 // cannot fall behind the picture after a stall.
-const CUSHION = 0.05, MAX_AHEAD = 0.15, PACKET_MICROS = 20000;
-let speaker, playAt = 0;
+const CUSHION = 0.07, MAX_AHEAD = 0.15, PACKET_MICROS = 20000;
+let speaker;
 
 // Decodes and plays sound packets; null when sound is switched off or the browser cannot decode it.
 function soundPlayer() {
@@ -893,20 +955,40 @@ function soundPlayer() {
   // page connected by itself, the first click or key is.
   speaker ??= new AudioContext({ sampleRate: SOUND_RATE, latencyHint: 'interactive' });
   speaker.resume();
-  if (speaker.state !== 'running') for (const act of ['pointerdown', 'keydown']) addEventListener(act, () => speaker.resume(), { once: true });
-  let packets = 0;
+  const session = new AbortController();
+  if (speaker.state !== 'running') for (const act of ['pointerdown', 'keydown']) {
+    addEventListener(act, () => speaker.resume(), { once: true, signal: session.signal });
+  }
+  // Closing the decoder cannot stop sources already scheduled on the shared context.
+  let output, packets = 0, playAt = 0;
+  function silence() {
+    output?.disconnect();
+    output = null;
+    playAt = 0;
+  }
+  speaker.addEventListener('statechange', () => {
+    if (speaker.state !== 'running') silence();
+  }, { signal: session.signal });
   const decoder = new AudioDecoder({
     output(data) {
+      if (speaker.state !== 'running') return data.close();
       const buffer = speaker.createBuffer(data.numberOfChannels, data.numberOfFrames, data.sampleRate);
       for (let channel = 0; channel < data.numberOfChannels; channel++) {
         data.copyTo(buffer.getChannelData(channel), { planeIndex: channel, format: 'f32-planar' });
       }
       data.close();
-      if (playAt > speaker.currentTime + MAX_AHEAD) return;
-      if (playAt < speaker.currentTime) playAt = speaker.currentTime + CUSHION;  // the first packet, or after a pause
+      const now = speaker.currentTime;
+      if (playAt > now + MAX_AHEAD) return;
+      if (!output) {
+        output = speaker.createGain();
+        output.connect(speaker.destination);
+      }
+      // Only a gap longer than the playback queue needs the full startup cushion.
+      const late = now - playAt;
+      if (late > 0 || !playAt) playAt = now + (playAt && late < MAX_AHEAD ? buffer.duration / 2 : CUSHION);
       const source = speaker.createBufferSource();
       source.buffer = buffer;
-      source.connect(speaker.destination);
+      source.connect(output);
       source.start(playAt);
       playAt += buffer.duration;
     },
@@ -915,7 +997,11 @@ function soundPlayer() {
   decoder.configure({ codec: 'opus', sampleRate: SOUND_RATE, numberOfChannels: SOUND_CHANNELS });
   return {
     play: packet => decoder.state === 'configured' && decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: packets++ * PACKET_MICROS, data: packet })),
-    close: () => decoder.state !== 'closed' && decoder.close(),
+    close() {
+      session.abort();
+      silence();
+      if (decoder.state !== 'closed') decoder.close();
+    },
   };
 }
 
@@ -992,11 +1078,12 @@ let colourDetail = 'full';  // as the stream's latest decoder configuration says
 function showStatistics(frames, parts, received, allowed, heldBack, way) {
   const delay = Math.round(Object.values(parts).reduce((sum, part) => sum + part));
   const slow = heldBack && allowed < SLOW_RATE;
-  const megabits = kbps => (kbps / 1000).toFixed(1);
+  const mbps = kbps => (kbps / 1000).toFixed(1) + ' Mbit/s';
+  const rate = mbps(received), limit = mbps(allowed);
   document.body.classList.toggle('slow', slow);
   $('now-fps').textContent = `${frames} fps`;
   $('now-delay').textContent = `${delay} ms`;
-  $('now-bitrate').textContent = `${megabits(received)} Mbit/s`;
+  $('now-bitrate').textContent = rate;
   const [width, height, ratio] = clientWindow ?? [];
   const requested = clientWindow &&
     (Math.abs(sourceSize.width - width * ratio) > 1 || Math.abs(sourceSize.height - height * ratio) > 1)
@@ -1004,15 +1091,17 @@ function showStatistics(frames, parts, received, allowed, heldBack, way) {
   const percent = Math.round(ratio * 100);
   const scale = Number.isFinite(windowsScale) ? `, Windows scale ${windowsScale}%${windowsScale !== percent ? ` (${percent}% requested)` : ''}` : '';
   $('now-picture').textContent =
-    `${canvas.width} × ${canvas.height}${requested}${scale}, ${colourDetail} colour detail, ${way}, up to ${megabits(allowed)} Mbit/s`;
-  $('notice').textContent = `This connection carries about ${megabits(allowed)} Mbit/s. Moving pictures are softened so the session stays responsive.`;
+    `${canvas.width} × ${canvas.height}${requested}${scale}, ${colourDetail} colour detail, ${way}, up to ${limit}`;
+  $('notice').textContent = `This connection carries about ${limit}. Moving pictures are softened so the session stays responsive.`;
   // A phone's pill is short enough to leave the trackpad's buttons beside it free; in the trackpad's column it
   // says only what the menu below it does not: no way, a state without its numbers, a transfer alone.
   const side = document.body.classList.contains('side');
-  const numbers = [`${frames} fps`, `${delay} ms`, ...(TOUCH ? [] : [`${megabits(received)} Mbit/s`]), ...(side ? [] : [way])];
-  const shown = problems.length ? ['View only', ...(side ? [] : TOUCH ? numbers.slice(0, 1) : numbers)] : numbers;
-  const transferring = transferWords();
-  $('pill-text').textContent = slow ? `Slow link${side ? '' : ` / ${megabits(allowed)} Mbit/s`}` : (side && transferring ? [transferring] : [...shown, ...(transferring ? [transferring] : [])]).join(' / ');
+  const transferring = transferWords(), viewOnly = problems.length > 0;
+  const numbers = [`${frames} fps`, `${delay} ms`, !TOUCH && rate, !side && way];
+  if (viewOnly && (side || TOUCH)) numbers.length = side ? 0 : 1;
+  const shown = slow ? ['Slow link', !side && limit] : side && transferring ? [transferring] :
+    [viewOnly && 'View only', ...numbers, transferring];
+  $('pill-text').textContent = shown.filter(Boolean).join(' / ');
   showTransfer();
   for (const [name, value] of Object.entries(parts)) {
     settings.querySelector(`.bar .${name}`).style.setProperty('--weight', Math.max(value, 0.5));
@@ -1032,19 +1121,22 @@ let unwritten = null; // an image from the host the browser would not write with
 let incoming = null;  // an image from the host whose pieces are coming: its size and the pieces so far
 const hash = async blob => [...new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()))].join();
 async function offerClipboard() {
+  const way = socket;
   try {
     const [item] = await navigator.clipboard.read();
     if (item.types.includes('text/plain')) {
       const text = await (await item.getType('text/plain')).text();
-      const length = new TextEncoder().encode(JSON.stringify(['clipboard', text])).length;
-      if (!text || text === clipboard || length > LONGEST_MESSAGE) return;
+      if (!canSend(way) || !text || text === clipboard || text.length > LONGEST_MESSAGE) return;
+      const message = JSON.stringify(['clipboard', text]);
+      if (utf8.encode(message).length > LONGEST_MESSAGE) return;
+      way.send(message);
       clipboard = text;
-      send('clipboard', text);
     } else if (item.types.includes(PNG)) {
       const image = await item.getType(PNG), seen = await hash(image);
       if (image.size > IMAGE_LIMIT || seen === clipboard) return;
-      clipboard = seen;
       const bytes = new Uint8Array(await image.arrayBuffer());
+      if (!canSend(way)) return;
+      clipboard = seen;
       send('clipboard', { type: PNG, size: bytes.length });
       for (let at = 0; at < bytes.length; at += LONGEST_MESSAGE) socket.send(tagged(CLIPBOARD, bytes.subarray(at, at + LONGEST_MESSAGE)));
     }
@@ -1070,13 +1162,10 @@ addEventListener('focus', () => connected() && (unwritten ? writeImage(unwritten
 // The host saves them in its Downloads folder and puts them on its clipboard. Files copied on the host are
 // offered above the pill and come down only when asked for, into a folder picked once where the browser allows
 // that, else each as a download of its own.
-// An upload goes at a rate that follows the connection's round trip, which keys and clicks wait behind: each
-// ping that comes back within UPLOAD_DELAY ms of the quietest seen in this session raises it by a quarter, and the
-// second late one in a row cuts it to UPLOAD_CUT (a single late one is as often the Wi-Fi's own stall), never
-// below UPLOAD_LEAST bytes a second. Waiting for the round trip alone lets the system's own send buffer fill with
-// seconds of file before a ping says so.
-const UPLOAD_DELAY = 25, UPLOAD_CUT = 0.6, UPLOAD_LEAST = 256e3, UPLOAD_BACKLOG = 64 << 10;
-const pacing = { quietest: Infinity, rate: 1e6, late: false };
+// Limit queued upload bytes so input can get through. Raise the rate on timely pings and cut it
+// after two consecutive delays above the best RTT of this session.
+const UPLOAD_DELAY = 25, UPLOAD_GAIN = 1.25, UPLOAD_CUT = 0.6, UPLOAD_LEAST = 256e3, UPLOAD_BACKLOG = 64 << 10;
+const UPLOAD_START = 1e6, UPLOAD_POLL = 5;
 let transfer = null;   // what goes up or down: its way, its files, how far it is, and when it began
 let offer = [];        // the files the host offers: names and sizes
 let failed = '';       // why the last transfer stopped, said as a warning until the next begins
@@ -1135,21 +1224,21 @@ function stopTransfer(why = '', words = '') {
 async function upload(files) {
   if (!files.length || transfer || !connected()) return;
   // The upload belongs to this connection: a new one, after a reconnect, does not take up its pieces.
-  const [mine, way] = [beginTransfer(false, files), socket];
-  pacing.rate = 1e6;  // each upload starts gently, as the rate rose without limit while nothing went up
-  const going = () => transfer === mine && socket === way && way.readyState === WebSocket.OPEN;
+  const mine = beginTransfer(false, files), way = socket;
+  mine.rate = UPLOAD_START;
+  const going = () => transfer === mine && canSend(way);
   for (const [index, file] of files.entries()) {
     mine.index = index;
     send('file', { name: file.name, size: file.size, index, count: files.length });
     for (let at = 0; at < file.size; at += LONGEST_MESSAGE) {
-      while (going() && (way.bufferedAmount > UPLOAD_BACKLOG || performance.now() < mine.next)) await pause(5);
+      while (going() && (way.bufferedAmount > UPLOAD_BACKLOG || performance.now() < mine.next)) await pause(UPLOAD_POLL);
       let bytes;
       try { bytes = going() && new Uint8Array(await file.slice(at, at + LONGEST_MESSAGE).arrayBuffer()); }
       catch (error) { if (going()) cancelTransfer(stopped(error.message)); return; }
       if (!going()) return;
       way.send(tagged(FILE, bytes));
       mine.done += bytes.length;
-      mine.next = Math.max(mine.next ?? 0, performance.now()) + 1000 * bytes.length / pacing.rate;
+      mine.next = Math.max(mine.next ?? 0, performance.now()) + 1000 * bytes.length / mine.rate;
     }
   }
 }
@@ -1264,8 +1353,7 @@ function showProblems() {
   document.body.classList.toggle('warned', said.length > 0);
 }
 
-const PING = 100;  // ms between pings
-const STATUS = 50;  // ms between words to the host on how video over UDP fares
+const STATUS = 50;  // ms between delivery reports
 
 let sourceSize = canvas;
 const pictureScale = (width, height, source = canvas) => Math.min(width / source.width, height / source.height);
@@ -1291,7 +1379,7 @@ const pointer = (() => {
     if (!shape || hidden || streamed) return;
     const { width, height, x, y } = shape;
     const rect = canvas.getBoundingClientRect(), side = Math.max(width, height);
-    const scale = Math.min(MAX_SIDE / side, Math.max(MIN_SIDE / side, pictureScale(rect.width, rect.height, sourceSize)));
+    const scale = clamp(pictureScale(rect.width, rect.height, sourceSize), MIN_SIDE / side, MAX_SIDE / side);
     const tip = [x, y].map(n => Math.round(n * scale));
     if (TOUCH) {
       Object.assign(point.style, { width: width * scale + 'px', height: height * scale + 'px',
@@ -1371,9 +1459,10 @@ function place() {
   pointer.resize();
 }
 // No layout reads on the motion path. Move the picture and pointer together, clamping at the edges.
-function pan() {
+function pan(position = shownAt) {
+  shownAt = position;
   const { width, height, top, scale, w, h } = viewport;
-  const begin = (room, size, tip) => size <= room ? (room - size) / 2 : Math.min(0, Math.max(room - size, room / 2 - tip));
+  const begin = (room, size, tip) => size <= room ? (room - size) / 2 : clamp(room / 2 - tip, room - size, 0);
   const px = shownAt.x * w, py = shownAt.y * h;
   const x = begin(width, w, px), y = top + begin(height, h, py);
   canvas.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
@@ -1400,7 +1489,7 @@ addEventListener('resize', resizeWindow);
 
 const openSocket = () => new WebSocket('/ws');
 // Opens a session with the current settings, replacing any existing one.
-function connect() {
+function connect(retrying = false) {
   stop?.();
   moveKind = FIRST_MOVE;
   aim = shownAt = CENTRE;
@@ -1412,35 +1501,37 @@ function connect() {
   leaving = false;
   pointer.reset(settings.cursor.value === 'yes');
   const ws = socket = openSocket();
-  // A decoder that gave up on what the host can leave out is asked again without it; one that gave up on
-  // plain H.264 has nothing left to ask for.
+  // Retry HEVC failures with H.264, the last available codec.
   let undecoded = false;
   const video = videoPlayer(onHevc => {
     if (onHevc) decodesHevc = Promise.resolve(false);
     else undecoded = true;
     ws.close();
   }), sound = soundPlayer();
-  let live = false;  // whether the stream has begun, which is what shows that the login was accepted
-  let greeted = false;  // whether the login was sent, which has to be the first message
-  let bytes = 0, received = 0, roundTrip = 0;  // `received` counts all that arrived
+  let live = false, refused = false;
+  greeted = false;
+  let bytes = 0, received = 0, roundTrip = 0, quietest = Infinity;
   let host = { encode: 0, send: 0, kbps: 0, heldBack: false };  // what the host reports once a second
-  // Video comes over the WebSocket until the host is reached over UDP, and from then on as datagrams. When it
-  // changes its way it begins anew, with a piece that says how to decode: `awaited` while that is still to
-  // come on the WebSocket.
+  // After UDP falls back to the WebSocket, wait for a new decoder configuration.
   let byUdp = false, awaited = false;
   const joiner = pieceJoiner(piece => { byUdp = true; show(piece); }, () => path?.say(...joiner.status()));
-  // A hidden page is let run so seldom that its word would be stale: it says nothing, and the host goes back
-  // to the WebSocket until it is seen again.
-  const status = setInterval(() => document.hidden || path?.say(...joiner.status()), STATUS);
-  // Sound over UDP: a datagram is 8, the packet's number (4 bytes), its length (2), the packet, and the packet
-  // before it once more, which is played first where its own datagram got lost.
+  // Each UDP audio bundle starts with the oldest packet number. Skip copies already played.
   let heard = -1;
   function hear(datagram) {
-    const view = new DataView(datagram.buffer, datagram.byteOffset), number = view.getUint32(1), length = view.getUint16(5);
-    if (number <= heard) return;  // came late
-    if (number > heard + 1 && datagram.length > 7 + length) sound?.play(datagram.subarray(7 + length));
-    heard = number;
-    sound?.play(datagram.subarray(7, 7 + length));
+    const view = new DataView(datagram.buffer, datagram.byteOffset, datagram.byteLength);
+    const header = 1 + Uint32Array.BYTES_PER_ELEMENT, prefix = Uint16Array.BYTES_PER_ELEMENT;
+    if (view.byteLength < header) return;
+    let number = view.getUint32(1);
+    for (let at = header; at + prefix <= view.byteLength; number++) {
+      const length = view.getUint16(at);
+      at += prefix;
+      if (!length || at + length > view.byteLength) return;
+      if (number > heard) {
+        sound?.play(datagram.subarray(at, at + length));
+        heard = number;
+      }
+      at += length;
+    }
   }
   function show(piece) {
     if (!live) {
@@ -1460,19 +1551,22 @@ function connect() {
     video.feed(piece);
   }
 
-  // The host sends each ping back ahead of any waiting video, so the time it took is close to the network's
-  // round trip. A ping also tells the host the last round trip and how much has arrived, which it sets the
-  // bitrate by; a hidden page is served late and says neither.
+  // Report RTT and received bytes for rate control while the tab is visible.
   let pixelRatio = devicePixelRatio;
+  let alternate = false;
   const ping = setInterval(() => {
+    // TCP relies on timely byte counts. UDP has independent delivery feedback.
+    if (!document.hidden) path?.say(...joiner.status());
+    alternate = !alternate;
+    if (alternate && (byUdp || document.hidden || !bytes)) return;
     // Moving to another monitor can change pixel density without a window resize event.
     if (pixelRatio !== devicePixelRatio) {
       pixelRatio = devicePixelRatio;
       pointer.resize();
       resizeWindow();
     }
-    if (greeted) send('ping', performance.now(), ...(document.hidden ? [0, 0] : [Math.round(roundTrip), received]));
-  }, PING);
+    send('ping', performance.now(), ...(document.hidden ? [0, 0] : [Math.round(roundTrip), received]));
+  }, STATUS);
   let reported = performance.now();
   const report = setInterval(() => {
     const now = performance.now(), elapsed = now - reported;
@@ -1481,12 +1575,14 @@ function connect() {
     bytes = 0;
     const { frames, decode } = video.measure();
     if (!live || !host.kbps) return;
-    if (frames) send('decode', Math.round(decode * 1000));  // µs: the host weighs colour detail by it too
+    // An isolated keyframe after idle is a poor estimate of sustained decode cost.
+    if (frames > 1) send('decode', Math.round(decode * 1000));
     showStatistics(Math.round(frames * 1000 / elapsed), { encode: host.encode, send: host.send, network: roundTrip / 2, decode }, kbps, host.kbps, host.heldBack, byUdp ? 'UDP' : 'TCP');
   }, 1000);
 
   // What the host says in text messages, which are [kind, ...values], and what it sends besides video.
   const told = {
+    refused() { refused = true; },
     cursor: pointer.reset,
     size(width, height) { sourceSize = { width, height }; place(); },
     scale(percent) { windowsScale = percent; },
@@ -1496,12 +1592,13 @@ function connect() {
     ended(reason) { ended = `The host does not show its screen: ${reason}`; showProblems(); },
     ping(sent) {
       roundTrip = performance.now() - sent;
-      dragWait = Math.min(MAX_DRAG_WAIT, Math.max(DRAG_WAIT, 2 * roundTrip));
-      pacing.quietest = Math.min(pacing.quietest, roundTrip);
-      const late = roundTrip > pacing.quietest + UPLOAD_DELAY;
-      if (!late) pacing.rate *= 1.25;
-      else if (pacing.late) pacing.rate = Math.max(UPLOAD_LEAST, pacing.rate * UPLOAD_CUT);
-      pacing.late = late;
+      dragWait = clamp(DRAG_TRIPS * roundTrip, DRAG_WAIT, MAX_DRAG_WAIT);
+      quietest = Math.min(quietest, roundTrip);
+      if (!transfer || transfer.down) return;
+      const late = roundTrip > quietest + UPLOAD_DELAY;
+      if (!late) transfer.rate *= UPLOAD_GAIN;
+      else if (transfer.late) transfer.rate = Math.max(UPLOAD_LEAST, transfer.rate * UPLOAD_CUT);
+      transfer.late = late;
     },
     stats(encode, send, kbps, heldBack) { host = { encode, send, kbps, heldBack }; },
     // Files copied on the host, which may be downloaded; the header of one coming down; one saved on the host
@@ -1539,7 +1636,6 @@ function connect() {
   };
   const carried = {
     [SOUND](data) { sound?.play(new Uint8Array(data, 1)); },
-    [PADDING]() {},  // only there to show the host what the link carries
     [FILE]: pieceArrived,
     [CLIPBOARD](data) {
       if (!incoming) return;
@@ -1554,7 +1650,7 @@ function connect() {
   ws.binaryType = 'arraybuffer';
   ws.onopen = async () => {
     const hevc = await decodesHevc;
-    if (ws.readyState !== WebSocket.OPEN) return;
+    if (socket !== ws || ws.readyState !== WebSocket.OPEN) return;
     const hello = {
       password: login.password.value, window: windowSize(), hevc, touch: TOUCH,
       // The display's longer side in device pixels: the host sends no larger a picture than it shows.
@@ -1562,19 +1658,24 @@ function connect() {
       ...Object.fromEntries(new FormData(settings)),
     };
     if (!unpacker) hello.chroma = REDUCED;
-    if (hello.size === 'client') clientWindow = hello.window;
+    if (hello.size === 'client') {
+      clientWindow = hello.window;
+      // Disabled controls are omitted by FormData. Keep the selected fallback display.
+      hello.screen = settings.screen.value;
+    }
     ws.send(JSON.stringify(hello));
     greeted = true;
     told.problems([]);
   };
   ws.onmessage = event => {
-    received += event.data.byteLength ?? event.data.length;
+    received += event.data.byteLength ?? utf8.encode(event.data).length;
     if (typeof event.data === 'string') {
       const [kind, ...values] = JSON.parse(event.data);
       if (Object.hasOwn(told, kind)) told[kind](...values);
       return;
     }
     const piece = new Uint8Array(event.data), kind = piece[0];
+    if (kind === PADDING) return; // already counted in received
     if (Object.hasOwn(carried, kind)) return carried[kind](event.data);
     if (byUdp || awaited && !begins(piece)) return;
     awaited = false;
@@ -1582,11 +1683,11 @@ function connect() {
     show(piece);
   };
   // Closing can take a while on a congested link, so a replaced session is silenced at once rather than in onclose.
-  const end = stop = () => {
+  stop = () => {
+    stop = null;
     clearTimeout(resizing);
     clearInterval(ping);
     clearInterval(report);
-    clearInterval(status);
     path?.close();
     path = null;
     joiner.close();
@@ -1605,21 +1706,22 @@ function connect() {
   };
   ws.onclose = () => {
     if (ws !== socket) return;  // connect() already ended this session
-    end();
+    stop();
+    // Retry once if the socket failed before login. A live session gets the full reconnect window.
     if (live && !leaving) retryUntil = performance.now() + RETRY;
-    if (!leaving && !undecoded && performance.now() < retryUntil) {
+    const retry = (!greeted && !retrying) || performance.now() < retryUntil;
+    if (retry && !leaving && !refused && !undecoded) {
       $('pill-text').textContent = 'Reconnecting';
       document.body.classList.add('waiting');
-      return setTimeout(() => ws === socket && !leaving && connect(), RECONNECT);
+      return setTimeout(() => ws === socket && !leaving && connect(true), RECONNECT);
     }
     retryUntil = 0;
-    // A session that never came to be was refused, unless it was left while a try was still under way or the
-    // host said why it has no picture to show.
-    const refused = !live && !leaving && !ended;
+    // An interrupted stream, including before its first picture, says nothing about the password.
     if (refused) try { localStorage.removeItem('password'); } catch {}
     // What the host said is wrong with it stays under the login, all of it.
     const said = [ended, ...problems].filter(Boolean).join('\n');
-    const problem = undecoded ? 'This browser cannot decode the video.' : refused ? 'Could not connect. Is the password right?' : said || 'Disconnected';
+    const problem = undecoded ? 'This browser cannot decode the video.' : refused ? 'Could not connect. Is the password right?' :
+      said || (greeted && !live && !leaving ? 'Could not connect. Check the connection and password.' : 'Disconnected');
     [problems, ended] = [[], ''];
     showProblems();
     setConnected(false, problem, !!said);
@@ -1645,8 +1747,15 @@ const KEYS = { MetaLeft: 125, MetaRight: 126, ContextMenu: 127 };
 
 const held = new Set();  // keys and buttons that are down on the remote side
 function key(code, down) {
-  down ? held.add(code) : held.delete(code);
-  if (BUTTONS.includes(code)) {
+  const button = BUTTONS.includes(code);
+  // Allow a delayed picture after release, but never anchor the next drag to it.
+  if (TOUCH && button && down && !buttonHeld()) {
+    if (drag.size) finishDrag();
+    if (touch) touch.immediate = undefined;
+  }
+  if (down) held.add(code);
+  else held.delete(code);
+  if (button) {
     if (TOUCH && down) {
       if (touch) touch.button = true;
       if (!positioned && pointer.local) touchPosition();
@@ -1677,13 +1786,20 @@ function moveTo(x, y) {
   path?.move(moves, x, y);
 }
 
+// Keep desktop drags on the canvas when crossing the controls. Mouse events below handle chords.
+if (!TOUCH) {
+  canvas.onpointerdown = event => canvas.setPointerCapture(event.pointerId);
+  canvas.onpointercancel = () => {
+    for (const button of BUTTONS) if (held.has(button)) key(button, false);
+  };
+}
 // Raw updates are delivered as they happen; ordinary move events wait for the next animation frame.
 canvas.addEventListener('onpointerrawupdate' in canvas ? 'pointerrawupdate' : 'pointermove', mousePosition);
 function mousePosition(event) {
   // The picture is letterboxed inside the canvas element; map to its visible area, normalised to 0..65535.
   const scale = pictureScale(canvas.clientWidth, canvas.clientHeight);
   const normalise = (position, client, size) =>
-    Math.round(Math.min(1, Math.max(0, (position - (client - size * scale) / 2) / (size * scale))) * POINTER_RANGE);
+    Math.round(clamp((position - (client - size * scale) / 2) / (size * scale), 0, 1) * POINTER_RANGE);
   const [x, y] = [normalise(event.clientX, canvas.clientWidth, canvas.width), normalise(event.clientY, canvas.clientHeight, canvas.height)];
   moveTo(x, y);
 }
@@ -1750,27 +1866,31 @@ function fingerDown(event) {
   else if (touch) Object.assign(touch, { most: fingers.size, two: apart(), does: null });
 }
 // Send every move immediately. During a drag only pan and draw the pointer when presenting the
-// corresponding picture. Static desktops and older hosts may never send a matching frame.
-const DRAG_LIMIT = 256, DRAG_WAIT = 250, MAX_DRAG_WAIT = 1000;  // ms
+// corresponding picture. A static desktop may never send a matching frame.
+const DRAG_LIMIT = 256, DRAG_TRIPS = 3, DRAG_WAIT = 250, MAX_DRAG_WAIT = 1000;  // ms
 const drag = new Map();
 let dragTimer, dragWait = DRAG_WAIT;
 const buttonHeld = () => held.has(BUTTONS[0]) || held.has(BUTTONS[2]);
-function waitForDrag() {
+function waitForDrag(extend = true) {
   clearTimeout(dragTimer);
+  // Once a frame has echoed this gesture, a brief freeze should keep the pointer on the window.
+  // A new gesture on a still desktop still gets the shorter fallback.
+  const synced = touch?.immediate === false, waitingAt = aim;
   if (drag.size) dragTimer = setTimeout(() => {
-    if (touch) touch.immediate = true;
-    finishDrag();
-  }, dragWait);
+    // Keep a moving gesture locked to video through an extended loss burst.
+    if (extend && synced && touch?.immediate === false && buttonHeld() && aim !== waitingAt) return waitForDrag(false);
+    if (touch && !touch.immediate) {
+      // Keep the IDs through the fallback so a delayed first picture can still anchor the pointer.
+      touch.immediate = true;
+      pan(aim);
+      dragTimer = setTimeout(finishDrag, MAX_DRAG_WAIT);
+    } else finishDrag();
+  }, synced ? MAX_DRAG_WAIT + dragWait : dragWait);
 }
 function finishDrag() {
-  if (drag.size) {
-    drag.clear();
-    clearTimeout(dragTimer);
-  }
-  if (shownAt !== aim) {
-    shownAt = aim;
-    pan();
-  }
+  clearTimeout(dragTimer);
+  drag.clear();
+  if (shownAt !== aim) pan(aim);
 }
 function resetFingers() {
   fingers.clear();
@@ -1781,18 +1901,20 @@ function resetFingers() {
 function followDrag(move) {
   const position = drag.get(move);
   if (!position) return;
+  if (touch) touch.immediate = false;
   for (const id of drag.keys()) {
     drag.delete(id);
     if (id === move) break;
   }
-  shownAt = position;
-  pan();
+  pan(position);
   waitForDrag();
 }
 function touchPosition() {
   moveTo(Math.round(aim.x * POINTER_RANGE), Math.round(aim.y * POINTER_RANGE));
   positioned = true;
-  if (!buttonHeld() || touch?.immediate || shownAt === aim) return finishDrag();
+  if (!buttonHeld() || shownAt === aim) return finishDrag();
+  // While video is stalled, move locally but keep tracking IDs so the next frame can resync.
+  if (touch?.immediate) pan(aim);
   if (drag.size === DRAG_LIMIT) drag.delete(drag.keys().next().value);
   drag.set(moves & MASK24, aim);  // the tag holds the low 24 bits
   if (drag.size === 1) waitForDrag();
@@ -1805,13 +1927,13 @@ function fingerMove(event) {
     const dx = now.x - was.x, dy = now.y - was.y;
     touch.strayed += Math.hypot(dx, dy);
     if (!viewport || (!dx && !dy) || (!buttonHeld() && touch.strayed < SLOP)) return;
-    const move = (start, delta, size) => Math.min(1, Math.max(0, start + delta * SPEED / size));
+    const move = (start, delta, size) => clamp(start + delta * SPEED / size, 0, 1);
     aim = { x: move(aim.x, dx, viewport.w), y: move(aim.y, dy, viewport.h) };
     touchPosition();
   } else if (fingers.size === 2) {
     const two = apart(), from = touch.two, spread = two.distance / from.distance;
     if (!touch.onPad) {
-      zoom = Math.min(Math.max(zoom * spread, 1), MOST_ZOOM);
+      zoom = clamp(zoom * spread, 1, MOST_ZOOM);
       place();
       touch.two = two;
       return;
@@ -1931,7 +2053,8 @@ typing.onkeydown = event => {
 function showKeys(open) {
   document.body.classList.toggle('keys', open);
   $('keys').ariaPressed = String(open);
-  open ? typing.focus({ preventScroll: true }) : typing.blur();
+  if (open) typing.focus({ preventScroll: true });
+  else typing.blur();
   place();
 }
 $('keys').onclick = () => showKeys(!document.body.classList.contains('keys'));
@@ -2040,7 +2163,7 @@ const virtualDisplay = () => settings.size.value === 'client' && !displayFallbac
 function showDisplay() {
   const client = settings.size.value === 'client';
   const shared = 'One screen is shared. People at the host can see your activity.';
-  displayWarning = [displayFallback && 'Client sizing unavailable.', missingScreen && !virtualDisplay() &&
+  displayWarning = [displayFallback && 'Client sizing unavailable. Showing a host display.', missingScreen && !virtualDisplay() &&
     'Selected screen unavailable. Using the first available screen.'].filter(Boolean).join(' ');
   const message = client && !displayFallback ?
     displayNotes[displayKind] ?? 'Client sizing may change or turn off local displays. Do not assume privacy.' : shared;
@@ -2120,6 +2243,7 @@ settings.onchange = event => {
 $('pill').onclick = () => showPanel(settings.hidden);
 $('leave').onclick = () => {
   leaving = true;
+  retryUntil = 0;
   socket.close();
   setConnected(false, 'Disconnected');  // also when no session is up, between tries
 };

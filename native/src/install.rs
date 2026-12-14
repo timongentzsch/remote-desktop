@@ -39,11 +39,14 @@ pub fn install(no_password: bool, chosen: Option<u16>, auto_update: bool) {
         write_password(&ask_password());
     }
     service::start();
-    if status::wait().is_some() {
+    let running = status::wait();
+    #[cfg(target_os = "macos")]
+    let running = running.and_then(|_| {
         service::guide();
-    }
+        status::ask() // The permission prompts may have restarted the host.
+    });
     println!();
-    status::show();
+    status::show(running);
 }
 
 /// `remote-desktop uninstall`: undoes `install`. The password and certificate stay, for installing again.
@@ -65,6 +68,7 @@ pub fn renew_certificate() {
 }
 
 fn use_tailscale() {
+    #[cfg(target_os = "linux")]
     service::allow_tailscale();
     certificate::use_tailscale().unwrap_or_else(|error| fail(&error));
 }

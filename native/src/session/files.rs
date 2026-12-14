@@ -321,7 +321,8 @@ mod tests {
         let outbox = Outbox::default();
         send(&files, &outbox, &AtomicBool::new(false), &|| true);
         let mut sent = Vec::new();
-        while let crate::outbox::Next::Send(message) = outbox.next(std::time::Duration::ZERO, true) {
+        while let crate::outbox::Next::Send(message) = outbox.next(std::time::Duration::ZERO, crate::outbox::Room::All)
+        {
             sent.push(message);
         }
         assert_eq!(sent.len(), 3, "a header and two pieces");

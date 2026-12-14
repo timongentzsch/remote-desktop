@@ -11,15 +11,15 @@ use serde_json::{Value, json};
 
 use crate::audio::Sound;
 use crate::capture::{Output, Shared};
-use crate::outbox::{Next, Outbox};
+use crate::outbox::{Next, Outbox, Room};
 use crate::platform::clip::{self, Clip};
 use crate::platform::virtual_screen::VirtualScreen;
 use crate::platform::{self, Input, clipboard};
-use crate::quic::Link;
+use crate::quic::{Endpoint, Link};
 use crate::rate::{self, Controller, Reading};
 use crate::server::Host;
 use crate::tls::Connection;
-use crate::{screen, typing, ws};
+use crate::{hex, screen, typing, ws};
 
 mod datagrams;
 mod files;
@@ -48,6 +48,8 @@ const LONGEST_ROUND_TRIP: i64 = 60_000;
 const IN_SIGHT: Duration = Duration::from_secs(1);
 /// How far above the quietest round trip a download may push it, in milliseconds: what keys and clicks wait behind.
 const DOWNLOAD_DELAY: u32 = 25;
+/// A cut of more than a third justifies replacing an outstanding repair.
+const REPAIR_CUT_DIVISOR: u32 = 3;
 /// Whatever sound takes of the rate, video is left at least one part in this many.
 const MOSTLY_VIDEO: u32 = 2;
 /// What the client's messages tell the session's writer.
@@ -68,15 +70,18 @@ fn screens(layout: &screen::Layout, wanted: Option<&str>) -> Option<(Vec<String>
     Some((screens.iter().map(|s| s.name.clone()).collect(), shown.name.clone()))
 }
 
+/// Only an object starts a session. A cancelled display query or a command arriving before login must
+/// never wake the desktop with default settings, even on a host that needs no password.
+fn handshake(stream: &mut impl std::io::Read) -> Option<Value> {
+    let message = ws::read(stream).ok()??;
+    serde_json::from_slice(&message).ok().filter(Value::is_object)
+}
+
 /// Checks the client's login, then streams to it and injects its input until it leaves. On a host that answers
 /// the tailnet only, the `owner`'s own devices need no password and every other one needs it: without a
 /// password set, only the owner gets in.
 pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>) {
-    let login: Value = ws::read(&mut &**connection)
-        .ok()
-        .flatten()
-        .and_then(|message| serde_json::from_slice(&message).ok())
-        .unwrap_or_default();
+    let Some(login) = handshake(&mut &**connection) else { return };
     if let Some(mode) = login["mcp"].as_str() {
         if let Some(device) = owner
             && host.files.load(Ordering::Relaxed)
@@ -91,6 +96,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
     let login = Login::read(&login);
     let others_barred = host.tailnet_only && host.password.is_empty();
     if owner.is_none() && (others_barred || !login::admitted(login.password.as_bytes(), &host.password)) {
+        let _ = connection.write(&ws::json(&json!(["refused"])));
         return;
     }
     // A display query must not wake the desktop, alter its layout or start capture.
@@ -101,6 +107,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
         return;
     }
     connection.set_patience(SILENCE_LIMIT);
+    #[cfg(target_os = "linux")]
     platform::wake_displays(&host.input);
 
     // A client that asked to match its device is shown a screen of its window's size, where one can be made;
@@ -123,6 +130,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
     // The client is told which screens there are and which it is shown, and its pointer is placed on that one.
     let selected = settings.screen.clone();
     let outbox = Arc::new(Outbox::default());
+    #[cfg(windows)]
     if let Some(screen) = &made {
         tell_scale(&outbox, screen);
     }
@@ -132,16 +140,15 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
     if let Some((version, automatic)) = &*host.newer.lock().unwrap() {
         outbox.push_json(&json!(["update", version, automatic]));
     }
-    // Where the host has a UDP side, the client is told how to open its end of a link.
-    let link = host.udp.get().map(|udp| udp.link());
-    let way_by_udp = || {
-        let (udp, link) = (host.udp.get()?, link.as_ref()?);
-        let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-        Some(ws::json(&json!(["udp", udp.port, hex(&udp.fingerprint()), hex(&link.token)])))
+    let endpoint = host.udp.get();
+    let link = endpoint.map(Endpoint::link);
+    // Re-read the fingerprint on each request. The certificate can rotate during a session.
+    let announce_udp = || {
+        if let Some((udp, link)) = endpoint.zip(link.as_ref()) {
+            outbox.push_json(&json!(["udp", udp.port, hex(&udp.fingerprint()), hex(&link.token)]));
+        }
     };
-    if let Some(message) = way_by_udp() {
-        outbox.push_control(message);
-    }
+    announce_udp();
     let shared =
         Arc::new(Shared { patience: login.patience.into(), screens: host.screens.clone(), ..Shared::default() });
     let told = Arc::new(FromClient {
@@ -157,7 +164,11 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
         thread::spawn({
             let (outbox, connection, shared, told) = (outbox.clone(), connection.clone(), shared.clone(), told.clone());
             let (link, host) = (link.clone(), host.clone());
-            move || send(&outbox, &connection, &shared, &told, link.as_deref(), &host.input)
+            move || {
+                let _ = send(&outbox, &connection, &shared, &told, link.as_deref(), &host.input);
+                outbox.close();
+                connection.close(); // wake the reader even on a failed write
+            }
         }),
         thread::spawn({
             let (outbox, shared) = (outbox.clone(), shared.clone());
@@ -244,12 +255,12 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
         move |count: u32, x: i32, y: i32| {
             // Keep the sequence check and injection together across the TCP and UDP receivers.
             let screens = host.screens.current.lock().unwrap();
-            if count == 0 || last.fetch_max(count, Ordering::Relaxed) < count {
+            if last.fetch_max(count, Ordering::Relaxed) < count {
                 let shown = screen::choose(&screens, selected.as_deref());
                 let (x, y) = shown.map_or((x, y), |screen| screen::place(screen, &screens, x, y));
                 host.input.move_to(x, y);
                 if touch {
-                    shared.touch_move.store(count, Ordering::Relaxed);
+                    shared.moved(count);
                 }
             }
         }
@@ -326,16 +337,11 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
                         Ok(()) => drop(host.screens.refresh()),
                         Err(error) => warn!("the screen keeps its size: {error}"),
                     }
+                    #[cfg(windows)]
                     tell_scale(&outbox, made);
                 }
             }
-            // The page asks again how to reach the UDP side when it could not: the certificate there is renewed
-            // every day, and the fingerprint it was told may be yesterday's.
-            Some("udp") => {
-                if let Some(message) = way_by_udp() {
-                    outbox.push_control(message);
-                }
-            }
+            Some("udp") => announce_udp(),
             // Text, or the header of an image whose pieces follow.
             Some("clipboard") => match (&inbox, parts.get(1)) {
                 (Some(inbox), Some(Value::String(text))) => inbox.put(Clip::Text(text.clone())),
@@ -372,8 +378,9 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
                 if round_trip > 0 {
                     told.quietest.fetch_min(round_trip, Ordering::Relaxed);
                 }
-                if number(3) > 0 {
-                    *told.received.lock().unwrap() = Some((Instant::now(), number(3) as u64));
+                let received = number(3);
+                if received > 0 {
+                    *told.received.lock().unwrap() = Some((Instant::now(), received as u64));
                 }
                 outbox.push_control(ws::frame(ws::TEXT, &message));
             }
@@ -398,12 +405,14 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
         drop(made);
         drop(host.screens.refresh());
     }
+    // Return idle capture and encoder arenas after their worker threads exit.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
-/// The session's writer: sends what the outbox holds until the session is over or the client is gone. It sees
-/// how well everything gets through, so it also sets the bitrate (see rate.rs), sends the padding that probing
-/// for a higher one takes, and tells the client once a second how the stream is doing. Video goes over the
-/// link while the client can be reached that way, and over the connection otherwise.
+/// Drain the outbox, adapt the rate and report stream statistics on the active path.
 fn send(
     outbox: &Outbox,
     connection: &Connection,
@@ -411,13 +420,16 @@ fn send(
     told: &FromClient,
     link: Option<&Link>,
     input: &Input,
-) {
+) -> std::io::Result<()> {
+    let write = |frame: &[u8]| connection.write(frame).map(|()| ws::payload_len(frame));
+    #[cfg(target_os = "linux")]
     let mut congestion = connection.congestion();
-    let mut controller = Controller::new(Instant::now(), told.ceiling.load(Ordering::Relaxed), 0);
+    let ceiling = told.ceiling.load(Ordering::Relaxed);
+    let mut controller = Controller::new(Instant::now(), ceiling, 0);
     let (mut written, mut patience) = (0, LOOK);
     let (mut reported, mut frames, mut sending, mut send) = (Instant::now(), 0, Duration::ZERO, 0.0);
     let mut datagrams = link.map(Datagrams::new);
-    let (mut by_udp, mut kbps) = (false, rate::start(told.ceiling.load(Ordering::Relaxed)));
+    let (mut by_udp, mut kbps) = (false, rate::start(ceiling));
     // How many bytes of sound went out since the last report, and the rate that made, in kbit/s.
     let (mut spoken, mut sound) = (0, 0);
     let mut surplus = 0.0; // what a probe offers beyond the rate (see `rate::Verdict`)
@@ -430,86 +442,78 @@ fn send(
     loop {
         // On either way the video begins anew: what the other carried last may never have arrived. A page in
         // sight says how much arrived in each ping, a hidden one does not.
-        let in_sight = told.received.lock().unwrap().is_some_and(|(at, _)| at.elapsed() < IN_SIGHT);
+        let report = *told.received.lock().unwrap();
+        let in_sight = report.is_some_and(|(at, _)| at.elapsed() < IN_SIGHT);
         let up = datagrams.as_ref().is_some_and(|datagrams| datagrams.link.is_up(in_sight));
         let switched = up != by_udp;
-        if switched {
+        if let Some(path) = datagrams.as_mut().filter(|_| switched) {
             by_udp = up;
-            if let Some(datagrams) = &mut datagrams {
-                datagrams.begin(Instant::now());
-                // The client is told when video is back on the connection, and where over UDP it would go on.
-                let back = json!(["path", datagrams.pieces]);
-                if !by_udp && connection.write(&ws::json(&back)).is_err() {
-                    break;
-                }
+            path.begin(Instant::now());
+            if !up {
+                written += write(&ws::json(&json!(["path", path.pieces])))?;
             }
             shared.fresh.store(true, Ordering::Relaxed);
         }
         // Let capture skip frames while the network is behind. Control and sound still go through.
-        let mut udp = datagrams.as_mut().filter(|_| by_udp); // the link, while video takes it
+        let mut udp = datagrams.as_mut().filter(|_| by_udp);
         let patient = Duration::from_millis(shared.patience.load(Ordering::Relaxed).into());
-        let room = udp.as_mut().is_none_or(|udp| udp.has_room(Instant::now(), kbps, patient));
-        if !room {
+        let room = match &mut udp {
+            Some(udp) => udp.has_room(Instant::now(), kbps, patient),
+            None => controller.tcp_room(written, report, patient),
+        };
+        let available = if room {
+            Room::All
+        } else {
             patience = patience.min(PROBE_LOOK);
-        }
+            if by_udp { Room::TcpOnly } else { Room::Priority }
+        };
         let mut left = 0; // frames that leave in this round
         // What goes over the connection: all but what the link takes.
-        let message = match (outbox.next(patience, room), &mut udp) {
+        let message = match (outbox.next(patience, available), &mut udp) {
             (Next::Closed, _) => break,
             (Next::Nothing, _) => None,
             (Next::Video(piece, ready, frame), udp) => {
                 (left, sending) = (1, sending + ready.elapsed());
                 if let Some(udp) = udp {
-                    udp.piece(&piece, frame, kbps, surplus);
+                    udp.piece(piece, frame, kbps, surplus);
                     None
                 } else {
                     Some(ws::frame(ws::BINARY, &piece))
                 }
             }
             (Next::Sound(packet), Some(udp)) => {
-                let before = udp.written;
-                udp.sound(&packet, kbps);
-                spoken += udp.written - before;
+                spoken += udp.sound(packet, kbps);
                 None
             }
             (Next::Sound(packet), None) => {
-                let message = ws::frame(ws::BINARY, &packet);
-                spoken += message.len() as u64;
-                Some(message)
+                spoken += packet.len() as u64;
+                Some(ws::frame(ws::BINARY, &packet))
             }
             (Next::Send(message), _) => Some(message),
         };
         if let Some(message) = message {
-            if connection.write(&message).is_err() {
-                break;
-            }
-            written += message.len() as u64;
+            written += write(&message)?;
         }
         frames += left;
         let now = Instant::now();
+        #[cfg(target_os = "linux")]
         congestion.review(now);
         let (coarse, held_up) = (shared.coarse.swap(0, Ordering::Relaxed), outbox.take_held_up());
-        if let Some(udp) = &mut udp {
-            udp.measure(now);
-        }
         let ceiling = told.ceiling.load(Ordering::Relaxed);
-        // Over UDP the connection itself says what arrived and how long the way is; over TCP the client does.
-        let fared = udp.as_ref().and_then(|udp| Some((udp.written, udp.link.fared(now)?)));
-        let (sent, received, round_trip) = match fared {
-            Some((sent, fared)) => (sent, Some(fared.arrived), fared.round_trip),
+        let (sent, received, round_trip, lost_bytes) = match udp.as_mut().and_then(|udp| udp.measure(now)) {
+            Some((sent, fared)) => (sent, Some(fared.arrived), fared.round_trip, fared.lost),
             None => {
                 let round_trip = Duration::from_millis(told.round_trip.load(Ordering::Relaxed).into());
-                (written, *told.received.lock().unwrap(), round_trip)
+                (written, *told.received.lock().unwrap(), round_trip, 0)
             }
         };
-        let round_trip = Some(round_trip).filter(|round_trip| !round_trip.is_zero());
-        let lost = udp.as_ref().map(|udp| udp.lately);
         let reading = Reading {
             now,
             written: sent,
             received,
-            round_trip,
-            lost,
+            round_trip: (!round_trip.is_zero()).then_some(round_trip),
+            lost: udp.as_ref().map(|udp| udp.lately),
+            lost_bytes,
             frames: left,
             coarse,
             held_up,
@@ -520,7 +524,8 @@ fn send(
             // What was measured on the way so far says nothing about this one: the rate is found anew.
             controller = Controller::new(now, ceiling, sent);
         }
-        let verdict = controller.step(&reading);
+        let mut verdict = controller.step(&reading);
+        let cut = kbps.saturating_sub(verdict.kbps) > kbps / REPAIR_CUT_DIVISOR;
         (kbps, surplus) = (verdict.kbps, verdict.surplus);
         // The rate is what the link is given in all. Sound takes its part of that, which on a slow link is
         // no small one, though never most; and over UDP the spare datagrams take their share of the rest.
@@ -529,17 +534,28 @@ fn send(
         shared.kbps.store((video as f64 * share) as u32, Ordering::Relaxed);
         shared.climbing.store(verdict.climbing, Ordering::Relaxed);
         if let Some(udp) = &mut udp {
-            let need = udp.needs(now, reading.round_trip.unwrap_or_default());
-            shared.confirmed.store(udp.confirmed().map_or(0, |frame| frame + 1), Ordering::Relaxed);
-            match need {
-                Some(Need::Keyframe) => shared.fresh.store(true, Ordering::Relaxed),
-                Some(Need::Recover) => shared.recover.store(true, Ordering::Release),
-                None => {}
+            let (confirmed, need) = udp.feedback(now, round_trip, cut);
+            shared.confirmed.store(confirmed.map_or(0, |frame| frame + 1), Ordering::Relaxed);
+            if let Some(need) = need {
+                controller.recovering(&reading);
+                surplus = 0.0;
+                verdict.padding = 0;
+                match need {
+                    Need::Keyframe => shared.fresh.store(true, Ordering::Release),
+                    Need::Recover => shared.recover.store(true, Ordering::Release),
+                }
             }
         }
-        patience = if verdict.probing { PROBE_LOOK } else { LOOK };
-        if reported.elapsed() >= REPORT {
-            sound = rate::kbps(spoken, reported.elapsed()) as u32;
+        patience = if verdict.probing {
+            PROBE_LOOK
+        } else if udp.as_ref().is_some_and(|udp| udp.behind()) {
+            datagrams::ASKED
+        } else {
+            LOOK
+        };
+        let elapsed = reported.elapsed();
+        if elapsed >= REPORT {
+            sound = rate::kbps(spoken, elapsed) as u32;
             spoken = 0;
             let encode = shared.encode_micros.load(Ordering::Relaxed) as f64 / 1000.0;
             if frames > 0 {
@@ -563,22 +579,15 @@ fn send(
                     let size = udp.link.room();
                     udp.send((0..due.div_ceil(size)).map(|_| padding(size)).collect(), kbps);
                 }
-                None => {
-                    let piece = ws::frame(ws::BINARY, &padding(due));
-                    if connection.write(&piece).is_err() {
-                        break;
-                    }
-                    written += piece.len() as u64;
-                }
+                None => written += write(&ws::frame(ws::BINARY, &padding(due)))?,
             }
             patience = Duration::ZERO; // more may be due, but what the outbox holds by now goes first
         }
     }
-    outbox.close();
-    connection.close(); // makes the session's read loop finish
+    Ok(())
 }
 
-/// Tells the client which scale the desktop gave the screen made for it, where the desktop says.
+#[cfg(windows)]
 fn tell_scale(outbox: &Outbox, screen: &VirtualScreen) {
     if let Some(percent) = screen.scale_percent() {
         outbox.push_json(&json!(["scale", percent]));
@@ -597,6 +606,21 @@ fn padding(length: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_complete_login_object_starts_a_session() {
+        let read = |text: &str| handshake(&mut ws::client_frame(text.as_bytes()).as_slice());
+        assert!(handshake(&mut &[][..]).is_none());
+        assert!(handshake(&mut &[0x88, 0x80, 0, 0, 0, 0][..]).is_none());
+        for invalid in ["{", "null", "true", r#"["ping",1]"#] {
+            assert!(read(invalid).is_none());
+        }
+        for login in
+            [json!({}), json!({"listScreens": true}), json!({"mcp": "view"}), json!({"touch": true, "chroma": "420"})]
+        {
+            assert_eq!(read(&login.to_string()), Some(login));
+        }
+    }
 
     #[test]
     fn padding_is_marked_and_does_not_repeat() {

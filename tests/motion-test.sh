@@ -30,5 +30,6 @@ echo "host process used $(( ($(ticks) - before) / $3 ))% of one core"
 cat /tmp/host.log
 ffprobe -v error -select_streams v -show_entries stream=width,height,pix_fmt -of csv=p=0 /tmp/out.flv
 ffprobe -v error -select_streams v -show_entries packet=size -of csv=p=0 /tmp/out.flv | awk -v seconds=$3 -v cap=$2 '{ n++; total += $1; if ($1 > biggest) biggest = $1 } END { printf "%d frames (%.0f fps), %.0f kbit/s of %d allowed, biggest frame %d kB\n", n, n / seconds, total * 8 / 1000 / seconds, cap, biggest / 1024 }'
-ffmpeg -v error -y -sseof -0.3 -i /tmp/out.flv -update 1 /tmp/last.png && echo "the stream decodes to the end"
 case $1 in mutter|kwin) tail -3 /tmp/compositor.log | cut -c1-160 ;; esac
+# Seeking past a resolution change can leave the decoder using the first configuration.
+ffmpeg -v error -xerror -abort_on empty_output -i /tmp/out.flv -f null - && echo "the stream decodes to the end"

@@ -2,7 +2,7 @@
 //! different ways, each a capture of the platform's (see platform/), which feeds pictures to a `Stream` for as
 //! long as the stream wants them.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(any(test, not(target_os = "macos")))]
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ pub struct Settings {
     pub cursor: bool,
     /// Keep full colour resolution (4:4:4) instead of 4:2:0.
     pub full_chroma: bool,
-    /// Let the stream choose `full_chroma` itself, as encoding time and the bitrate allow (see stream/mod.rs).
+    /// Let the stream restore full colour when motion stops.
     pub auto_chroma: bool,
     /// The most rows the picture may have: a taller screen is shrunk to this height, keeping its shape. None
     /// leaves it at the screen's own size.
@@ -36,6 +36,27 @@ pub struct Settings {
 /// The heights, largest first, that the stream shrinks a picture to a step at a time while the link is weak.
 pub const HEIGHTS: [usize; 4] = [1080, 720, 540, 360];
 
+/// Cover several queued compositor frames even when touch input arrives at 120 Hz.
+#[cfg(windows)]
+const MOVE_HISTORY: usize = 16;
+
+impl Shared {
+    pub fn moved(&self, count: u32) {
+        #[cfg(windows)]
+        self.record_move(count);
+        #[cfg(target_os = "linux")]
+        {
+            *self.moved_at.lock().unwrap() = Some(Instant::now());
+        }
+        self.touch_move.store(count, Ordering::Relaxed);
+    }
+
+    /// Sample when acquiring the frame. A move injected during a copy belongs to a later picture.
+    pub fn movement(&self) -> u32 {
+        self.touch_move.load(Ordering::Relaxed)
+    }
+}
+
 /// What a session and its capture exchange while the capture runs.
 #[derive(Default)]
 pub struct Shared {
@@ -43,6 +64,11 @@ pub struct Shared {
     pub screens: std::sync::Arc<crate::screen::Layout>,
     /// Latest move injected for a touch client. Its video echoes the count so drags follow the picture.
     pub touch_move: AtomicU32,
+    #[cfg(windows)]
+    pub move_times: std::sync::Mutex<[(i64, u32); MOVE_HISTORY]>,
+    /// X11 can report damage for the preceding move while the next one is being processed.
+    #[cfg(target_os = "linux")]
+    pub moved_at: std::sync::Mutex<Option<Instant>>,
     pub stop: AtomicBool,
     pub snapshot: Option<crate::stream::snapshot::Request>,
     /// Set by the session when its client needs a frame it can decode without any before it,

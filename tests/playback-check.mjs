@@ -1,0 +1,170 @@
+// Drive the page's playback and drag timers without a desktop or a wall clock.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+
+const page = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+function section(start, end) {
+  const from = page.indexOf(start), to = page.indexOf(end, from);
+  assert.ok(from >= 0 && to > from);
+  return page.slice(from, to);
+}
+
+let timer, delay, shown;
+const hand = {
+  TOUCH: true, BUTTONS: [0, 1, 2], touch: {}, positioned: true, moveKind: 0, send() {},
+  moves: 0, moveTo() { hand.moves++; }, MASK24: 0xffffff, POINTER_RANGE: 65535,
+  aim: {}, shownAt: {},
+  clearTimeout() { timer = undefined; },
+  setTimeout(f, ms) { timer = f; delay = ms; },
+  pan(point) { shown = hand.shownAt = point; },
+};
+const { key, followDrag, finishDrag, touchPosition, DRAG_WAIT } = runInNewContext(
+  section('const held =', 'const releaseAll') + section('const DRAG_LIMIT', 'function fingerMove') +
+  '({ key, followDrag, finishDrag, DRAG_WAIT, touchPosition })', hand);
+function move(id) {
+  hand.aim = { id, x: id / 10, y: .5 };
+  touchPosition();
+}
+key(0, true);
+move(1);
+timer();
+assert.equal(shown.id, 1); // A static desktop may never echo a move.
+followDrag(1);
+move(2);
+move(3);
+timer();
+assert.equal(shown.id, 1); // Keep a synchronized pointer on the last picture.
+followDrag(2);
+assert.equal(shown.id, 2);
+move(4);
+timer();
+move(5);
+timer();
+assert.equal(shown.id, 5); // A moving finger cannot extend the timeout forever.
+key(0, false);
+key(0, true); // Keep the trackpad finger down across button presses.
+move(6);
+followDrag(4); // A late echo from the previous drag must not anchor this one.
+assert.equal(shown.id, 5);
+assert.equal(delay, DRAG_WAIT);
+timer();
+assert.equal(shown.id, 6);
+followDrag(6);
+key(0, false);
+key(0, true);
+move(7);
+assert.equal(delay, DRAG_WAIT);
+finishDrag();
+assert.equal(timer, undefined);
+
+// Press and release while a paint is pending. Each refresh gets one new position.
+for (const fps of [60, 120]) {
+  let paint, held = false, time = 0, closed = 0;
+  const drawn = [];
+  let unpack;
+  class VideoDecoder {
+    constructor({ output }) { this.output = output; }
+    configure() { this.state = 'configured'; }
+    reset() { this.state = 'unconfigured'; }
+    decode({ timestamp }) { this.output({ timestamp, close() { closed++; } }); }
+    close() {}
+  }
+  const { player, tag, TAG_HEAD } = runInNewContext(
+    section('const PADDING =', 'const SOUND_RATE') + section('const DECODE_BACKLOG', '// ---- Video over UDP') + `
+    const tag = new Uint8Array(TAG_HEAD + VIDEO_HEAD + TAG_TAIL);
+    tag[0] = VIDEO; tag[3] = VIDEO_HEAD; tag[TAG_HEAD] = AVC;
+    ({ player: videoPlayer(), tag, TAG_HEAD })`, {
+      settings: { fps: { value: fps } }, VideoDecoder, EncodedVideoChunk: class { constructor(data) { return data; } },
+      performance: { now: () => time }, requestAnimationFrame(resolve) { paint = resolve; }, clearInterval,
+      canvas: {}, context: { drawImage(frame) { drawn.push(frame.timestamp / 1000); } },
+      drag: new Map(), buttonHeld: () => held,
+      unpacker(frame) { frame.close(); return new Promise(resolve => { unpack = resolve; }); },
+    });
+  const tick = async () => {
+    time += 1000 / fps;
+    paint(time);
+    await new Promise(setImmediate);
+  };
+  player.feed(tag);
+  tag[TAG_HEAD + 1] = 1;
+  const feed = id => { tag[6] = id; player.feed(tag); };
+  feed(1);
+  feed(2);
+  held = true;
+  feed(3);
+  await tick();
+  assert.deepEqual(drawn, [1, 3]);
+  feed(4);
+  held = false;
+  await tick();
+  assert.deepEqual(drawn, [1, 3, 4]);
+  // A delayed delivery immediately after a draw is still part of the motion.
+  time += 1.5 * 1000 / fps;
+  feed(5);
+  assert.equal(drawn.length, 3);
+  await tick();
+  assert.equal(drawn.at(-1), 5);
+  // Restoring motion resets the decoder while the idle colour planes are still copying.
+  const configure = stacked => {
+    tag[TAG_HEAD + 1] = 0;
+    tag[TAG_HEAD + 2] = +stacked;
+    player.feed(tag);
+    tag[TAG_HEAD + 1] = 1;
+  };
+  configure(true);
+  feed(6);
+  configure(false);
+  feed(7);
+  unpack(80);
+  await new Promise(setImmediate);
+  assert.equal(drawn.at(-1), 7);
+  assert.equal(player.measure().decode, 0);
+  player.close();
+  assert.equal(closed, 7);
+}
+
+let now = 0, closed = 0, connected;
+const starts = [];
+class AudioContext extends EventTarget {
+  state = 'running';
+  get currentTime() { return now; }
+  resume() {}
+  createGain() {
+    return { connect() { connected = this; }, disconnect() { connected = null; } };
+  }
+  createBuffer() { return { duration: .02 }; }
+  createBufferSource() { return { connect(node) { assert.equal(node, connected); }, start(at) { starts.push(at); } }; }
+}
+class AudioDecoder {
+  constructor({ output }) { this.output = output; }
+  configure() { this.state = 'configured'; }
+  decode() { this.output({ numberOfChannels: 0, close() { closed++; } }); }
+  close() { this.state = 'closed'; }
+}
+const { sound, speaker } = runInNewContext(section('const CUSHION', '// ---- Pill') + '({ sound: soundPlayer(), speaker })', {
+  AbortController, AudioContext, AudioDecoder, EncodedAudioChunk: class {}, window: { AudioDecoder },
+  SOUND_RATE: 48000, SOUND_CHANNELS: 2, settings: { sound: { value: 'on' } },
+});
+for (const [arrival, expected] of [[0, .07], [.02, .09], [.12, .13], [.13, .15], [1.5, 1.57]]) {
+  now = arrival;
+  sound.play(new Uint8Array());
+  assert.ok(Math.abs(starts.at(-1) - expected) < 1e-6);
+}
+for (let i = 0; i < 25; i++) sound.play(new Uint8Array());
+assert.ok(starts.at(-1) <= now + .150001);
+assert.equal(closed, 30);
+const first = connected, queued = starts.length;
+speaker.state = 'suspended';
+speaker.dispatchEvent(new Event('statechange'));
+assert.equal(connected, null);
+sound.play(new Uint8Array());
+assert.equal(closed, 31);
+assert.equal(starts.length, queued);
+speaker.state = 'running';
+sound.play(new Uint8Array());
+assert.ok(connected && connected !== first);
+assert.equal(starts.at(-1), now + .07);
+sound.close();
+assert.equal(connected, null);
+console.log('Passed drag synchronization, bounded fallback, 60/120 Hz pacing, audio recovery, queue and buffer checks.');

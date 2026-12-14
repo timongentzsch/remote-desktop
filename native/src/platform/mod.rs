@@ -35,29 +35,30 @@ mod inbox;
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 compile_error!("there is no platform module for this operating system yet: see platform/mod.rs");
 
-// The screen: its picture for a session (`capture(settings, shared, sink)`, see capture.rs), the screens there
-// are (`screens()`), waking those that sleep (`wake_displays(&input)`), a screen made to the client's window
-// where the desktop supports it (`virtual_screen::VirtualScreen`, for a screen::Window), the desktop's pointer
-// shared between viewers where the desktop forces it (`pointer_mode`), and undoing
-// what a host that crashed left changed (`restore_leftovers()`).
+/// Restore the desktop before opening the host. On Linux, wait for the user's session first.
+pub fn prepare_desktop() {
+    #[cfg(target_os = "linux")]
+    {
+        linux::greeter::await_desktop();
+        linux::virtual_screen::restore_leftover();
+        linux::pointer::restore_leftover();
+    }
+    #[cfg(windows)]
+    {
+        windows::serve_quietly();
+        windows::virtual_screen::restore_leftover();
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
-pub use display::{capture, pointer_mode, restore_leftovers, shared_pointer, wake_displays};
+pub use display::{capture, pointer_mode, shared_pointer};
 #[cfg(target_os = "linux")]
 pub use linux::{
     capture::run as capture,
     displays::wake_displays,
     pointer::{mode as pointer_mode, shared as shared_pointer},
-    restore_leftovers,
 };
-pub use os::screens;
-pub use os::virtual_screen;
-
-#[cfg(unix)]
-impl virtual_screen::VirtualScreen {
-    pub fn scale_percent(&self) -> Option<u32> {
-        None // made at the client's scale
-    }
-}
+pub use os::{screens, virtual_screen};
 
 #[cfg(not(target_os = "linux"))]
 impl virtual_screen::VirtualScreen {
@@ -94,18 +95,11 @@ mod display {
         stream.ended.take().unwrap_or(Ok(()))
     }
 
-    // Only Linux has displays to wake by a key and a desktop whose pointer has to be hidden.
-    pub fn wake_displays(_input: &super::Input) {}
     pub fn shared_pointer() -> bool {
         false
     }
     pub fn pointer_mode(_streamed: &mut bool) -> Option<()> {
         None
-    }
-    /// A Windows display keeps the mode and scale a client gave it when the host ends without undoing them.
-    pub fn restore_leftovers() {
-        #[cfg(windows)]
-        super::os::virtual_screen::restore_leftover();
     }
 }
 
@@ -117,18 +111,13 @@ pub use os::input::Input;
 pub use os::audio::run as record_sound;
 pub use os::clipboard;
 
-// Setting the host up: the `install`, `uninstall`, `password` and `certificate` commands, the host at the
-// login screen (`login_screen(address)`), and a user's host finding the desktop to serve (`await_desktop()`).
-// Only Linux has a login screen the host can show; elsewhere the host is started in the user's session.
 #[cfg(target_os = "linux")]
-pub use os::greeter::{await_desktop, run as login_screen};
+pub use os::greeter::run as login_screen;
 pub use os::install;
 #[cfg(not(target_os = "linux"))]
 pub fn login_screen(_address: &str) -> ! {
     crate::fail("the host cannot show this system's login screen")
 }
-#[cfg(not(target_os = "linux"))]
-pub fn await_desktop() {}
 
 // What the host's first thread does for good (`run_main(serve)`): it serves, but on macOS, where it has to be
 // the one the system tells of displays that come and go, while another serves.
@@ -140,10 +129,7 @@ pub fn run_main(serve: impl FnOnce() + Send + 'static) -> ! {
     unreachable!("serving goes on for good")
 }
 
-// Where the password and certificate are kept, where uploaded files go (`downloads()`), the machine's name,
-// typing the password unseen, and a host that runs without a terminal saying what it says somewhere it is kept
-// (`serve_quietly()`).
-pub use os::{data_directory, downloads, hostname, serve_quietly, without_echo};
+pub use os::{data_directory, downloads, hostname, without_echo};
 
 /// Writes a file only its owner can read, creating the directory it lives in. On Windows it inherits the
 /// access of the user's own directory it is in.

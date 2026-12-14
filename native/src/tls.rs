@@ -4,69 +4,9 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rustls::{ServerConfig, ServerConnection};
-
-use crate::platform::tcp;
-
-/// How much unsent data the kernel may hold for one client. Without a limit it buffers megabytes, which on a
-/// slow link is seconds of stale video; with it the writer blocks and the capture skips frames instead.
-const UNSENT_LIMIT: i32 = 16 * 1024;
-
-/// Two ways for the kernel to decide how fast to send. Neither suits every path. BBR keeps its speed when packets
-/// get lost, but once it has run for ten seconds it all but stops for a fifth of a second, again and again, to
-/// measure the round trip afresh, which holds up a dozen frames; only a connection that falls idle between frames,
-/// as one with a short round trip does, is spared. Cubic never pauses, but takes every lost packet for congestion:
-/// with 0.5% lost at a round trip of 30 ms it carried 4 Mbit/s. So a connection is on BBR while its path is near
-/// or has lately lost something, and on Cubic otherwise.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Control {
-    Bbr,
-    Cubic,
-}
-/// The round trip below which BBR's pauses do not show: at 6 ms there were none, at 10 ms there were.
-const NEAR: Duration = Duration::from_millis(5);
-/// For how long nothing must have been lost for a path to count as losing nothing. Shorter than BBR's ten
-/// seconds, so that a path with nothing more than a loss now and then never sees a pause.
-const CALM: Duration = Duration::from_secs(8);
-const REVIEW: Duration = Duration::from_secs(1);
-
-/// Which of the two suits a path with this round trip on which nothing was lost for this long.
-fn suited(round_trip: Duration, calm: Duration) -> Control {
-    if round_trip < NEAR || calm < CALM { Control::Bbr } else { Control::Cubic }
-}
-
-/// Keeps a connection on the congestion control that suits its path. The writer calls `review` as it goes.
-pub struct Congestion<'a> {
-    socket: &'a TcpStream,
-    /// None until it has been set.
-    control: Option<Control>,
-    reviewed: Instant,
-    /// How many segments the kernel had sent a second time at the latest review, and when that last grew. A new
-    /// connection counts as having just lost something: it has yet to show that it does not.
-    retransmitted: u32,
-    lost: Instant,
-}
-
-impl Congestion<'_> {
-    /// Looks at the path again if it is time to.
-    pub fn review(&mut self, now: Instant) {
-        if now.duration_since(self.reviewed) < REVIEW {
-            return;
-        }
-        self.reviewed = now;
-        let Some(path) = tcp::path(self.socket) else { return };
-        if path.retransmitted != self.retransmitted {
-            (self.retransmitted, self.lost) = (path.retransmitted, now);
-        }
-        let control = suited(path.round_trip, now.duration_since(self.lost));
-        if Some(control) != self.control {
-            self.control = Some(control);
-            tcp::set_control(self.socket, control);
-        }
-    }
-}
 
 /// One client's encrypted connection. A reader thread and a writer thread share it: the TLS state is locked only
 /// while bytes are encrypted or decrypted, never while waiting on the network, so neither holds the other up.
@@ -82,7 +22,8 @@ impl Connection {
     pub fn accept(configuration: &Arc<ServerConfig>, mut socket: TcpStream, patience: Duration) -> io::Result<Self> {
         socket.set_nodelay(true)?;
         socket.set_read_timeout(Some(patience))?;
-        tcp::limit_unsent(&socket, UNSENT_LIMIT);
+        #[cfg(unix)]
+        crate::platform::tcp::limit_unsent(&socket);
         let mut tls = ServerConnection::new(configuration.clone()).map_err(io::Error::other)?;
         tls.set_buffer_limit(None); // `write` hands everything to the socket right away
         while tls.is_handshaking() {
@@ -94,9 +35,9 @@ impl Connection {
         Ok(Self { tls: Mutex::new(tls), socket, reply_pending: AtomicBool::new(false) })
     }
 
-    pub fn congestion(&self) -> Congestion<'_> {
-        let now = Instant::now();
-        Congestion { socket: &self.socket, control: None, reviewed: now, retransmitted: 0, lost: now }
+    #[cfg(target_os = "linux")]
+    pub fn congestion(&self) -> crate::platform::tcp::Congestion<'_> {
+        crate::platform::tcp::Congestion::new(&self.socket)
     }
 
     /// Changes how long `read` waits for the client to send something.
@@ -146,18 +87,5 @@ impl Read for &Connection {
                 self.reply_pending.store(true, Ordering::Relaxed);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn each_path_gets_the_congestion_control_that_suits_it() {
-        let (near, far) = (Duration::from_millis(2), Duration::from_millis(30));
-        assert_eq!(suited(near, CALM), Control::Bbr);
-        assert_eq!(suited(far, CALM), Control::Cubic);
-        assert_eq!(suited(far, CALM - REVIEW), Control::Bbr);
     }
 }

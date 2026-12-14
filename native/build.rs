@@ -78,7 +78,7 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=x264/x264.h");
     let source = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("x264");
-    let build = PathBuf::from(env::var("OUT_DIR").unwrap()).join("x264");
+    let build = PathBuf::from(env::var("OUT_DIR").unwrap()).join("x264-no-thp");
     let tools = cc::Build::new();
     let system = env::var("CARGO_CFG_TARGET_OS").unwrap();
 
@@ -92,6 +92,13 @@ fn main() {
             .env("CC", words(&tools.get_compiler().to_command()))
             .env("AR", words(&tools.get_archiver()))
             .env("RANLIB", words(&tools.get_ranlib())));
+        // x264 explicitly requests huge pages for frame buffers. On fragmented Linux hosts
+        // the kernel can spend hundreds of milliseconds compacting memory during a drag.
+        if system == "linux" {
+            let config = build.join("config.h");
+            let flags = std::fs::read_to_string(&config).unwrap();
+            std::fs::write(config, flags.replace("#define HAVE_THP 1", "#define HAVE_THP 0")).unwrap();
+        }
         run(Command::new("make")
             .current_dir(&build)
             .arg(format!("-j{}", env::var("NUM_JOBS").unwrap()))
