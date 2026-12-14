@@ -7,7 +7,7 @@ if (!address || !(seconds >= 1 && seconds <= 120)) throw Error('Expected an addr
 
 const { times, start, released, ...result } = await withPhone(address, async ({ wait, connect, evaluate }) => {
   await connect(`settings.cursor.value = 'no'; settings.sound.value = 'off'; settings.chroma.value = REDUCED;
-    settings.size.value = 'host'; ${process.env.TCP === '1' ? 'window.WebTransport = undefined;' : ''}`);
+    ${process.env.TCP === '1' ? 'window.WebTransport = undefined;' : ''}`);
   await wait('connected() && canvas.width > 360');
   await sleep(1800);
   return evaluate(`(${measure.toString()})(${seconds})`);

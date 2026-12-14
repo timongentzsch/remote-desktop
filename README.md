@@ -64,7 +64,12 @@ fallback and shows the first available screen.
 
 For **Size**, **Auto** adjusts video resolution without changing the desktop. **Host** keeps the
 selected screen's resolution. Both leave local displays on. **Client** requests a desktop sized to
-the browser window. Phones use **Host** and zoom locally.
+the browser window.
+
+On phones, **Auto** adapts up to 1920 pixels on the longer edge and **Compact** up to 1280,
+both limited by the phone display. Try **Compact** if motion looks blocky. Choose **Host**
+for finer detail when zooming in. It can require more bandwidth and decoding power.
+All three leave the host display unchanged.
 
 | Host | What Client sizing does |
 |---|---|

@@ -211,7 +211,6 @@
   .touch .panel > * { flex: none; }
   .touch .overlay :is(.stats, .delay, .display-info) { padding-block: 5px; }
   .touch .actions { position: sticky; bottom: 0; border-top: 1px solid var(--line); }
-  .touch .setting:has([name=sound]) { grid-column: 1 / -1; }
   .touch :is(.now, .legend) { flex-wrap: wrap; row-gap: 2px; }
   .touch.connected:not(.no-local-pointer) .point { display: block; }
   .point { width: 16px; height: 24px; background: 0 0 / 100% 100% no-repeat url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 21"><path d="M.5.9v17l4.500-4 3.500 6.600 3-1.600-3.500-6.400h5.500z" fill="white" stroke="black"/></svg>'); }
@@ -452,6 +451,7 @@ const connected = () => document.body.classList.contains('connected');
 // A device that is worked with fingers and has no pointer of its own gets the trackpad (see "Fingers").
 const TOUCH = matchMedia('(hover: none) and (pointer: coarse)').matches;
 document.body.classList.toggle('touch', TOUCH);
+const SETTINGS_KEY = TOUCH ? 'touchSettings' : 'settings';
 const utf8 = new TextEncoder();
 const canSend = (way = socket) => greeted && way === socket && way.readyState === WebSocket.OPEN;
 const send = (...message) => canSend() && socket.send(JSON.stringify(message));
@@ -1482,8 +1482,16 @@ addEventListener('resize', place);
 visualViewport.addEventListener('resize', place);
 visualViewport.addEventListener('scroll', place);
 
-// With the size set to the client, the host makes its screen to this window: its size in CSS pixels and how
-// many device pixels each has. It is told at login, and again once a resize has settled.
+// Limit the video, never the shared desktop. Keep the same ceiling through rotation and local zoom.
+const PHONE_LIMITS = { auto: 1920, compact: 1280 };
+function videoSize() {
+  const size = settings.size.value;
+  const display = Math.round(Math.max(screen.width, screen.height) * devicePixelRatio);
+  const limit = TOUCH && PHONE_LIMITS[size];
+  return limit ? { size: 'auto', display: Math.min(display, limit) } : { size, display };
+}
+
+// Only Client asks the host to resize the desktop when the browser window changes.
 const WINDOW_SETTLE = 300;
 const windowSize = () => [innerWidth, innerHeight, devicePixelRatio];
 let resizing, clientWindow, windowsScale;
@@ -1663,9 +1671,7 @@ function connect(retrying = false) {
     if (socket !== ws || ws.readyState !== WebSocket.OPEN) return;
     const hello = {
       password: login.password.value, window: windowSize(), hevc, touch: TOUCH,
-      // The display's longer side in device pixels: the host sends no larger a picture than it shows.
-      display: Math.round(Math.max(screen.width, screen.height) * devicePixelRatio),
-      ...Object.fromEntries(new FormData(settings)),
+      ...Object.fromEntries(new FormData(settings)), ...videoSize(),
     };
     if (!unpacker) hello.chroma = REDUCED;
     if (hello.size === 'client') {
@@ -2173,7 +2179,11 @@ let displayKind, displayFallback = false, discovery, missingScreen = false, disp
 const virtualDisplay = () => settings.size.value === 'client' && !displayFallback && ['virtual', 'mirror'].includes(displayKind);
 function showDisplay() {
   const client = settings.size.value === 'client';
-  const shared = 'People at the host can see this screen.';
+  let shared = 'People at the host can see this screen.';
+  if (TOUCH) {
+    const { size, display } = videoSize();
+    shared += size === 'host' ? ' Full host resolution.' : ` Video adapts up to ${display} px on the long edge.`;
+  }
   displayWarning = [displayFallback && 'Client sizing unavailable. Showing a host display.', missingScreen && !virtualDisplay() &&
     'Selected screen unavailable. Using the first available screen.'].filter(Boolean).join(' ');
   const message = client && !displayFallback ?
@@ -2243,7 +2253,7 @@ function showChoices() {
 settings.onchange = event => {
   if (event.target === settings.screen) missingScreen = false;
   try {
-    localStorage.settings = JSON.stringify(Object.fromEntries(SAVED.map(name => [name, settings[name].value])));
+    localStorage[SETTINGS_KEY] = JSON.stringify(Object.fromEntries(SAVED.map(name => [name, settings[name].value])));
     localStorage.shown = settings.shown.checked;
   } catch {}
   const { name } = event.target;
@@ -2260,8 +2270,16 @@ $('leave').onclick = () => {
 };
 $('fullscreen').onclick = () => document.fullscreenElement ? document.exitFullscreen() : enterFullscreen();
 
+if (TOUCH) {
+  settings.size.querySelector('[value=client]').remove();
+  settings.size.add(new Option('Compact', 'compact'), settings.size.querySelector('[value=host]'));
+  settings.size.title = 'Auto and Compact adapt video resolution. Host keeps all pixels for zooming in.';
+}
 try {
-  const saved = JSON.parse(localStorage.settings);
+  const stored = localStorage[SETTINGS_KEY];
+  const saved = JSON.parse(stored ?? localStorage.settings);
+  // Earlier phone sessions saved a forced Host size even when only the sound changed.
+  if (TOUCH && !stored) delete saved.size;
   if (saved.screen) settings.screen.add(new Option(saved.screen));
   for (const name of SAVED) {
     if (name in saved) settings[name].value = saved[name];
@@ -2269,11 +2287,10 @@ try {
   }
 } catch {}
 try { settings.shown.checked = localStorage.shown === 'true'; } catch {}
-// A phone is shown the host's screen as it is, which it zooms into itself, and
-// its menu stays above the trackpad.
-for (const [name, value] of TOUCH ? [['size', 'host'], ['pin', 'bottom'], ['shown']] : []) {
-  if (value) settings[name].value = value;
-  settings[name].closest('label').hidden = true;
+// The phone menu stays above the trackpad.
+if (TOUCH) {
+  settings.pin.value = 'bottom';
+  settings.pin.closest('label').hidden = settings.shown.closest('label').hidden = true;
 }
 if (!document.documentElement.requestFullscreen) login.fullscreen.closest('label').hidden = $('fullscreen').hidden = true;
 showChoices();

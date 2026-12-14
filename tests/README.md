@@ -55,7 +55,7 @@ press to a visible colour change. Repeat each run with the same viewport, host, 
 Close the fixture or create its stop file when done.
 
 With the same fixture, run `node mobile-drag-check.mjs https://HOST/ 7` for a three-pass drag
-at 3× zoom in mobile Chrome emulation. Set `TCP=1` to disable WebTransport. It uses host resolution,
+at 3× zoom in mobile Chrome emulation. Set `TCP=1` to disable WebTransport. It uses the phone default size,
 reduced colour and a local pointer. Arrays give the median, p95 and maximum. Compare visible updates
 per second, gaps and horizontal cursor drift in CSS pixels. At 750 ms and 3 s after release,
 check the window against both the visible pointer and the intended target. They can be

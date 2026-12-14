@@ -39,12 +39,16 @@ export const pointerPlaces = `
 // Reload so the client sees a touch device when it first chooses the controls.
 export function withPhone(address, check) {
   return withPage(address, async page => {
-    const { command, wait } = page;
+    const { command, evaluate, wait } = page;
     await command('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
     await command('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
-    await command('Page.reload');
-    await wait("document.readyState === 'complete' && typeof connected === 'function' && TOUCH");
-    return check(page);
+    const reload = async () => {
+      await evaluate('window.reloading = true');
+      await command('Page.reload');
+      await wait("!window.reloading && document.readyState === 'complete' && typeof connected === 'function' && TOUCH");
+    };
+    await reload();
+    return check({ ...page, reload });
   });
 }
 
