@@ -11,16 +11,24 @@ use x11rb::protocol::xfixes::{ConnectionExt as _, CursorNotifyMask, GetCursorIma
 use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask, ImageFormat, ImageOrder};
 
 use super::memory::Memory;
-use crate::capture::{Shape, next_frame};
+use crate::capture::{Shape, Shared, next_frame};
 use crate::platform::linux::xserver::{self, Events};
 use crate::stream::Stream;
 
 // The window manager can still be moving a window after X has moved the pointer.
-// Allow the rest of this interval once per capture, even if more input arrives.
-const TOUCH_PAINT: Duration = Duration::from_micros(650);
+// Recheck a move that arrived during the wait, but never chase a continuous input stream.
+const TOUCH_PAINT: Duration = Duration::from_millis(2);
 
-fn paint_wait(moved: Option<Instant>, now: Instant) -> Option<Duration> {
-    TOUCH_PAINT.checked_sub(now.saturating_duration_since(moved?))
+fn painted_move(shared: &Shared, started: Instant) -> u32 {
+    let deadline = started + TOUCH_PAINT * 2;
+    loop {
+        let Some((id, at)) = *shared.touch_move.lock().unwrap() else { return 0 };
+        let wait = deadline.min(at + TOUCH_PAINT).saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            return id;
+        }
+        std::thread::sleep(wait);
+    }
 }
 
 // A streamed pointer can move without XDamage. Poll on the capture clock during
@@ -118,13 +126,7 @@ fn capture(stream: &mut Stream) -> Result<Ended, Box<dyn std::error::Error>> {
         }
         let started = Instant::now();
         if stale && started >= due {
-            if stream.shared.movement() != 0 {
-                let moved = *stream.shared.moved_at.lock().unwrap();
-                if let Some(wait) = paint_wait(moved, Instant::now()) {
-                    std::thread::sleep(wait);
-                }
-            }
-            let movement = stream.shared.movement();
+            let movement = painted_move(&stream.shared, started);
             x.damage_subtract(damage, x11rb::NONE, x11rb::NONE)?;
             let copied =
                 x.shm_get_image(root, left, top, width, height, !0, ImageFormat::Z_PIXMAP.into(), segment, 0)?.reply();
@@ -199,12 +201,13 @@ mod tests {
     }
 
     #[test]
-    fn only_the_remaining_touch_paint_interval_can_delay_capture() {
-        let now = Instant::now();
-        assert_eq!(paint_wait(None, now), None);
-        assert_eq!(paint_wait(Some(now), now), Some(TOUCH_PAINT));
-        assert_eq!(paint_wait(Some(now), now + TOUCH_PAINT / 2), Some(TOUCH_PAINT / 2));
-        assert_eq!(paint_wait(Some(now), now + TOUCH_PAINT * 2), None);
+    fn the_paint_deadline_does_not_discard_the_last_move() {
+        let shared = Shared::default();
+        let start = Instant::now() - TOUCH_PAINT * 2;
+        assert_eq!(painted_move(&shared, start), 0);
+        shared.moved(1);
+        shared.moved(2);
+        assert_eq!(painted_move(&shared, start), 2);
     }
 
     #[test]

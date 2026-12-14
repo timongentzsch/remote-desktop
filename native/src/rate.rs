@@ -360,14 +360,18 @@ impl Controller {
         // A shallow queue drops excess packets without raising RTT. Require
         // both substantial new loss and a delivery deficit under load.
         let mut shedding = false;
+        let mut falling = false;
         let delivery = self.recent_delivery(reading);
         if active && let Some((rate, dropped)) = delivery {
             shedding = dropped > (1.0 - USED) * target && rate < USED * target && rate + dropped >= USED * target;
-            if shedding || (building && (busy || backed_up) && rate < demand / 2.0) {
+            // Even a stream below its target can saturate a suddenly slower uplink.
+            // Require a larger queue and compare fresh delivery to actual demand.
+            falling = queued(QUEUE_LIMIT) && rate < demand * USED;
+            if shedding || falling || (building && (busy || backed_up) && rate < demand / 2.0) {
                 arrived = Some(rate);
             }
         }
-        let collapse = shedding || (building && arrived.is_some_and(|rate| rate < demand / 2.0));
+        let collapse = shedding || falling || (building && arrived.is_some_and(|rate| rate < demand / 2.0));
         if !collapse {
             if lasted < SHORTEST_WINDOW {
                 return;
@@ -400,7 +404,11 @@ impl Controller {
             return;
         }
         let window = std::mem::replace(&mut self.window, Window::from(reading));
-        self.growth = if busy { Some(STEP) } else { coarse.then_some(QUALITY_STEP) };
+        // Let an underused UDP stream spend its last gain on pictures before filling
+        // the link with padding again. Busy streams and recovery still train immediately.
+        let trying = self.raised.is_some_and(|at| reading.now.duration_since(at) < TRIAL);
+        let spare = trying && reading.lost.is_some() && self.before.is_none() && written > 0.0;
+        self.growth = if busy { Some(STEP) } else { (coarse && !spare).then_some(QUALITY_STEP) };
         // Without frames the round trip says nothing about what the video does to the link.
         let late = window.frames > 0 && rose(reading.round_trip, fastest, LATE_LIMIT);
         let dropping = window.frames > 0 && reading.lost.is_some_and(|lost| lost > HEAVY_LOSS);
@@ -457,7 +465,7 @@ impl Controller {
             self.resting_until = reading.now;
             self.patience = RETRY;
         }
-        let blamed_on_raise = !collapsed && self.raised.is_some_and(|at| reading.now.duration_since(at) < TRIAL);
+        let blamed_on_raise = !collapsed && trying;
         // Remember the last sustainable rate across cuts, except for a raise the link rejected.
         if !blamed_on_raise {
             self.before = Some(self.before.unwrap_or(0).max(was));
@@ -715,6 +723,33 @@ mod tests {
     }
 
     #[test]
+    fn a_recent_raise_defers_only_redundant_udp_probes() {
+        let start = Instant::now();
+        for (age, udp_path, recovering, busy, probe) in [
+            (WINDOW, true, false, false, false),
+            (WINDOW, true, false, true, true),
+            (WINDOW, true, true, false, true),
+            (WINDOW, false, false, false, true),
+            (TRIAL, true, false, false, true),
+        ] {
+            let mut c = measured(start);
+            c.raised = Some(start);
+            c.before = recovering.then_some(HIGHEST);
+            let at = start + age;
+            let written = bytes_per_second(START) * age.as_millis() as u64 / 1000 / if busy { 1 } else { 2 };
+            let result = c.step(&Reading {
+                written,
+                lost: udp_path.then_some(0.01),
+                frames: 20,
+                coarse: 20,
+                ..udp(at, written)
+            });
+            assert_eq!(result.probing, probe);
+            assert_eq!(result.kbps, START);
+        }
+    }
+
+    #[test]
     fn a_clear_udp_window_after_an_rtt_drop_earns_one_probe() {
         let start = Instant::now();
         let now = start + WINDOW;
@@ -788,6 +823,27 @@ mod tests {
             if !is_udp {
                 assert_eq!(c.window.since, at, "TCP drops even a short sample while settling");
             }
+        }
+    }
+
+    #[test]
+    fn a_below_target_stream_can_overrun_a_smaller_uplink() {
+        let start = Instant::now();
+        let sent = bytes_per_second(START / 2) * DELIVERY_SPAN.as_millis() as u64 / 1000;
+        for (queue, delivered, expected) in [
+            (QUEUE_WARNING, sent * 3 / 5, START),
+            (QUEUE_LIMIT, sent * 3 / 5, START),
+            (QUEUE_LIMIT + TICK, sent, START),
+            (QUEUE_LIMIT + TICK, sent * 3 / 5, 1020),
+        ] {
+            let mut c = measured(start);
+            c.step(&udp(start, 0));
+            let result = c.step(&Reading {
+                written: sent,
+                round_trip: Some(ROUND_TRIP + queue),
+                ..udp(start + DELIVERY_SPAN, delivered)
+            });
+            assert_eq!(result.kbps, expected);
         }
     }
 

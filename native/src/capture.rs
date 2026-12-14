@@ -2,7 +2,7 @@
 //! different ways, each a capture of the platform's (see platform/), which feeds pictures to a `Stream` for as
 //! long as the stream wants them.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 #[cfg(any(test, not(target_os = "macos")))]
 use std::time::{Duration, Instant};
 
@@ -37,23 +37,39 @@ pub struct Settings {
 pub const HEIGHTS: [usize; 4] = [1080, 720, 540, 360];
 
 /// Cover several queued compositor frames even when touch input arrives at 120 Hz.
-#[cfg(windows)]
+#[cfg(any(test, not(target_os = "linux")))]
 const MOVE_HISTORY: usize = 16;
 
 impl Shared {
     pub fn moved(&self, count: u32) {
-        #[cfg(windows)]
-        self.record_move(count);
         #[cfg(target_os = "linux")]
         {
-            *self.moved_at.lock().unwrap() = Some(Instant::now());
+            *self.touch_move.lock().unwrap() = Some((count, Instant::now()));
         }
-        self.touch_move.store(count, Ordering::Relaxed);
+        #[cfg(not(target_os = "linux"))]
+        self.record_move(count, crate::platform::move_time());
     }
 
     /// Sample when acquiring the frame. A move injected during a copy belongs to a later picture.
     pub fn movement(&self) -> u32 {
-        self.touch_move.load(Ordering::Relaxed)
+        #[cfg(target_os = "linux")]
+        return self.touch_move.lock().unwrap().map_or(0, |(id, _)| id);
+        #[cfg(not(target_os = "linux"))]
+        self.rendered_move(u64::MAX)
+    }
+
+    #[cfg(any(test, not(target_os = "linux")))]
+    fn record_move(&self, count: u32, time: u64) {
+        let mut history = self.move_times.lock().unwrap();
+        history.rotate_right(1);
+        history[0] = (time, count);
+    }
+
+    /// Compare only timestamps from the same platform clock. Frames older than the
+    /// history must not advance the browser's pointer.
+    #[cfg(any(test, not(target_os = "linux")))]
+    pub fn rendered_move(&self, time: u64) -> u32 {
+        self.move_times.lock().unwrap().iter().find(|(at, _)| *at <= time).map_or(0, |&(_, count)| count)
     }
 }
 
@@ -63,12 +79,11 @@ pub struct Shared {
     /// The host's screens, where every session's pointer finds them: a capture that looks at them anew says so here.
     pub screens: std::sync::Arc<crate::screen::Layout>,
     /// Latest move injected for a touch client. Its video echoes the count so drags follow the picture.
-    pub touch_move: AtomicU32,
-    #[cfg(windows)]
-    pub move_times: std::sync::Mutex<[(i64, u32); MOVE_HISTORY]>,
-    /// X11 can report damage for the preceding move while the next one is being processed.
+    #[cfg(any(test, not(target_os = "linux")))]
+    pub move_times: std::sync::Mutex<[(u64, u32); MOVE_HISTORY]>,
+    /// X11 needs the time and ID of the same move when waiting for a repaint.
     #[cfg(target_os = "linux")]
-    pub moved_at: std::sync::Mutex<Option<Instant>>,
+    pub touch_move: std::sync::Mutex<Option<(u32, Instant)>>,
     pub stop: AtomicBool,
     pub snapshot: Option<crate::stream::snapshot::Request>,
     /// Set by the session when its client needs a frame it can decode without any before it,
@@ -151,6 +166,21 @@ pub fn next_frame(due: Instant, started: Instant, interval: Duration) -> Instant
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_frames_echo_only_input_before_composition() {
+        let shared = Shared::default();
+        for id in 1..=2 * MOVE_HISTORY as u32 {
+            shared.record_move(id, u64::from(id) * 100);
+            for t in 0..=id * 100 + 1 {
+                let last = t / 100;
+                let expected = if id - last < MOVE_HISTORY as u32 { last } else { 0 };
+                assert_eq!(shared.rendered_move(t.into()), expected);
+            }
+        }
+        shared.record_move(40, 0); // platform clock unavailable
+        assert_eq!(shared.rendered_move(1), 40);
+    }
 
     #[test]
     fn frame_deadlines_follow_the_requested_rate_and_restart_after_a_stall() {

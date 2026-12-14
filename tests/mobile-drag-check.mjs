@@ -62,11 +62,12 @@ async function measure(seconds) {
   function observe() {
     changedColour ||= colourDetail !== 'reduced';
     const x = marker();
+    // The pointer can advance even when the window did not. Count every visible refresh.
+    if (x !== null) driftPx.push(error(x));
     if (x !== null && Math.abs(x - last) > .0008) {
       last = x;
       const now = performance.now();
       times.push(now);
-      driftPx.push(error(x));
       if (touch && !touch.immediate && sent.has(shownAt)) {
         moveToRefreshMs.push(now - sent.get(shownAt));
         sent.delete(shownAt);

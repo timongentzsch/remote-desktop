@@ -29,7 +29,7 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::core::{Interface, factory};
 
 use super::outputs;
-use crate::capture::{Shared, next_frame};
+use crate::capture::next_frame;
 use crate::screen::Screen;
 use crate::stream::Stream;
 use cursor::LocalCursor;
@@ -41,25 +41,15 @@ const CHECK_DISPLAYS: Duration = Duration::from_millis(250);
 const FIRST_PICTURE: Duration = Duration::from_secs(2);
 const LONGEST_WAIT: Duration = Duration::from_millis(50);
 
-impl Shared {
-    // Windows stamps frames in 100 ns units on the performance counter clock.
-    pub(crate) fn record_move(&self, count: u32) {
-        const TICKS_PER_SECOND: i128 = 10_000_000;
-        let (mut ticks, mut frequency) = (0, 0);
-        let clock =
-            unsafe { QueryPerformanceCounter(&mut ticks).and_then(|_| QueryPerformanceFrequency(&mut frequency)) };
-        let time = if clock.is_ok() && frequency > 0 {
-            (i128::from(ticks) * TICKS_PER_SECOND / i128::from(frequency)) as i64
-        } else {
-            0 // Fall back to the latest move when there is no clock.
-        };
-        let mut history = self.move_times.lock().unwrap();
-        history.rotate_right(1);
-        history[0] = (time, count);
-    }
-
-    fn rendered_move(&self, time: i64) -> u32 {
-        self.move_times.lock().unwrap().iter().find(|(at, _)| *at <= time).map_or(0, |&(_, count)| count)
+// Windows stamps frames in 100 ns units on the performance counter clock.
+pub(crate) fn move_time() -> u64 {
+    const TICKS_PER_SECOND: i128 = 10_000_000;
+    let (mut ticks, mut frequency) = (0, 0);
+    let clock = unsafe { QueryPerformanceCounter(&mut ticks).and_then(|_| QueryPerformanceFrequency(&mut frequency)) };
+    if clock.is_ok() && frequency > 0 {
+        (i128::from(ticks) * TICKS_PER_SECOND / i128::from(frequency)) as u64
+    } else {
+        0 // Fall back to the latest move when there is no clock.
     }
 }
 
@@ -162,7 +152,7 @@ fn capture(
                 && let Ok(time) = frame.SystemRelativeTime()
                 && time.Duration > 0
             {
-                movement = shared.rendered_move(time.Duration);
+                movement = shared.rendered_move(time.Duration as u64);
             }
             if let Some((Ok(skipped), _)) = pending.lock().unwrap().replace((frame, movement)) {
                 let _ = skipped.Close();
@@ -261,16 +251,4 @@ fn present(
     let rows = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * height) };
     stream.picture(rows, pitch, width, height, movement);
     Ok(())
-}
-
-#[test]
-fn a_delayed_capture_echoes_only_moves_before_composition() {
-    let shared = Shared::default();
-    shared.move_times.lock().unwrap()[..3].copy_from_slice(&[(300, 7), (200, 5), (100, 3)]);
-    assert_eq!(shared.rendered_move(90), 0);
-    assert_eq!(shared.rendered_move(200), 5);
-    assert_eq!(shared.rendered_move(299), 5);
-    assert_eq!(shared.rendered_move(450), 7);
-    shared.moved(8);
-    assert_eq!(shared.rendered_move(i64::MAX), 8);
 }
