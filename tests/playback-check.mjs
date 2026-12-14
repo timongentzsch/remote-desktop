@@ -10,6 +10,22 @@ function section(start, end) {
   return page.slice(from, to);
 }
 
+// Only phones cap Auto. Compact must use the existing Auto wire mode, even after rotation.
+const device = { settings: { size: {} } };
+const videoSize = runInNewContext(section('const PHONE_LIMITS', 'const WINDOW_SETTLE') + 'videoSize', device);
+for (const [touch, choice, mode, limit] of [
+  [true, 'auto', 'auto', 1920], [true, 'compact', 'auto', 1280], [true, 'host', 'host', 2532],
+  [false, 'auto', 'auto', 2532], [false, 'client', 'client', 2532], [false, 'host', 'host', 2532],
+]) {
+  device.TOUCH = touch;
+  device.settings.size.value = choice;
+  for (const [width, height, dpr, edge] of [[390, 844, 3, limit], [844, 390, 3, limit], [375, 667, 1.5, 1001]]) {
+    device.screen = { width, height };
+    device.devicePixelRatio = dpr;
+    assert.deepEqual({ ...videoSize() }, { size: mode, display: edge });
+  }
+}
+
 let timer, delay, shown;
 const hand = {
   TOUCH: true, BUTTONS: [0, 1, 2], touch: {}, positioned: true, moveKind: 0, send() {},
@@ -167,4 +183,4 @@ assert.ok(connected && connected !== first);
 assert.equal(starts.at(-1), now + .07);
 sound.close();
 assert.equal(connected, null);
-console.log('Passed drag synchronization, bounded fallback, 60/120 Hz pacing, audio recovery, queue and buffer checks.');
+console.log('Passed video sizing, drag synchronization, bounded fallback, 60/120 Hz pacing, audio recovery, queue and buffer checks.');
