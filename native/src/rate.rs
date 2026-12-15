@@ -111,6 +111,8 @@ impl Reading {
 
 pub struct Verdict {
     pub kbps: u32,
+    /// Target bitrate offered to the path, including any active probe.
+    pub offer: u32,
     pub padding: usize,
     pub probing: bool,
     /// Fraction of the video budget available for extra repair packets during a probe.
@@ -301,6 +303,7 @@ impl Controller {
         let probing = self.probe.is_some();
         Verdict {
             kbps: self.kbps,
+            offer: self.probe.as_ref().map_or(self.kbps, |probe| probe.kbps),
             padding,
             probing,
             surplus: self
@@ -368,7 +371,11 @@ impl Controller {
             // Require fresh loss or a deficit over the whole window to cut again.
             if shedding || !settling || !self.limited {
                 falling = queued(QUEUE_LIMIT) && rate < demand * USED;
-                if shedding || falling || (building && (busy || backed_up) && rate < demand / 2.0) {
+                // A >50% drop over DELIVERY_SPAN (80 ms) under load builds at least QUEUE_LIMIT (80 ms) of queue.
+                // Require that full queue before letting a short dip override the window (avoids ~45 ms Wi-Fi pauses).
+                let deeply_queued = reading.lost.is_some()
+                    && reading.round_trip.zip(fastest).is_some_and(|(now, before)| now >= before + QUEUE_LIMIT);
+                if shedding || falling || (deeply_queued && (busy || backed_up) && rate < demand / 2.0) {
                     arrived = Some(rate);
                 }
             }
@@ -432,7 +439,7 @@ impl Controller {
         // Trust the first usable delivery sample, but halve at most on an ACK drought or
         // a second cut while the previous one is still settling.
         let trust_udp =
-            reading.lost.is_some() && (busy || backed_up || congested) && (shedding || !(settling && self.limited));
+            reading.lost.is_some() && (busy || backed_up || collapse) && (shedding || !(settling && self.limited));
         let (link_rate, least) = match arrived {
             Some(rate) if trust_udp && rate >= LOWEST as f64 => (rate, LOWEST),
             // The browser may still be draining a proxy when tcp_room blocks every write.
@@ -446,16 +453,9 @@ impl Controller {
         };
         // Leave headroom for competing traffic even when the measured window includes a burst.
         let was = self.kbps;
-        let link_rate = if contested { link_rate.min(was as f64 * SHARE) } else { link_rate };
-        self.kbps = ((SHARE * link_rate) as u32).clamp(least, self.kbps);
+        let most = if contested { (was as f64 * SHARE) as u32 } else { was };
+        self.kbps = ((SHARE * link_rate) as u32).clamp(least, most.max(least));
         self.limited = true;
-        if reading.lost.is_some() {
-            // The loss measurement still includes traffic at the old rate.
-            if dropping || self.kbps < was {
-                self.settled_at = reading.now + SETTLING;
-            }
-            self.congested_rtt = self.congested_rtt.max(reading.round_trip);
-        }
         // A confirmed collapse below even the pre-probe rate cannot be explained by
         // a doubling probe alone. Retain the previous capacity for a stepped retry.
         let collapsed = (backed_up || congested) && self.kbps < was / 2;
@@ -466,6 +466,14 @@ impl Controller {
             self.patience = RETRY;
         }
         let blamed_on_raise = !collapsed && trying;
+        if reading.lost.is_some() {
+            // The loss measurement still includes traffic at the old rate.
+            if dropping || self.kbps < was {
+                self.settled_at = reading.now + SETTLING;
+            }
+            // Only external congestion earns an early RTT-drop retry; a rejected raise must respect backoff.
+            self.congested_rtt = if blamed_on_raise { None } else { self.congested_rtt.max(reading.round_trip) };
+        }
         // Remember the last sustainable rate across cuts, except for a raise the link rejected.
         if !blamed_on_raise {
             self.before = Some(self.before.unwrap_or(0).max(was));
@@ -555,8 +563,9 @@ impl Controller {
         }
 
         // A probe that ran its time is measured in its second half, one cut short in what there was of it.
+        // Fall back to the full probe span if the second half ended before reaching SHORTEST_MEASURE.
         let arrival_rate = match probe.halfway {
-            Some(halfway) if clear => delivered(halfway, probe.latest),
+            Some(halfway) if clear => delivered(halfway, arrived).or_else(|| delivered(probe.arrived, arrived)),
             _ => delivered(probe.arrived, arrived),
         };
         let kept_pace = clear && arrival_rate.is_some_and(|rate| rate >= CARRIED * probe.kbps as f64);
@@ -582,8 +591,11 @@ impl Controller {
             }
             self.rest(reading.now, if recovering { RETRY } else { REST }, !gained);
         }
+        if kept_pace {
+            self.patience = REST;
+        }
         if gained {
-            (self.patience, self.raised) = (REST, Some(reading.now));
+            self.raised = Some(reading.now);
         }
         0
     }
@@ -1126,6 +1138,84 @@ mod tests {
         c.rest(at, RETRY, false);
         c.recovering(&reading(at));
         assert_eq!(c.resting_until, at + RETRY);
+    }
+
+    #[test]
+    fn blamed_raise_clears_congested_rtt_and_keeps_backoff() {
+        let start = Instant::now();
+        let mut c = measured(start);
+        c.raised = Some(start);
+        let at = start + WINDOW;
+        let busy_bytes = bytes_per_second(START) * WINDOW.as_millis() as u64 / 1000;
+        let cut = c.step(&Reading {
+            written: busy_bytes,
+            round_trip: Some(ROUND_TRIP + QUEUE_LIMIT + TICK),
+            coarse: 1,
+            ..udp(at, busy_bytes * 4 / 5)
+        });
+        assert!(cut.kbps < START && cut.kbps >= START / 2);
+        assert_eq!(c.congested_rtt, None);
+        let rested_until = c.resting_until;
+        assert!(rested_until >= at + REST);
+        c.window = Window::new(at, busy_bytes, Some((at, busy_bytes * 4 / 5)));
+        let later = at + WINDOW;
+        c.step(&Reading {
+            written: busy_bytes * 2,
+            round_trip: Some(ROUND_TRIP),
+            coarse: 1,
+            ..udp(later, busy_bytes * 4 / 5 + busy_bytes)
+        });
+        assert_eq!(c.resting_until, rested_until);
+    }
+
+    #[test]
+    fn transient_wifi_blip_does_not_collapse_sparse_or_busy_rate() {
+        let start = Instant::now();
+        let mut c = measured(start);
+        let at = start + SHORTEST_WINDOW;
+        let sparse_written = bytes_per_second(640) * SHORTEST_WINDOW.as_millis() as u64 / 1000;
+        let sparse_delivered = bytes_per_second(608) * SHORTEST_WINDOW.as_millis() as u64 / 1000;
+        let sparse = c.step(&Reading {
+            written: sparse_written,
+            round_trip: Some(ROUND_TRIP + QUEUE_LIMIT + TICK),
+            ..udp(at, sparse_delivered)
+        });
+        assert_eq!(sparse.kbps, START / 2);
+
+        let start = Instant::now();
+        let mut c = measured(start);
+        c.step(&udp(start, 0));
+        let busy_written = bytes_per_second(START) * DELIVERY_SPAN.as_millis() as u64 / 1000;
+        let dip_delivered = bytes_per_second(START / 3) * DELIVERY_SPAN.as_millis() as u64 / 1000;
+        let dip = c.step(&Reading {
+            written: busy_written,
+            round_trip: Some(ROUND_TRIP + QUEUE_WARNING + TICK),
+            ..udp(start + DELIVERY_SPAN, dip_delivered)
+        });
+        assert_eq!(dip.kbps, START);
+    }
+
+    #[test]
+    fn clean_probe_uses_closing_delivery_and_full_span_fallback() {
+        let start = Instant::now();
+        let mut c = measured(start);
+        let at = start + WINDOW;
+        let busy = |now, bytes| Reading { written: bytes, coarse: 1, ..udp(now, bytes) };
+        let base_bytes = bytes_per_second(START);
+        let start_verdict = c.step(&busy(at, base_bytes));
+        assert!(start_verdict.probing);
+        assert_eq!(start_verdict.offer, START * 2);
+        let length = c.probe.as_ref().unwrap().length;
+        // Halfway arrives late enough that (length - halfway) < SHORTEST_MEASURE, and the final
+        // bytes arrive on the closing tick itself.
+        let late_half = at + length - SHORTEST_MEASURE / 2;
+        let half_bytes = base_bytes + (bytes_per_second(START * 2) as f64 * (late_half - at).as_secs_f64()) as u64;
+        assert!(c.step(&busy(late_half, half_bytes)).probing);
+        let total_bytes = base_bytes + (bytes_per_second(START * 2) as f64 * length.as_secs_f64()) as u64;
+        let done = c.step(&busy(at + length, total_bytes));
+        assert!(!done.probing);
+        assert_eq!(done.kbps, START * 2);
+        assert_eq!(done.offer, START * 2);
     }
 
     #[test]

@@ -308,6 +308,11 @@ impl Encoder {
     /// The buffer on the GPU a screen of `width` x `height` can be copied into, where this encoder takes its
     /// pictures that way (VA-API does).
     #[cfg(target_os = "linux")]
+    pub fn has_gpu_buffer(&self) -> bool {
+        self.ops.gpu_buffer.is_some()
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn gpu_buffer(&mut self, width: usize, height: usize) -> Option<GpuBuffer> {
         let mut buffer = GpuBuffer::default();
         let make = self.ops.gpu_buffer?;

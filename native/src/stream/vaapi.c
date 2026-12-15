@@ -224,8 +224,9 @@ static int upload(struct vaapi *encoder, const struct encode_request *request)
             memcpy(mapped + image.offsets[0] + (size_t)row * image.pitches[0], request->planes[0] + (size_t)row * encoder->width, encoder->width);
         int half = encoder->width / 2;
         for (int row = 0; row < encoder->height / 2; row++) {
-            uint8_t *to = mapped + image.offsets[1] + (size_t)row * image.pitches[1];
-            const uint8_t *u = request->planes[1] + (size_t)row * half, *v = request->planes[2] + (size_t)row * half;
+            uint8_t *restrict to = mapped + image.offsets[1] + (size_t)row * image.pitches[1];
+            const uint8_t *restrict u = request->planes[1] + (size_t)row * half;
+            const uint8_t *restrict v = request->planes[2] + (size_t)row * half;
             for (int x = 0; x < half; x++) {
                 to[2 * x] = u[x];
                 to[2 * x + 1] = v[x];
@@ -239,22 +240,26 @@ static int upload(struct vaapi *encoder, const struct encode_request *request)
 
 /* The quantiser for the next frame: the quality target's, unless the last frame's size says that at it the
    frame would take more than the cap allows now; then the finest that fits. A first frame has nothing to go
-   by, and is held to the cap after the fact (see vaapi_encode). */
-static int choose_qp(const struct vaapi *encoder)
+   by, and is held to the cap after the fact (see vaapi_encode). Floor negative allowance at half a frame
+   share so a single keyframe overshoot degrades smoothly rather than hitting QP 51, and allow faster
+   recovery back toward POOR_QP once the buffer recovers. */
+static int choose_qp(const struct vaapi *encoder, double share)
 {
     if (!encoder->last_bits)
         return encoder->quality;
     int qp = encoder->quality;
+    double budget = encoder->allowance > share * 0.5 ? encoder->allowance : share * 0.5;
     double predicted = encoder->last_bits; /* the last frame's size at this quantiser */
     for (int step = qp; step < encoder->last_qp; step++)
         predicted *= QP_STEP;
     for (int step = encoder->last_qp; step < qp; step++)
         predicted /= QP_STEP;
-    while (qp < MOST_QP && predicted > encoder->allowance) {
+    while (qp < MOST_QP && predicted > budget) {
         qp++;
         predicted /= QP_STEP;
     }
-    return qp < encoder->last_qp - MOST_QP_FALL ? encoder->last_qp - MOST_QP_FALL : qp;
+    int fall = encoder->last_qp > POOR_QP && encoder->allowance >= share ? 6 : MOST_QP_FALL;
+    return qp < encoder->last_qp - fall ? encoder->last_qp - fall : qp;
 }
 
 /* Encodes the picture in the input surface at quantiser `qp` into the surface `current`, as an IDR or as a
@@ -378,7 +383,7 @@ static int vaapi_encode(struct encoder *base, const struct encode_request *reque
     /* What the cap allows fills by its share of a frame, up to the buffer's size. */
     double buffer = encoder->buffer_kbits * 1000.0, share = encoder->kbps * 1000.0 / encoder->base.fps;
     encoder->allowance = encoder->allowance + share < buffer ? encoder->allowance + share : buffer;
-    int current = free_surface(encoder), qp = choose_qp(encoder);
+    int current = free_surface(encoder), qp = choose_qp(encoder, share);
     pthread_mutex_lock(&calls);
     if (!request->planes[0] || upload(encoder, request) == 0)
         size = encode_at(encoder, idr, current, qp);
@@ -425,6 +430,9 @@ static int vaapi_set_rate(struct encoder *base, int kbps, int buffer_kbits, int 
     encoder->kbps = kbps;
     encoder->buffer_kbits = buffer_kbits;
     encoder->quality = quality;
+    double max_buffer = (double)buffer_kbits * 1000.0;
+    if (encoder->allowance > max_buffer)
+        encoder->allowance = max_buffer;
     return 0;
 }
 
@@ -516,6 +524,8 @@ static int vaapi_take_gpu_picture(struct encoder *base)
         .output_color_standard = VAProcColorStandardBT709,
         .input_color_properties.color_range = VA_SOURCE_RANGE_FULL,
         .output_color_properties.color_range = VA_SOURCE_RANGE_FULL,
+        .filter_flags = encoder->screen_width != encoder->width || encoder->screen_height != encoder->height
+            ? VA_FILTER_SCALING_HQ : VA_FILTER_SCALING_DEFAULT,
     };
     VABufferID buffer;
     pthread_mutex_lock(&calls);

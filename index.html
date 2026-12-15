@@ -535,6 +535,7 @@ const unpacker = (() => {
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
   gl.useProgram(program);
   const planar = gl.getUniformLocation(program, 'planar');
+  const sizeLoc = gl.getUniformLocation(program, 'size');
   ['luma', 'chroma', 'redChroma'].forEach((name, unit) => {
     const texture = gl.createTexture();
     gl.activeTexture(gl.TEXTURE0 + unit);
@@ -557,7 +558,7 @@ const unpacker = (() => {
       planeCount = layout.length;
       [surface.width, surface.height] = [width, height];
       gl.viewport(0, 0, width, height);
-      gl.uniform2i(gl.getUniformLocation(program, 'size'), width, height);
+      gl.uniform2i(sizeLoc, width, height);
     }
     gl.uniform1i(planar, layout.length === 3);
     layout.forEach(({ offset, stride }, unit) => {
@@ -610,8 +611,13 @@ function videoPlayer(failed) {
   const decoder = new VideoDecoder({
     async output(frame) {
       const arrived = performance.now();
+      const entry = submitted.shift();
+      if (!entry) {
+        frame.close();
+        return;
+      }
       decoded++;
-      const { time, move } = submitted.shift();
+      const { time, move } = entry;
       decodeTime += arrived - time;
       // Variation in transit time, independent of the host's clock and capture cadence.
       const transit = arrived - frame.timestamp / 1000;
@@ -741,6 +747,10 @@ const products = Array.from({ length: FIELD_SIZE }, (_, a) => {
 const inverses = products.map(row => row.indexOf(1));
 const factor = (spare, shard) => inverses[shard ^ (FIELD_SIZE - 1 - spare)];
 function add(to, from, by) {
+  if (by === 1) {
+    for (let i = 0; i < to.length; i++) to[i] ^= from[i];
+    return;
+  }
   const table = products[by];
   for (let i = 0; i < to.length; i++) to[i] ^= table[from[i]];
 }
@@ -922,7 +932,10 @@ function datagramPath(port, fingerprint, token, take, failed) {
   let transport, writer, closed = false, timer = 0;
   (async () => {
     try {
-      const pinned = { serverCertificateHashes: [{ algorithm: 'sha-256', value: bytes(fingerprint) }] };
+      const pinned = {
+        serverCertificateHashes: [{ algorithm: 'sha-256', value: bytes(fingerprint) }],
+        congestionControl: 'low-latency',
+      };
       transport = new WebTransport(`https://${location.hostname}:${port}/`, pinned);
       // Some failures settle only closed. Observe both promises from the start.
       const ready = await Promise.race([transport.ready.then(() => true), transport.closed.then(() => false)]);

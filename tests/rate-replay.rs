@@ -51,7 +51,7 @@ fn replay(udp: bool, rtt_ms: u64, video: u64, bottleneck: u64) {
             ceiling: CEILING,
             patience: PATIENCE,
         });
-        let rate::Verdict { kbps, padding, probing, surplus, held_back, climbing } = decision;
+        let rate::Verdict { kbps, padding, probing, surplus, held_back, climbing, .. } = decision;
         assert!((rate::LOWEST..=CEILING).contains(&kbps));
         assert!((0.0..=1.0).contains(&surplus));
         if bottleneck == LOW && ms == 5000 {
