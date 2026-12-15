@@ -62,9 +62,9 @@ Choose **Screen** before connecting. If prompted for a password, enter it and cl
 Changing screens during a session reconnects. If a saved screen is missing, the client reports the
 fallback and shows the first available screen.
 
-For **Size**, **Auto** adjusts video resolution without changing the desktop. **Host** keeps the
-selected screen's resolution. Both leave local displays on. **Client** requests a desktop sized to
-the browser window.
+For **Size**, **Auto** can lower video resolution during motion and restore detail as capacity
+returns. **Host** keeps the selected screen's resolution. Both leave local displays unchanged.
+**Client** requests a desktop sized to the browser window.
 
 On phones, **Auto** adapts up to 1920 pixels on the longer edge and **Compact** up to 1280,
 both limited by the phone display. Try **Compact** if motion looks blocky. Choose **Host**

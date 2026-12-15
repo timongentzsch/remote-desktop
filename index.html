@@ -594,7 +594,7 @@ function videoPlayer(failed) {
   const pending = [], interval = 1000 / settings.fps.value;
   const jitterFloor = interval / 3;
   let previous, jitter = 0, refresh;
-  let presenting = false, generation = 0, lastDraw = -Infinity;
+  let presenting = false, generation = 0, lastDraw = -Infinity, lastStamp = -Infinity;
   const dragging = () => drag.size || buttonHeld();
   const drop = () => pending.shift().frame.close();
   function discard() {
@@ -605,7 +605,7 @@ function videoPlayer(failed) {
     decoded = decodeTime = 0;
     previous = undefined;
     jitter = 0;
-    lastDraw = -Infinity;
+    lastDraw = lastStamp = -Infinity;
   }
   const decoder = new VideoDecoder({
     async output(frame) {
@@ -623,14 +623,25 @@ function videoPlayer(failed) {
       if (presenting) return;
       presenting = true;
       try {
-        // Wait only once per paint. A drag may start or end while we wait.
-        if (!stacked && !dragging() && arrived - lastDraw < 2 * interval) await new Promise(requestAnimationFrame);
+        // A slower source has already left a refresh free. Don't add another
+        // wait unless packets caught up or the sender is running at the cap.
+        const budget = interval + Math.max(jitterFloor, jitter);
+        const spaced = arrived - lastDraw >= interval && (frame.timestamp - lastStamp) / 1000 > budget;
+        if (!stacked && !dragging() && !spaced && arrived - lastDraw < 2 * interval) {
+          await new Promise(requestAnimationFrame);
+        }
         while (pending.length) {
           const active = dragging();
-          // When a drag catches up in a burst, present its newest complete position.
+          // After a stall the decoder may deliver widely spaced pictures together.
+          // Bound both the wait for paint and the time covered by the queue.
           lastDraw = performance.now();
-          if (pending.length > 1 && (active || lastDraw - pending[0].arrived > interval + Math.max(jitterFloor, jitter))) drop();
+          if (pending.length > 1) {
+            const [first, latest] = pending;
+            const span = (latest.frame.timestamp - first.frame.timestamp) / 1000;
+            if (active || Math.max(lastDraw - first.arrived, span) > budget) drop();
+          }
           const next = pending.shift(), current = generation;
+          lastStamp = next.frame.timestamp;
           if (stacked && unpacker) {
             const cost = await unpacker(next.frame, (...args) => current === generation && draw(next.move, ...args));
             if (current === generation && decoded) decodeTime += cost;

@@ -88,7 +88,7 @@ finishDrag();
 assert.equal(timer, undefined);
 
 // Press and release while a paint is pending. Each refresh gets one new position.
-for (const fps of [60, 120]) {
+for (const fps of [15, 30, 60, 120]) {
   let paint, held = false, time = 0, closed = 0;
   const drawn = [];
   let unpack;
@@ -117,7 +117,7 @@ for (const fps of [60, 120]) {
   };
   player.feed(tag);
   tag[TAG_HEAD + 1] = 1;
-  const feed = id => { tag[6] = id; player.feed(tag); };
+  const feed = ms => { tag[5] = ms >> 8; tag[6] = ms; player.feed(tag); };
   feed(1);
   feed(2);
   held = true;
@@ -149,8 +149,25 @@ for (const fps of [60, 120]) {
   await new Promise(setImmediate);
   assert.equal(drawn.at(-1), 7);
   assert.equal(player.measure().decode, 0);
+  // A decoder burst spanning several refreshes skips the stale position.
+  const step = Math.round(1000 / fps), latest = 8 + 3 * step;
+  feed(8);
+  feed(latest);
+  await tick();
+  assert.equal(drawn.at(-1), latest);
+  // Consecutive frames at the target cadence still get one paint each.
+  feed(latest + step);
+  feed(latest + 2 * step);
+  await tick();
+  assert.equal(drawn.at(-1), latest + step);
+  await tick();
+  assert.equal(drawn.at(-1), latest + 2 * step);
+  // A slow source with room for a refresh can paint directly.
+  time += 2 * step - 1;
+  feed(latest + 4 * step);
+  assert.equal(drawn.at(-1), latest + 4 * step);
   player.close();
-  assert.equal(closed, 7);
+  assert.equal(closed, 12);
 }
 
 let now = 0, closed = 0, connected;
@@ -196,4 +213,4 @@ assert.ok(connected && connected !== first);
 assert.equal(starts.at(-1), now + .07);
 sound.close();
 assert.equal(connected, null);
-console.log('Passed video sizing, drag synchronization, bounded fallback, 60/120 Hz pacing, audio recovery, queue and buffer checks.');
+console.log('Passed video sizing, drag synchronization, bounded fallback, pacing at all frame rates, audio recovery, queue and buffer checks.');

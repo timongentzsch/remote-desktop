@@ -496,9 +496,13 @@ impl Stream {
             self.adapt_size(now, &sample, took, true);
             return;
         }
-        // A successful probe can finish just after a window boundary. Keep the
-        // motion sample until the resulting budget is known.
-        if self.weighed.frames < window || (climbing && self.settings.auto_size && self.settings.height.is_some()) {
+        // At a reduced size, one second of sustained motion is enough to
+        // reassess detail even when the source runs below the viewer's cap.
+        // Keep the sample through a probe so we use its resulting budget.
+        let reduced = self.settings.auto_size && self.settings.height.is_some();
+        let sustained =
+            reduced && self.weighed.span >= Duration::from_secs(1) && self.weighed.cadence(self.settings.fps).is_some();
+        if (self.weighed.frames < window && !sustained) || (reduced && climbing) {
             return;
         }
         let weighed = std::mem::take(&mut self.weighed);
@@ -1045,6 +1049,26 @@ mod tests {
         }
         assert!(stream.needs_rate && !stream.reopen);
         assert_eq!(stream.motion_fps, if stream.encoder.unwrap().gpu { 60 } else { 30 });
+    }
+
+    #[test]
+    fn reduced_motion_recovers_after_one_active_second_and_a_completed_probe() {
+        for (gap, probing, restored) in [(34, false, true), (34, true, false), (100, false, false)] {
+            let settings = Settings { height: Some(540), ..auto_size_settings() };
+            let mut stream = Stream::new(settings, Arc::new(Shared::default()), Box::new(|_| true));
+            stream.screen = (1920, 1080);
+            stream.shared.climbing.store(probing, Ordering::Relaxed);
+            for _ in 0..30 {
+                assert!(!stream.reopen);
+                stream.weigh_effort(Some(Duration::from_millis(gap)), Duration::from_millis(1), false, false);
+            }
+            assert_eq!(stream.reopen, restored);
+            if probing {
+                stream.shared.climbing.store(false, Ordering::Relaxed);
+                stream.weigh_effort(Some(Duration::from_millis(gap)), Duration::ZERO, false, false);
+                assert_eq!(stream.settings.height, Some(720));
+            }
+        }
     }
 
     #[test]
