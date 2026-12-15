@@ -245,11 +245,11 @@ impl Controller {
 
     /// A proxy can drain the socket while the browser falls behind. Allow one round trip,
     /// one browser report and a bounded margin. TCP must drain queued bytes even after a cut.
-    pub fn tcp_room(&self, written: u64, received: Option<Mark>, patience: Duration) -> bool {
+    pub fn tcp_room(&self, now: Instant, written: u64, received: Option<Mark>, patience: Duration) -> bool {
         let (Some((at, bytes)), Some(rtt)) = (received, self.fastest.get()) else { return true };
         let rate = self.probe.as_ref().map_or(self.kbps, |probe| probe.kbps);
         let budget = bytes_per_second(rate) as f64 * (rtt + REPORT + patience.min(QUEUE_WARNING)).as_secs_f64();
-        at.elapsed() >= STALE || written.saturating_sub(bytes) <= budget as u64
+        now.saturating_duration_since(at) >= STALE || written.saturating_sub(bytes) <= budget as u64
     }
 
     /// Takes the connection's state and decides. The writer calls this after everything it sends and at least
@@ -388,11 +388,9 @@ impl Controller {
             }
         }
         // A shared link can keep delivering almost the entire stream while the queue grows.
-        // At low utilization require a larger deficit so a single frame cannot trigger a cut.
-        let contested = busy && building && arrived.is_some_and(|rate| rate < written);
-        let congested = collapse
-            || contested
-            || (queued(QUEUE_LIMIT) && arrived.is_some_and(|rate| rate < written * SHARE && rate < target));
+        // Below target, require a larger queue before acting on a small deficit.
+        let contested = ((busy && building) || queued(QUEUE_LIMIT)) && arrived.is_some_and(|rate| rate < written);
+        let congested = collapse || contested;
         // Train early on clean motion, or when a confirmed step towards a
         // previous rate still leaves most pictures short of bits.
         let coarse = self.window.coarse * 2 > self.window.frames;
@@ -660,7 +658,7 @@ mod tests {
         let now = Instant::now();
         let mut c = Controller::new(now, HIGHEST, 0);
         let written = bytes_per_second(START);
-        let room = |c: &Controller, report| c.tcp_room(written, report, PATIENCE);
+        let room = |c: &Controller, report| c.tcp_room(now, written, report, PATIENCE);
         assert!(room(&c, None));
         c.step(&reading(now));
         assert!(!room(&c, Some((now, 1))));
@@ -668,6 +666,7 @@ mod tests {
         assert!(room(&c, Some((now, written - allowed))));
         assert!(!room(&c, Some((now, written - allowed - 1))));
         assert!(room(&c, Some((now, written))));
+        assert!(!room(&c, Some((now - STALE + TICK, 1))));
         assert!(room(&c, Some((now - STALE, 1))));
         assert!(room(&c, Some((now, written + 1))));
     }
@@ -684,7 +683,7 @@ mod tests {
             ..reading(now)
         };
         c.step(&blocked(start, 0));
-        assert!(!c.tcp_room(140_000, Some((start, 0)), PATIENCE));
+        assert!(!c.tcp_room(start, 140_000, Some((start, 0)), PATIENCE));
         let delivered = 50_000;
         let result = c.step(&blocked(start + SHORTEST_WINDOW, delivered));
         assert_eq!(result.kbps, (SHARE * kbps(delivered, SHORTEST_WINDOW)) as u32);
@@ -969,6 +968,8 @@ mod tests {
             (growing, 100_000, 100_000, false),
             (growing, 100_000, 95_000, true),
             (growing, 20_000, 19_000, false),
+            (ROUND_TRIP + QUEUE_LIMIT + TICK, 20_000, 19_000, true),
+            (ROUND_TRIP + QUEUE_LIMIT + TICK, 20_000, 20_000, false),
             (ROUND_TRIP * 6, 100_000, 20_000, true),
         ] {
             let mut c = measured(now);

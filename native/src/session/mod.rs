@@ -465,7 +465,7 @@ fn send(
         let patient = Duration::from_millis(shared.patience.load(Ordering::Relaxed).into());
         let room = match &mut udp {
             Some(udp) => udp.has_room(Instant::now(), kbps, patient),
-            None => controller.tcp_room(written, report, patient),
+            None => controller.tcp_room(Instant::now(), written, report, patient),
         };
         let available = if room {
             Room::All

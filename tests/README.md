@@ -10,6 +10,23 @@ browser's reassembly code. This test runs offline without a desktop. It covers m
 and reordered packets, transport resets, both WebTransport datagram APIs and the deadline
 for requesting a fresh frame. It also checks that a delayed packet can close a reported gap.
 
+### Comparing rate decisions
+
+Use the same replay driver for both revisions. Each invocation compares two independent runs
+byte for byte. The CSV records every 20 ms decision for 24 fixed UDP and TCP traces with
+different round trips, bottlenecks, loss and delayed feedback.
+
+```sh
+git show HEAD^:native/src/rate.rs > /tmp/previous-rate.rs
+sh rate-replay.sh /tmp/previous-rate.rs > /tmp/previous.csv
+sh rate-replay.sh > /tmp/current.csv
+diff -u /tmp/previous.csv /tmp/current.csv
+```
+
+Replay holds the observations fixed even when a different decision would change the next
+frame. Use the live tests below to measure picture quality, latency and recovery. Repeat each
+seed in both orders and report the spread. A fixed seed cannot control hardware or browser timing.
+
 On a disposable Windows or macOS desktop, set `RD_TEST_CAPTURE=1` and run
 `cargo test --release desktop_frame_echoes_input` from `native/`. This captures and encodes
 a desktop frame in memory and checks its movement tag. It runs automatically on GitHub-hosted
