@@ -327,6 +327,11 @@ impl Stream {
     /// How long the capture may wait for the screen to change before it calls `refine` and looks at `wanted`
     /// again: a still screen sends nothing, so not long, and no longer than until the next refinement is due.
     pub fn patience(&self) -> Duration {
+        // X11 and Windows poll again after delivering a frame. A completed
+        // snapshot has no next frame to wait for.
+        if self.ended.is_some() {
+            return Duration::ZERO;
+        }
         let refinement = if self.refinements_left > 0 {
             self.refinement_interval().saturating_sub(self.encoded.elapsed())
         } else {

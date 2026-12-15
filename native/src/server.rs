@@ -24,8 +24,9 @@ const MANIFEST: &[u8] = include_bytes!("../../manifest.json");
 /// tab and an installed app say which machine they are.
 const APP: &str = "Remote Desktop";
 /// The client, compiled into the binary: path, content type, body.
-const PAGES: [(&str, &str, &[u8]); 6] = [
+const PAGES: [(&str, &str, &[u8]); 7] = [
     ("/", "text/html", include_bytes!("../../index.html")),
+    ("/live-mcp.mjs", "application/octet-stream", include_bytes!("../../tools/live-mcp.mjs")),
     (MANIFEST_PATH, "application/manifest+json", MANIFEST),
     ("/icon.svg", "image/svg+xml", include_bytes!("../../icon.svg")),
     // What a phone's home screen shows, which takes no SVG.
@@ -250,6 +251,26 @@ fn accept(listener: &TcpListener, host: &Arc<Host>) -> ! {
     unreachable!("the listener never stops accepting")
 }
 
+fn read_head(mut connection: &Connection) -> io::Result<String> {
+    let (mut head, began) = (Vec::new(), Instant::now());
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        connection.read_exact(&mut byte)?;
+        head.push(byte[0]);
+        if head.len() > LONGEST_HEAD || began.elapsed() > LOGIN_PATIENCE {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+    String::from_utf8(head).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+fn header<'a>(request: &'a str, wanted: &str) -> Option<&'a str> {
+    request.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim().eq_ignore_ascii_case(wanted).then(|| value.trim())
+    })
+}
+
 fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
     let peer = socket.peer_addr().ok().map(|peer| peer.ip().to_canonical());
     let from_here = peer.is_some_and(|peer| peer.is_loopback());
@@ -257,24 +278,14 @@ fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
     let owner = || peer.filter(|ip| host.tailnet_only && !ip.is_loopback()).and_then(tailnet::owner_device);
     let configuration = host.tls.lock().unwrap().clone();
     let connection = Arc::new(Connection::accept(&configuration, socket, LOGIN_PATIENCE)?);
-    let (mut head, began) = (Vec::new(), Instant::now());
-    while !head.ends_with(b"\r\n\r\n") {
-        let mut byte = [0];
-        (&*connection).read_exact(&mut byte)?;
-        head.push(byte[0]);
-        if head.len() > LONGEST_HEAD || began.elapsed() > LOGIN_PATIENCE {
-            return Ok(());
+    // Keep the TLS socket between agent calls, never the authorization.
+    let mut request = read_head(&connection)?;
+    let path = loop {
+        let path = request.split(' ').nth(1).unwrap_or("");
+        if !matches!(path, session::mcp::PATH | session::mcp::LIVE) {
+            break path;
         }
-    }
-    let request = String::from_utf8_lossy(&head);
-    let path = request.split(' ').nth(1).unwrap_or("");
-    let header = |wanted: &str| {
-        request.lines().find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case(wanted).then(|| value.trim())
-        })
-    };
-    if matches!(path, session::mcp::PATH | session::mcp::LIVE) {
+        let header = |name| header(&request, name);
         // Agents are native HTTP clients. Reject requests from browser pages, including cross-site POSTs.
         if header("origin").is_some() {
             return connection.write(&empty_response("403 Forbidden"));
@@ -291,10 +302,14 @@ fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
         {
             return connection.write(&empty_response("415 Unsupported Media Type"));
         }
-        let Some(length) = header("content-length")
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|n| *n <= session::mcp::MAX_REQUEST && header("transfer-encoding").is_none())
-        else {
+        // A persistent connection must have one unambiguous body boundary.
+        let mut lengths = request.lines().filter_map(|line| {
+            let (name, n) = line.split_once(':')?;
+            name.trim().eq_ignore_ascii_case("content-length").then(|| n.trim())
+        });
+        let Some(length) = lengths.next().and_then(|s| s.parse::<usize>().ok()).filter(|n| {
+            *n <= session::mcp::MAX_REQUEST && lengths.next().is_none() && header("transfer-encoding").is_none()
+        }) else {
             return connection.write(&empty_response("400 Bad Request"));
         };
         let mut body = vec![0; length];
@@ -305,12 +320,17 @@ fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
             }
             return access.stream(host, &connection);
         }
-        let response = match session::mcp::reply(host, &access, &body) {
-            Some(message) => ok("application/json", "no-store", &message),
-            None => empty_response("202 Accepted"),
-        };
-        return connection.write(&response);
-    }
+        let keep = request.lines().next().is_some_and(|s| s.ends_with(" HTTP/1.1"))
+            && header("connection").is_none_or(|s| s.eq_ignore_ascii_case("keep-alive"));
+        let message = session::mcp::reply(host, &access, &body);
+        let status = if message.is_some() { "200 OK" } else { "202 Accepted" };
+        connection.write(&response(status, "application/json", "no-store", &message.unwrap_or_default(), keep))?;
+        if !keep {
+            return Ok(());
+        }
+        request = read_head(&connection)?;
+    };
+    let header = |name| header(&request, name);
     if let (true, Some(key)) = (path == "/ws", header("sec-websocket-key")) {
         // Browsers let any page open a WebSocket to any server and say in Origin which page is asking. Only
         // this server's own page may: another site must not reach the desktop through a visitor's browser.
@@ -370,8 +390,13 @@ fn status(host: &Host) -> serde_json::Value {
 }
 
 fn ok(content_type: &str, keeping: &str, body: &[u8]) -> Vec<u8> {
+    response("200 OK", content_type, keeping, body, false)
+}
+
+fn response(status: &str, content_type: &str, keeping: &str, body: &[u8], keep_alive: bool) -> Vec<u8> {
+    let connection = if keep_alive { "keep-alive" } else { "close" };
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: {keeping}\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: {keeping}\r\nX-Frame-Options: DENY\r\nConnection: {connection}\r\n\r\n",
         body.len()
     );
     [head.as_bytes(), body].concat()

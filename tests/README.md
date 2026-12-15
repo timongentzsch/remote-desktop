@@ -89,9 +89,25 @@ selection before connecting and fallback when the requested name is missing.
 On an idle, owner-accessible Tailscale host, `node mcp-check.mjs https://HOST/` temporarily enables
 view-only MCP for this device. It verifies the generated commands, access checks, screenshot and
 revocation. The test requests the last screen and keeps the image in memory. It sends no desktop input.
-On a disposable desktop only, append `--control` to enable video and move the pointer. This checks
-action validation, changed frames, one screenshot per sequence, exclusive video access, concurrent
-requests and revocation during a wait.
+On a disposable desktop only, append `--control` to exercise pointer input, held keys, crops,
+sequences, exclusive video, Esc and takeover by another viewer. The test also checks connection
+reuse and denial after revocation.
+
+For the [watch adapter](../docs/local-computer-use.md#local-watch-tool), use a disposable X11
+desktop at 3456 × 2234 with the Tk fixture below. Use a host certificate trusted by Node and
+have FFmpeg on PATH. Run `node live-mcp-check.mjs https://HOST/` on the test client. The script
+checks the embedded download, ignores pointer-only motion, observes the delayed change and
+interrupts a held chord. It opens a control grant and sends clicks, a drag and a scroll.
+
+```python
+import tkinter as tk
+
+root = tk.Tk()
+root.attributes("-fullscreen", True)
+root.configure(bg="#263443")
+root.bind("<Button-5>", lambda _: root.after(120, lambda: root.configure(bg="#eef7ff")))
+root.mainloop()
+```
 
 On a disposable host with a still desktop, run `node pointer-check.mjs https://HOST/ auto host 1`.
 Repeat with `no` (Local) and `yes` (Streamed). The script checks the mode and first click, and reports

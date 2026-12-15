@@ -256,6 +256,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
             // Keep the sequence check and injection together across the TCP and UDP receivers.
             let screens = host.screens.current.lock().unwrap();
             if last.fetch_max(count, Ordering::Relaxed) < count {
+                mcp::take_over(&host);
                 let shown = screen::choose(&screens, selected.as_deref());
                 let (x, y) = shown.map_or((x, y), |screen| screen::place(screen, &screens, x, y));
                 host.input.move_to(x, y);
@@ -306,6 +307,9 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
         }
         let Ok(Value::Array(parts)) = serde_json::from_slice(&message) else { continue };
         let number = |index: usize| parts.get(index).and_then(Value::as_i64).unwrap_or(0);
+        if matches!(parts.first().and_then(Value::as_str), Some("key" | "text" | "scroll")) {
+            mcp::take_over(host);
+        }
         match parts.first().and_then(Value::as_str) {
             Some("key") => {
                 let (code, down) = (number(1) as u16, number(2) != 0);

@@ -106,18 +106,19 @@ Tailscale user. MCP is unavailable on the login screen, on tagged clients and wi
 1. Select a **Screen**, then expand **Connect a coding agent (MCP)**. If the screen picker is
    hidden, set **Size** to **Auto** or **Host**.
 2. Pick **View only** or **View and control** and click **Enable MCP**. Keep the tab open.
-3. Copy the Claude Code, Codex or OpenCode command and run it once in a terminal. It adds the host to
-   your user configuration. Other clients can use the Streamable HTTP URL. Restart or reconnect the agent.
+3. Run the generated Claude Code, Codex or OpenCode command once, then reconnect the agent.
+   Other clients can use the Streamable HTTP URL.
 
-Start with `screenshot`. Pass its frame token as `after` to wait for a change without receiving duplicate
-images. Control adds pointer, scroll, drag, keyboard and text tools. `sequence` sends up to eight actions
-and returns one new screenshot. Compatible clients can also request [live video](docs/local-computer-use.md#live-video)
-if you explicitly enable it. See the [agent skill](.agents/skills/remote-desktop/SKILL.md).
+Start with `screenshot`. Request a `region` for fine detail or pass a frame token as `after` to skip
+duplicate images. Control adds mouse and keyboard input. `sequence` groups up to eight actions with one
+final observation. The optional [watch tool](docs/local-computer-use.md#live-video) uses local video
+analysis to wait for large changes. See the [agent skill](.agents/skills/remote-desktop/SKILL.md).
 
 **Any app on the enabled device can use this access.** Clients and model providers may retain screen content.
-Keyboard input affects the focused application anywhere on the desktop. Click **Stop MCP** to revoke
-access. Closing the tab also stops access once the host detects the disconnect. Enable it again for
-the next session. The saved command contains no password.
+Keyboard input affects the focused application anywhere on the desktop. Click **Stop MCP** or press
+**Esc** in the granting tab to revoke access. Input from another connected browser stops a control
+grant. Physical input at the host does not. Closing the tab stops access once the host detects the
+disconnect. The saved command contains no password.
 
 ## Picture and responsiveness
 

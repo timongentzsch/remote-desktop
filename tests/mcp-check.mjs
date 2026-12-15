@@ -1,7 +1,7 @@
 // Default is view only. Use --control only with a disposable desktop. No screenshot is saved.
 import assert from 'node:assert/strict';
 import { isIP } from 'node:net';
-import { request } from 'node:https';
+import { Agent, request } from 'node:https';
 import { sleep, withPage } from './browser.mjs';
 
 const address = new URL(process.argv[2]);
@@ -46,11 +46,23 @@ await withPage(address.href, async ({ evaluate, wait }) => {
   for (const [client, expected] of Object.entries({
     claude: 'claude mcp add --scope user --transport http ' + name + ' ' + mcp,
     codex: 'codex mcp add ' + name + ' --url ' + mcp,
-    opencode: 'opencode mcp add ' + name + ' --global --url ' + mcp,
+    opencode: 'opencode mcp add ' + name + ' --url ' + mcp,
     url: mcp.href,
   })) {
     assert.equal(await evaluate(`$('agent-client').value='${client}'; agentSetup(); $('agent-command').textContent`), expected);
   }
+  const local = `-- node "$HOME/Downloads/live-mcp.mjs" ${mcp}`;
+  await evaluate("liveVideo.click(); $('agent-watch').click(); true");
+  for (const [client, expected] of Object.entries({
+    claude: `claude mcp add --scope user --transport stdio ${name} ${local}`,
+    codex: `codex mcp add ${name} ${local}`,
+    opencode: `opencode mcp add ${name} ${local}`,
+  })) {
+    assert.equal(await evaluate(`$('agent-client').value='${client}'; agentSetup(); $('agent-command').textContent`), expected);
+    assert(await evaluate("!$('agent-adapter').hidden && !$('agent-download').hidden"));
+  }
+  await evaluate("$('agent-watch').click(); liveVideo.click(); true");
+  assert(await evaluate("$('agent-adapter').hidden"));
   await evaluate("settings.screen.selectedIndex=settings.screen.length-1; showDisplay(); toggle.click(); true");
   await wait("grant && $('agent-note').textContent.includes('Keep this tab')");
   assert.equal(await post('ping', {}, {headers:{Origin:'https://example.org'}}), 403);
@@ -70,9 +82,19 @@ await withPage(address.href, async ({ evaluate, wait }) => {
   assert.equal(image.mimeType, 'image/jpeg');
   assert.equal(Buffer.from(image.data,'base64').readUInt16BE(), 0xffd8);
   console.log(info.text);
+  const pool = new Agent({keepAlive:true, maxSockets:1});
+  const ping = () => post('ping', {}, {agent:pool});
+  assert.deepEqual(await ping(), {});
+  const socket = () => Object.values(pool.freeSockets).flat()[0];
+  const first = socket();
+  assert(first);
+  assert.deepEqual(await ping(), {});
+  assert.equal(socket(), first);
   if (process.argv[3] && process.argv[3] !== '--control') assert.equal(info.text.split(' pixels')[0].replace(' x ','x'), process.argv[3]);
   await evaluate('toggle.click();true');
   await wait('!grant');
+  assert.equal(await ping(), 403);
+  pool.destroy();
   assert.equal(await post('tools/list'), 403);
   console.log('Setup, view-only permissions, screenshot and revocation passed');
   if (!process.argv.includes('--control')) return;
@@ -100,16 +122,27 @@ await withPage(address.href, async ({ evaluate, wait }) => {
   const schema = tools.find(t => t.name === 'sequence').inputSchema.properties.actions;
   assert.deepEqual(schema.items.oneOf.map(s => s.properties.type.const), tools.slice(1,-1).map(t => t.name));
   assert.match((await batch([move])).content[0].text, /screenshot before/);
+  const region = {x:0, y:0, width:60, height:48};
+  assert((await call('screenshot',{region})).isError);
   const initial = await call('screenshot');
   assert(!initial.isError);
   assert.equal(header.subarray(0,3).toString(), 'FLV');
   const before = bytes;
   const after = initial.content[2].text.split(' ')[1];
   assert.match(after, /^[0-9a-f]{16}$/);
+  const crop = await call('screenshot',{region});
+  assert.match(crop.content[0].text, /detail of full-screen region/);
+  assert(crop.content[1].data.length < initial.content[1].data.length);
+  assert((await call('screenshot',{region:{...region,x:1280}})).isError);
+  assert((await call('sequence',{actions:[move],after:'bad'})).isError);
+  assert((await call('sequence',{actions:[move],extra:true})).isError);
+  const next = await call('sequence',{actions:[{type:'wait',ms:1}],after});
+  assert.equal(next.content[0].text,'1 step completed.');
+  assert(next.content[1].text === 'Screen unchanged.' || next.content[2]?.type === 'image');
   assert((await call('screenshot',{after:'invalid'})).isError);
   const bad = await batch([move, {type:'press', keys:'bad-key'}]);
   assert(bad.isError && bad.content[0].text.includes('No input sent'));
-  const result = await batch([move,{type:'wait',ms:80}]);
+  const result = await call('sequence',{actions:[move,{type:'wait',ms:80}],after});
   assert(!result.isError);
   assert.match(result.content[0].text, /2 steps completed/);
   assert.equal(result.content[1].text, initial.content[0].text);
@@ -117,10 +150,10 @@ await withPage(address.href, async ({ evaluate, wait }) => {
   assert.equal(result.content.filter(c => c.type === 'image').length, 1);
   assert(bytes > before && !feed.destroyed);
   assert((await call('screenshot',{after})).content.some(c => c.type === 'image'));
-  const pending = batch([{type:'wait',ms:1000},move]);
+  const pending = batch([{type:'press',keys:'Shift',ms:1000},move]);
   await sleep(120);
   assert.match((await call('screenshot')).content[0].text, /Another tool/);
-  await evaluate('toggle.click();true');
+  await evaluate("dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))");
   await wait('!grant');
   const stopped = await pending;
   assert(stopped.isError && stopped.content[0].text.includes('MCP access stopped'));
@@ -128,5 +161,18 @@ await withPage(address.href, async ({ evaluate, wait }) => {
   assert(feed.destroyed && await evaluate('!liveVideo.checked'));
   assert.equal((await video()).statusCode, 403);
   assert.equal(await post('ping'), 403);
+  await evaluate("toggle.click();true");
+  await wait("grant && $('agent-note').textContent.includes('Keep this tab')");
+  assert(!(await call('screenshot')).isError);
+  // A separate logged-in viewer takes control while the agent is holding keys.
+  await evaluate(`window.human=openSocket();human.onopen=()=>human.send(JSON.stringify({sound:false}));true`);
+  await wait("human.readyState === WebSocket.OPEN");
+  const holding=batch([{type:'press',keys:'Shift',ms:1000},move]);
+  await sleep(120);
+  await evaluate("human.send(JSON.stringify(['move',4000,4000,1]));true");
+  await wait('!grant');
+  assert.match((await holding).content[0].text, /interrupted/);
+  await evaluate("human.close();true");
+  assert.equal(await post('ping'),403);
   console.log('Control, full validation, serialized input, one final image and interruption passed');
 });

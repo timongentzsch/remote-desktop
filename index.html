@@ -72,6 +72,8 @@
   #agent select { padding: 6px 0; margin: 0; text-decoration: underline; }
   #agent button { border: 1px solid var(--text); background: var(--ground); height: var(--control); }
   #agent code { font: inherit; overflow-wrap: anywhere; user-select: all; }
+  #agent-download { display:block; margin-top: 8px; }
+  #agent-download a { color:var(--text); }
   #agent button:disabled { opacity: .5; cursor: default; }
   #agent-note { overflow-wrap: anywhere; }
   #agent.active #agent-toggle { color: var(--warn); border-color: currentColor; }
@@ -285,6 +287,11 @@
         <span class="says">All apps on this Tailscale device get access. Screen content can go to your AI provider. Control applies to the entire desktop.</span>
         <button type="button" id="agent-toggle">Enable MCP</button>
         <span class="says" id="agent-note" role="status"></span>
+        <div id="agent-adapter" hidden>
+          <label class="option"><input id="agent-watch" type="checkbox" autocomplete="off">Add the local watch tool</label>
+          <span class="says" id="agent-download" hidden>Save <a href="/live-mcp.mjs" download>live-mcp.mjs</a> in Downloads.
+            Requires Node.js 22+ and FFmpeg on the agent device. Review the script before running it.</span>
+        </div>
         <span class="says" id="agent-hint"></span>
         <code id="agent-command"></code>
         <button type="button" id="agent-copy">Copy command</button>
@@ -2107,16 +2114,22 @@ const endpoint = document.documentElement.dataset.mcp;
 let grant;
 function agentSetup() {
   const client = $('agent-client').value;
+  const adapter = liveVideo.checked && client !== 'url';
+  $('agent-adapter').hidden = !adapter;
+  const watch = adapter && $('agent-watch').checked;
+  $('agent-download').hidden = !watch;
   const host = location.hostname;
   const name = 'desktop-' + (/^[0-9.]+$/.test(host) ? host.replaceAll('.', '-') : host.split('.')[0]);
   const url = location.origin + endpoint;
+  const local = `-- node "$HOME/Downloads/live-mcp.mjs" ${url}`;
+  const server = watch ? local : `--url ${url}`;
   $('agent-command').textContent = {
-    claude: `claude mcp add --scope user --transport http ${name} ${url}`,
-    codex: `codex mcp add ${name} --url ${url}`,
-    opencode: `opencode mcp add ${name} --global --url ${url}`,
+    claude: `claude mcp add --scope user --transport ${watch ? 'stdio' : 'http'} ${name} ${watch ? local : url}`,
+    codex: `codex mcp add ${name} ${server}`,
+    opencode: `opencode mcp add ${name} ${server}`,
     url,
   }[client];
-  $('agent-hint').textContent = client === 'url' ? 'Use this Streamable HTTP URL' : 'Run once in a terminal to update your user config';
+  $('agent-hint').textContent = client === 'url' ? 'Use this Streamable HTTP URL' : 'Run once in a terminal, then reconnect your agent';
   $('agent-copy').textContent = client === 'url' ? 'Copy URL' : 'Copy command';
 }
 function agentState(note) {
@@ -2135,7 +2148,7 @@ function stopAgent() {
 if (endpoint && /^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(location.origin)) {
   agent.hidden = false;
   agentSetup();
-  $('agent-client').onchange = agentSetup;
+  $('agent-client').onchange = liveVideo.onchange = $('agent-watch').onchange = agentSetup;
   $('agent-copy').onclick = async () => {
     try {
       await navigator.clipboard.writeText($('agent-command').textContent);
@@ -2158,17 +2171,25 @@ if (endpoint && /^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(location.origin)) {
       if (event.data === 'pong') return;
       const [kind, message] = JSON.parse(event.data);
       if (kind !== 'mcp') { reason = message; return; }
-      agentState(message + ' · ' + mode.selectedOptions[0].text + '. Keep this tab open. Add once on this device, then restart your agent.');
+      agentState(message + ' · ' + mode.selectedOptions[0].text + '. Keep this tab open. Press Esc here to stop.' +
+        (mode.value === 'control' ? ' Input from a remote viewer stops control.' : ''));
       heartbeat = setInterval(() => { if (ws.readyState === WebSocket.OPEN) ws.send('ping'); }, AGENT_PING);
     };
     ws.onclose = () => {
       clearInterval(heartbeat);
       grant = null;
-      liveVideo.checked = false;
+      liveVideo.checked = $('agent-watch').checked = false;
+      agentSetup();
       agentState(reason || 'MCP stopped.');
     };
   };
   addEventListener('pagehide', stopAgent);
+  addEventListener('keydown', event => {
+    if (grant && event.key === 'Escape') {
+      event.preventDefault();
+      stopAgent();
+    }
+  });
 }
 
 // Screen enumeration uses the same authentication as streaming, without waking or resizing the host.
