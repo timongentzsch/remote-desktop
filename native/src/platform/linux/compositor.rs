@@ -229,7 +229,7 @@ where
     };
     match number {
         Some(number) => Ok(globals.registry().bind(number, 1, queue, ())),
-        None if stream.shared.snapshot.is_some() => Err(crate::stream::snapshot::CHANGED.into()),
+        None if stream.shared.granted_screen.is_some() => Err(crate::stream::snapshot::CHANGED.into()),
         None => bind(globals, queue),
     }
 }

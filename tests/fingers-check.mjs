@@ -2,8 +2,23 @@
 // the trackpad, and what the page makes of it. The host is sent nothing of it: what the page would send is kept
 // and looked at, so any host will do, and a password-less one is logged in to as it is.
 //     node fingers-check.mjs https://HOST/
+import assert from 'node:assert/strict';
 import { sleep, withPhone } from './browser.mjs';
-await withPhone(process.argv[2], async ({ command, connect, evaluate }) => {
+await withPhone(process.argv[2], async ({ command, connect, evaluate, reload }) => {
+  const expectSize = async (selected, size, display) =>
+    assert.deepEqual(await evaluate('({ selected: settings.size.value, ...videoSize() })'), { selected, size, display });
+  await expectSize('auto', 'auto', 1920);
+  assert.deepEqual(await evaluate('[...settings.size.options].map(o => o.value)'), ['auto', 'compact', 'host']);
+  // A saved sound preference from the old hidden Host control must not disable adaptation.
+  await evaluate('localStorage.settings = JSON.stringify({ size: "host", sound: "off" })');
+  await reload();
+  await expectSize('auto', 'auto', 1920);
+  assert.equal(await evaluate('settings.sound.value'), 'off');
+  for (const [size, sent, limit] of [['compact', 'auto', 1280], ['host', 'host', 2532], ['auto', 'auto', 1920]]) {
+    await evaluate(`settings.size.value = '${size}'; settings.size.dispatchEvent(new Event('change', {bubbles:true}))`);
+    await reload();
+    await expectSize(size, sent, limit);
+  }
   await connect("window.WebTransport = undefined; settings.cursor.value='no'");
   await sleep(4000);
   await evaluate(`window.sent = []; socket.send = data => {
@@ -176,6 +191,8 @@ await withPhone(process.argv[2], async ({ command, connect, evaluate }) => {
       return { id: moves & MASK24, position: aim };
     };
     const first = step(), lost = step(), last = step();
+    // Keep the pointer on the last picture even if the first echo takes longer than a still-screen timeout.
+    await new Promise(resolve => setTimeout(resolve, dragWait + 30));
     const waiting = error(CENTRE);
     followDrag(first.id);
     await new Promise(resolve => setTimeout(resolve, DRAG_WAIT + 30));

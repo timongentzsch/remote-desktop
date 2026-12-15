@@ -39,8 +39,12 @@ unsafe extern "C" {
 /// The quality targets, on H.264's scale of quantisers (lower is better): for a picture that moves, and for one
 /// that stands still and is refined (see stream/mod.rs). A still picture is looked at closely and costs nothing
 /// once it is sharp, so it is made sharper than moving ones, which would cost that much on every frame.
-pub const MOVING_QUALITY: u32 = 20;
+const MOVING_QUALITY: c_int = 20;
 pub const STILL_QUALITY: u32 = 12;
+pub const VAAPI: &str = "vaapi";
+
+// Leave room for bursts on x264 and VA-API H.264 to avoid unnecessary resolution cuts.
+const X264_VAAPI_QUALITY: c_int = 22;
 
 /// For how many milliseconds of the bitrate cap one frame may take what it allows, at most. A frame that takes
 /// more of the link's time than the client has patience for holds up those behind it, so the stream allows a
@@ -78,7 +82,7 @@ impl Setup {
             height: height as c_int,
             fps: fps as c_int,
             kbps: kbps as c_int,
-            quality: MOVING_QUALITY as c_int,
+            quality: MOVING_QUALITY,
             effort: effort as c_int,
             hevc: 0,
             buffer: LONGEST_BUFFER as c_int,
@@ -199,7 +203,7 @@ pub fn probe() -> bool {
 
 /// The GPU's encoder: through VA-API for a client that decodes HEVC, then NVIDIA's, which encodes HEVC for such a
 /// client itself, then H.264 through VA-API. Null where none can be used.
-fn gpu_open(setup: &Setup) -> *mut Raw {
+fn gpu_open(setup: &mut Setup) -> *mut Raw {
     let mut raw: *mut Raw = ptr::null_mut();
     #[cfg(target_os = "linux")]
     if setup.hevc != 0 {
@@ -210,6 +214,7 @@ fn gpu_open(setup: &Setup) -> *mut Raw {
     }
     #[cfg(target_os = "linux")]
     if raw.is_null() {
+        setup.quality = X264_VAAPI_QUALITY;
         raw = unsafe { vaapi_open(setup, Codec::H264) };
     }
     raw
@@ -226,6 +231,7 @@ pub struct Encoder {
     pub gpu: bool,
     pub name: &'static str,
     pub codec: Codec,
+    pub moving_quality: u32,
 }
 
 impl Encoder {
@@ -236,7 +242,12 @@ impl Encoder {
 
     fn open_on(gpu: bool, mut setup: Setup) -> Option<Self> {
         setup.buffer = buffer_ms(gpu, setup.buffer as u32) as c_int;
-        let raw = if gpu { gpu_open(&setup) } else { unsafe { software_open(&setup) } };
+        let raw = if gpu {
+            gpu_open(&mut setup)
+        } else {
+            setup.quality = X264_VAAPI_QUALITY;
+            unsafe { software_open(&setup) }
+        };
         // Built only on success: dropping an `Encoder` closes the pointer it holds.
         if raw.is_null() {
             return None;
@@ -249,7 +260,8 @@ impl Encoder {
         let name = unsafe { CStr::from_ptr(ops.name) }.to_str().unwrap_or("?");
         let codec = if codec == Codec::Hevc as c_int { Codec::Hevc } else { Codec::H264 };
         let (width, height) = (setup.width as usize, setup.height as usize);
-        Some(Self { raw, picture: Some(Default::default()), ops, width, height, gpu, name, codec })
+        let moving_quality = setup.quality as u32;
+        Some(Self { raw, picture: Some(Default::default()), ops, width, height, gpu, name, codec, moving_quality })
     }
 
     /// Tightly packed Y, U and V, kept for refinements until the next capture.
@@ -355,7 +367,6 @@ mod tests {
     /// Held by a test while it uses the GPU's encoder, which only one can have at a time.
     static GPU: Mutex<()> = Mutex::new(());
 
-    const VAAPI: &str = "vaapi";
     const NVENC: &str = "nvenc";
     fn setup() -> Setup {
         Setup::new(640, 480, 60, 2000, 0)
@@ -391,13 +402,13 @@ mod tests {
     fn each_frame_is_encoded_immediately() {
         let _alone = GPU.lock();
         // The GPU's encoder has a minimum picture size well above x264's.
-        for mut encoder in encoders(256, 256, 1000) {
+        for (index, mut encoder) in encoders(256, 256, 1000).into_iter().enumerate() {
             assert!(encoder.encode(0, Want::Next, None).is_none(), "no picture yet");
             let configuration = encoder.configuration();
             assert_eq!(configuration[0], 1, "an avcC record");
-            // x264 uses the baseline profile at its least effort and the high one above.
-            let profiles: &[u8] = if encoder.gpu { &[100] } else { &[66, 100] };
-            assert!(profiles.contains(&configuration[1]), "the stream's profile");
+            // CABAC requires Main even at x264's lowest effort. All other encoders use High.
+            let profile = if index == 0 { 77 } else { 100 };
+            assert_eq!(configuration[1], profile, "the stream's profile");
             for (frame, expect_keyframe) in [(0, true), (1, false)] {
                 for plane in encoder.planes() {
                     plane.fill(100 + frame * 50);
@@ -407,7 +418,7 @@ mod tests {
                 assert!(length > 0 && 4 + length <= encoded.unit.len(), "NAL units carry their length in front");
                 assert_eq!(encoded.keyframe, expect_keyframe);
             }
-            assert!(encoder.set_rate(500, 60, MOVING_QUALITY, 50), "the bitrate cap can change mid-stream");
+            assert!(encoder.set_rate(500, 60, encoder.moving_quality, 50), "the bitrate cap can change mid-stream");
             assert!(
                 encoder.encode(2, Want::Next, None).is_some_and(|encoded| !encoded.keyframe),
                 "and the stream simply continues"

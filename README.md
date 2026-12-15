@@ -62,9 +62,14 @@ Choose **Screen** before connecting. If prompted for a password, enter it and cl
 Changing screens during a session reconnects. If a saved screen is missing, the client reports the
 fallback and shows the first available screen.
 
-For **Size**, **Auto** adjusts video resolution without changing the desktop. **Host** keeps the
-selected screen's resolution. Both leave local displays on. **Client** requests a desktop sized to
-the browser window. Phones use **Host** and zoom locally.
+For **Size**, **Auto** can lower video resolution during motion and restore detail as capacity
+returns. **Host** keeps the selected screen's resolution. Both leave local displays unchanged.
+**Client** requests a desktop sized to the browser window.
+
+On phones, **Auto** adapts up to 1920 pixels on the longer edge and **Compact** up to 1280,
+both limited by the phone display. Try **Compact** if motion looks blocky. Choose **Host**
+for finer detail when zooming in. It can require more bandwidth and decoding power.
+All three leave the host display unchanged.
 
 | Host | What Client sizing does |
 |---|---|
@@ -101,17 +106,19 @@ Tailscale user. MCP is unavailable on the login screen, on tagged clients and wi
 1. Select a **Screen**, then expand **Connect a coding agent (MCP)**. If the screen picker is
    hidden, set **Size** to **Auto** or **Host**.
 2. Pick **View only** or **View and control** and click **Enable MCP**. Keep the tab open.
-3. Copy the Claude Code, Codex or OpenCode command and run it once in a terminal. It adds the host to
-   your user configuration. Other clients can use the Streamable HTTP URL. Restart or reconnect the agent.
+3. Run the generated Claude Code, Codex or OpenCode command once, then reconnect the agent.
+   Other clients can use the Streamable HTTP URL.
 
-The host serves MCP over its existing HTTPS port. Each screenshot captures one frame of the selected
-screen. Control adds pointer, scroll, drag, keyboard and text tools. Ask the agent to take a screenshot
-first. Physical displays can stay visible.
+Start with `screenshot`. Request a `region` for fine detail or pass a frame token as `after` to skip
+duplicate images. Control adds mouse and keyboard input. `sequence` groups up to eight actions with one
+final observation. The optional [watch tool](docs/local-computer-use.md#live-video) uses local video
+analysis to wait for large changes. See the [agent skill](.agents/skills/remote-desktop/SKILL.md).
 
-**Any app on the enabled device can use this access.** Screenshots may reach the model provider.
-Keyboard input affects the focused application anywhere on the desktop. Click **Stop MCP** to revoke
-access. Closing the tab also stops access once the host detects the disconnect. Enable it again for
-the next session. The saved command contains no password.
+**Any app on the enabled device can use this access.** Clients and model providers may retain screen content.
+Keyboard input affects the focused application anywhere on the desktop. Click **Stop MCP** or press
+**Esc** in the granting tab to revoke access. Input from another connected browser stops a control
+grant. Physical input at the host does not. Closing the tab stops access once the host detects the
+disconnect. The saved command contains no password.
 
 ## Picture and responsiveness
 

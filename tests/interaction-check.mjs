@@ -5,6 +5,8 @@ import { cadence, percentiles, sleep, withPage } from './browser.mjs';
 const [address, seconds = '8'] = process.argv.slice(2);
 const duration = Number(seconds), idle = Number(process.env.IDLE_SECONDS ?? 0);
 const dragDelay = Number(process.env.DRAG_DELAY_MS ?? 0), udp = process.env.UDP === '1';
+const wheelStep = Number(process.env.WHEEL_STEP ?? 11);
+if (!Number.isSafeInteger(wheelStep) || wheelStep <= 0) throw Error('Expected a positive integer wheel step');
 if (!address || !Number.isFinite(duration) || duration <= 0 || !Number.isFinite(idle) || idle < 0)
   throw Error('Expected an HTTPS address and a positive gesture duration');
 if (!(dragDelay >= 0 && dragDelay < duration * 1000) || (dragDelay && !udp))
@@ -15,7 +17,7 @@ const result = await withPage(address, async ({ connect, evaluate, wait }) => {
     settings.size.value = 'auto'; settings.cursor.value = 'no'; settings.fps.value = '60'; settings.sound.value = 'off'`);
   await wait('connected() && canvas.width > 360');
   await sleep(1500);
-  return evaluate(`(${measure.toString()})(${duration}, ${idle}, ${dragDelay})`);
+  return evaluate(`(${measure.toString()})(${duration}, ${idle}, ${dragDelay}, ${wheelStep})`);
 });
 
 for (const phase of [result.scroll, result.drag]) {
@@ -25,13 +27,13 @@ for (const phase of [result.scroll, result.drag]) {
   delete phase.changes;
 }
 const [clickP50, clickP95] = percentiles(result.click, [.5, .95]);
-console.log(JSON.stringify({ ...result, clickP50, clickP95 }));
+console.log(JSON.stringify({ ...result, wheelStep, clickP50, clickP95 }));
 if (dragDelay && !result.picture.includes('UDP')) throw Error('Delayed drag needs a working UDP path');
 if (result.scroll.updates < 4 || result.drag.updates < 4 || result.click.some(delay => delay === null))
   throw Error('Fixture did not respond to the actions');
 
 // Runs inside the real browser client.
-async function measure(seconds, idleSeconds, dragDelay) {
+async function measure(seconds, idleSeconds, dragDelay, wheelStep) {
   const ws = socket, wait = ms => new Promise(done => setTimeout(done, ms));
   const move = (x,y) => moveTo(Math.round(x * POINTER_RANGE),Math.round(y * POINTER_RANGE));
   const reset = async () => { key(KEYS.Home,true); key(KEYS.Home,false); await wait(500); };
@@ -78,7 +80,7 @@ async function measure(seconds, idleSeconds, dragDelay) {
       observe();
       const end = start + seconds * 1000;
       for (let due=start; performance.now()<end; due+=1000/60) {
-        if (kind === 'scroll') send('scroll',0,-11);
+        if (kind === 'scroll') send('scroll',0,-wheelStep);
         else {
           const cycle = ((performance.now()-start) % 1600) / 1600;
           move(.18 + .51 * (1-Math.abs(2*cycle-1)), .115);

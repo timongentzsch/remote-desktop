@@ -17,7 +17,7 @@ pub use flv::resume;
 
 use crate::capture::{self, HEIGHTS, Output, Settings, Shape, Shared, Sink};
 use convert::Shrinker;
-use encode::{EFFORTS, Encoded, Encoder, LONGEST_BUFFER, MOVING_QUALITY, STILL_QUALITY, Setup, Want};
+use encode::{EFFORTS, Encoded, Encoder, LONGEST_BUFFER, STILL_QUALITY, Setup, Want};
 use flv::Packet;
 
 /// How many times a second a still picture is encoded again to bring it up to the quality target. Far fewer
@@ -126,8 +126,9 @@ impl Rest {
     }
 }
 
-/// Leave room for motion and the keyframe when increasing resolution.
-const GROWTH_SHARE: f64 = 0.8;
+/// Leave room for motion and a keyframe when growing. Tolerate the same
+/// margin before forcing a resize on a slower source.
+const RESIZE_SHARE: f64 = 0.8;
 /// A larger budget can shorten the cooldown for a size that proved too expensive.
 const RECOVERY_GAIN: f64 = 1.5;
 
@@ -174,7 +175,7 @@ impl Weighed {
         let ratio = next as f64 / height as f64;
         let growth = ratio * ratio.sqrt();
         let per_second = self.bytes as f64 * fps as f64 / self.frames as f64;
-        per_second * growth <= crate::rate::bytes_per_second(kbps) as f64 * GROWTH_SHARE
+        per_second * growth <= crate::rate::bytes_per_second(kbps) as f64 * RESIZE_SHARE
     }
 }
 
@@ -300,7 +301,7 @@ impl Stream {
     ) -> Result<Option<&'a crate::screen::Screen>, String> {
         let wanted = self.settings.screen.as_deref();
         let selected = crate::screen::choose(screens, wanted);
-        if self.shared.snapshot.is_some() && selected.map(|s| s.name.as_str()) != wanted {
+        if self.shared.granted_screen.as_ref().is_some_and(|screen| selected != Some(screen)) {
             return Err(snapshot::CHANGED.into());
         }
         Ok(selected)
@@ -327,6 +328,11 @@ impl Stream {
     /// How long the capture may wait for the screen to change before it calls `refine` and looks at `wanted`
     /// again: a still screen sends nothing, so not long, and no longer than until the next refinement is due.
     pub fn patience(&self) -> Duration {
+        // X11 and Windows poll again after delivering a frame. A completed
+        // snapshot has no next frame to wait for.
+        if self.ended.is_some() {
+            return Duration::ZERO;
+        }
         let refinement = if self.refinements_left > 0 {
             self.refinement_interval().saturating_sub(self.encoded.elapsed())
         } else {
@@ -339,7 +345,11 @@ impl Stream {
     /// green, red and a fourth byte that is ignored.
     pub fn picture(&mut self, pixels: &[u8], stride: usize, width: usize, height: usize, movement: u32) {
         if let Some(shot) = &self.shared.snapshot {
-            self.ended = Some(shot.save(pixels, stride, width, height, self.red_first));
+            if let Err(error) = shot.save(pixels, stride, width, height, self.red_first) {
+                self.ended = Some(Err(error));
+            } else if shot.picture.get().is_some() {
+                self.ended = Some(Ok(()));
+            }
             return;
         }
         let started = Instant::now();
@@ -373,11 +383,23 @@ impl Stream {
         if rate >= self.settings.kbps / 2 {
             return;
         }
-        // A cut to spare capacity need not disturb a light workload. A repair
-        // can cost a full keyframe even when the preceding motion was cheap.
-        if !self.repair_requested()
-            && (self.weighed.span.is_zero() || crate::rate::kbps(self.weighed.bytes, self.weighed.span) <= rate as f64)
+        let sample = &self.weighed;
+        let demand = if sample.span.is_zero() { 0.0 } else { crate::rate::kbps(sample.bytes, sample.span) };
+        // VA-API budgets each frame at the viewer's cap. For slower motion
+        // near the new budget, try the measured cadence before paying for a
+        // resize and a keyframe. A fast source restores the cap immediately.
+        let fps = sample.motion_fps(self.settings.fps);
+        if fps < self.settings.fps
+            && demand * RESIZE_SHARE <= rate as f64
+            && self.encoder.as_ref().is_some_and(|e| e.name == encode::VAAPI && e.codec == encode::Codec::H264)
+            && !self.shared.fresh.load(Ordering::Acquire)
+            && self.shared.confirmed.load(Ordering::Relaxed) != 0
         {
+            self.motion_fps = fps;
+            return;
+        }
+        // A repair can cost a full keyframe even when preceding motion was cheap.
+        if !self.repair_requested() && demand <= rate as f64 {
             return;
         }
         let from = self.settings.height.unwrap_or_else(|| self.fit_display(self.screen).1);
@@ -487,9 +509,13 @@ impl Stream {
             self.adapt_size(now, &sample, took, true);
             return;
         }
-        // A successful probe can finish just after a window boundary. Keep the
-        // motion sample until the resulting budget is known.
-        if self.weighed.frames < window || (climbing && self.settings.auto_size && self.settings.height.is_some()) {
+        // At a reduced size, one second of sustained motion is enough to
+        // reassess detail even when the source runs below the viewer's cap.
+        // Keep the sample through a probe so we use its resulting budget.
+        let reduced = self.settings.auto_size && self.settings.height.is_some();
+        let sustained =
+            reduced && self.weighed.span >= Duration::from_secs(1) && self.weighed.cadence(self.settings.fps).is_some();
+        if (self.weighed.frames < window && !sustained) || (reduced && climbing) {
             return;
         }
         let weighed = std::mem::take(&mut self.weighed);
@@ -678,7 +704,7 @@ impl Stream {
         let mut encoder = Encoder::open(setup).ok_or("could not open the encoder")?;
         self.opened += 1;
         self.motion_fps = fps;
-        self.tuning = (fps, MOVING_QUALITY, buffer);
+        self.tuning = (fps, encoder.moving_quality, buffer);
         let how = match (encoder.gpu, self.effort) {
             (true, _) => format!("as {} on the GPU with {}", encoder.codec.name(), encoder.name),
             (false, effort) => format!("with x264, effort {effort} of {}", EFFORTS - 1),
@@ -715,7 +741,7 @@ impl Stream {
         let (fps, quality, buffer) = match frame {
             Frame::New => {
                 let fps = self.motion_fps;
-                (fps, MOVING_QUALITY, moving_buffer(self.shared.patience.load(Ordering::Relaxed), fps))
+                (fps, encoder.moving_quality, moving_buffer(self.shared.patience.load(Ordering::Relaxed), fps))
             }
             Frame::Refined => (REFINE_FPS, STILL_QUALITY, LONGEST_BUFFER),
         };
@@ -895,6 +921,31 @@ mod tests {
     }
 
     #[test]
+    fn a_marginal_cut_can_use_spare_frame_time_until_motion_accelerates() {
+        let settings = Settings { kbps: 4000, ..auto_size_settings() };
+        let shared = Arc::new(Shared::default());
+        let mut stream = Stream::new(settings, shared.clone(), Box::new(|_| true));
+        stream.open(640, 720).unwrap();
+        shared.confirmed.store(1, Ordering::Relaxed);
+        stream.weighed = Weighed {
+            span: Duration::from_secs(1),
+            frames: 30,
+            bytes: crate::rate::bytes_per_second(1400),
+            ..Weighed::default()
+        };
+        stream.fit_cut(1200);
+        if stream.encoder.as_ref().unwrap().name == encode::VAAPI {
+            assert!(!stream.reopen);
+            assert_eq!(stream.motion_fps, 30);
+            stream.last_picture = Some(Instant::now());
+            stream.picture(&vec![90; 640 * 720 * 4], 640 * 4, 640, 720, 0);
+            assert_eq!(stream.motion_fps, 60);
+            stream.fit_cut(500);
+        }
+        assert!(stream.reopen);
+    }
+
+    #[test]
     fn a_second_cut_at_the_floor_does_not_lock_out_intermediate_sizes() {
         let settings = Settings { kbps: 27_000, ..auto_size_settings() };
         let mut stream = Stream::new(settings, Arc::new(Shared::default()), Box::new(|_| true));
@@ -940,10 +991,25 @@ mod tests {
             return;
         }
         let shared = Arc::new(Shared::default());
-        shared.moved(42);
+        shared.move_touch(42, || {});
         let (sink, receive) = movement_tags(false);
         crate::platform::capture(auto_size_settings(), shared, sink).unwrap();
         assert_eq!(receive.try_recv().unwrap(), [0, 0, 42]);
+    }
+
+    #[test]
+    fn motion_resumes_at_the_encoders_target_after_refinement() {
+        let shared = Arc::new(Shared::default());
+        let mut stream = Stream::new(auto_size_settings(), shared, Box::new(|_| true));
+        let picture = |stream: &mut Stream| stream.picture(&[90; 256 * 256 * 4], 256 * 4, 256, 256, 0);
+        picture(&mut stream);
+        let target = stream.encoder.as_ref().unwrap().moving_quality;
+        assert_eq!(stream.tuning.1, target);
+        stream.encoded = Instant::now() - stream.refinement_interval();
+        assert!(!stream.refine());
+        assert_eq!(stream.tuning.1, STILL_QUALITY);
+        picture(&mut stream);
+        assert_eq!(stream.tuning.1, target);
     }
 
     #[test]
@@ -951,9 +1017,9 @@ mod tests {
         let shared = Arc::new(Shared::default());
         let (sink, frames) = movement_tags(true);
         let mut stream = Stream::new(auto_size_settings(), shared.clone(), sink);
-        shared.moved(1);
+        shared.move_touch(1, || {});
         let captured = shared.movement();
-        shared.moved(2);
+        shared.move_touch(2, || {});
         stream.picture(&[90; 64 * 64 * 4], 64 * 4, 64, 64, captured);
         shared.fresh.store(true, Ordering::Relaxed);
         stream.refine();
@@ -1036,6 +1102,26 @@ mod tests {
         }
         assert!(stream.needs_rate && !stream.reopen);
         assert_eq!(stream.motion_fps, if stream.encoder.unwrap().gpu { 60 } else { 30 });
+    }
+
+    #[test]
+    fn reduced_motion_recovers_after_one_active_second_and_a_completed_probe() {
+        for (gap, probing, restored) in [(34, false, true), (34, true, false), (100, false, false)] {
+            let settings = Settings { height: Some(540), ..auto_size_settings() };
+            let mut stream = Stream::new(settings, Arc::new(Shared::default()), Box::new(|_| true));
+            stream.screen = (1920, 1080);
+            stream.shared.climbing.store(probing, Ordering::Relaxed);
+            for _ in 0..30 {
+                assert!(!stream.reopen);
+                stream.weigh_effort(Some(Duration::from_millis(gap)), Duration::from_millis(1), false, false);
+            }
+            assert_eq!(stream.reopen, restored);
+            if probing {
+                stream.shared.climbing.store(false, Ordering::Relaxed);
+                stream.weigh_effort(Some(Duration::from_millis(gap)), Duration::ZERO, false, false);
+                assert_eq!(stream.settings.height, Some(720));
+            }
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ if (!address || !(seconds >= 1 && seconds <= 120)) throw Error('Expected an addr
 
 const { times, start, released, ...result } = await withPhone(address, async ({ wait, connect, evaluate }) => {
   await connect(`settings.cursor.value = 'no'; settings.sound.value = 'off'; settings.chroma.value = REDUCED;
-    settings.size.value = 'host'; ${process.env.TCP === '1' ? 'window.WebTransport = undefined;' : ''}`);
+    ${process.env.TCP === '1' ? 'window.WebTransport = undefined;' : ''}`);
   await wait('connected() && canvas.width > 360');
   await sleep(1800);
   return evaluate(`(${measure.toString()})(${seconds})`);
@@ -50,7 +50,9 @@ async function measure(seconds) {
   const error = x => {
     if (!point.getClientRects().length) throw Error('Local pointer is hidden');
     const box = canvas.getBoundingClientRect();
-    const tip = point.getBoundingClientRect().left - (parseFloat(getComputedStyle(point).translate) || 0);
+    // The hotspot offset is in the cursor's own pixels, before zoom and desktop fitting.
+    const cursor = point.getBoundingClientRect(), hotX = -parseFloat(getComputedStyle(point).translate) || 0;
+    const tip = cursor.left + hotX * cursor.width / point.offsetWidth;
     return Math.abs(tip - box.left - (x + offset) * box.width);
   };
   const times = [], moveToRefreshMs = [], driftPx = [];
@@ -60,11 +62,12 @@ async function measure(seconds) {
   function observe() {
     changedColour ||= colourDetail !== 'reduced';
     const x = marker();
+    // The pointer can advance even when the window did not. Count every visible refresh.
+    if (x !== null) driftPx.push(error(x));
     if (x !== null && Math.abs(x - last) > .0008) {
       last = x;
       const now = performance.now();
       times.push(now);
-      driftPx.push(error(x));
       if (touch && !touch.immediate && sent.has(shownAt)) {
         moveToRefreshMs.push(now - sent.get(shownAt));
         sent.delete(shownAt);

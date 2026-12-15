@@ -10,6 +10,22 @@ function section(start, end) {
   return page.slice(from, to);
 }
 
+// Only phones cap Auto. Compact must use the existing Auto wire mode, even after rotation.
+const device = { settings: { size: {} } };
+const videoSize = runInNewContext(section('const PHONE_LIMITS', 'const WINDOW_SETTLE') + 'videoSize', device);
+for (const [touch, choice, mode, limit] of [
+  [true, 'auto', 'auto', 1920], [true, 'compact', 'auto', 1280], [true, 'host', 'host', 2532],
+  [false, 'auto', 'auto', 2532], [false, 'client', 'client', 2532], [false, 'host', 'host', 2532],
+]) {
+  device.TOUCH = touch;
+  device.settings.size.value = choice;
+  for (const [width, height, dpr, edge] of [[390, 844, 3, limit], [844, 390, 3, limit], [375, 667, 1.5, 1001]]) {
+    device.screen = { width, height };
+    device.devicePixelRatio = dpr;
+    assert.deepEqual({ ...videoSize() }, { size: mode, display: edge });
+  }
+}
+
 let timer, delay, shown;
 const hand = {
   TOUCH: true, BUTTONS: [0, 1, 2], touch: {}, positioned: true, moveKind: 0, send() {},
@@ -55,11 +71,24 @@ key(0, false);
 key(0, true);
 move(7);
 assert.equal(delay, DRAG_WAIT);
+move(8);
+timer(); // A moving finger is still waiting for the first picture.
+assert.equal(shown.id, 6);
+followDrag(7);
+assert.equal(shown.id, 7);
+key(0, false);
+key(0, true);
+move(9);
+move(10);
+timer();
+move(11);
+timer();
+assert.equal(shown.id, 11); // Even the first picture has a bounded wait.
 finishDrag();
 assert.equal(timer, undefined);
 
 // Press and release while a paint is pending. Each refresh gets one new position.
-for (const fps of [60, 120]) {
+for (const fps of [15, 30, 60, 120]) {
   let paint, held = false, time = 0, closed = 0;
   const drawn = [];
   let unpack;
@@ -88,7 +117,7 @@ for (const fps of [60, 120]) {
   };
   player.feed(tag);
   tag[TAG_HEAD + 1] = 1;
-  const feed = id => { tag[6] = id; player.feed(tag); };
+  const feed = ms => { tag[5] = ms >> 8; tag[6] = ms; player.feed(tag); };
   feed(1);
   feed(2);
   held = true;
@@ -120,8 +149,25 @@ for (const fps of [60, 120]) {
   await new Promise(setImmediate);
   assert.equal(drawn.at(-1), 7);
   assert.equal(player.measure().decode, 0);
+  // A decoder burst spanning several refreshes skips the stale position.
+  const step = Math.round(1000 / fps), latest = 8 + 3 * step;
+  feed(8);
+  feed(latest);
+  await tick();
+  assert.equal(drawn.at(-1), latest);
+  // Consecutive frames at the target cadence still get one paint each.
+  feed(latest + step);
+  feed(latest + 2 * step);
+  await tick();
+  assert.equal(drawn.at(-1), latest + step);
+  await tick();
+  assert.equal(drawn.at(-1), latest + 2 * step);
+  // A slow source with room for a refresh can paint directly.
+  time += 2 * step - 1;
+  feed(latest + 4 * step);
+  assert.equal(drawn.at(-1), latest + 4 * step);
   player.close();
-  assert.equal(closed, 7);
+  assert.equal(closed, 12);
 }
 
 let now = 0, closed = 0, connected;
@@ -167,4 +213,4 @@ assert.ok(connected && connected !== first);
 assert.equal(starts.at(-1), now + .07);
 sound.close();
 assert.equal(connected, null);
-console.log('Passed drag synchronization, bounded fallback, 60/120 Hz pacing, audio recovery, queue and buffer checks.');
+console.log('Passed video sizing, drag synchronization, bounded fallback, pacing at all frame rates, audio recovery, queue and buffer checks.');

@@ -3,11 +3,29 @@
 Run `cargo test --release` from [native/](../native/). For the checks below, work from `tests/` on
 a disposable desktop. Some checks send input, access the clipboard, transfer files or change display settings.
 
-Run `node playback-check.mjs` offline to check drag pacing, touch timeouts, audio recovery and queue limits.
+Run `node playback-check.mjs` offline to check pacing at all frame rates, delayed frame bursts, slow sources,
+drag timeouts, audio recovery and queue limits.
 Run `node paired-check.mjs` with `rustc` on the path to test the host's packetizer against the
 browser's reassembly code. This test runs offline without a desktop. It covers missing, duplicated
 and reordered packets, transport resets, both WebTransport datagram APIs and the deadline
 for requesting a fresh frame. It also checks that a delayed packet can close a reported gap.
+
+### Comparing rate decisions
+
+Use the same replay driver for both revisions. Each invocation compares two independent runs
+byte for byte. The CSV records every 20 ms decision for 24 fixed UDP and TCP traces with
+different round trips, bottlenecks, loss and delayed feedback.
+
+```sh
+git show HEAD^:native/src/rate.rs > /tmp/previous-rate.rs
+sh rate-replay.sh /tmp/previous-rate.rs > /tmp/previous.csv
+sh rate-replay.sh > /tmp/current.csv
+diff -u /tmp/previous.csv /tmp/current.csv
+```
+
+Replay holds the observations fixed even when a different decision would change the next
+frame. Use the live tests below to measure picture quality, latency and recovery. Repeat each
+seed in both orders and report the spread. A fixed seed cannot control hardware or browser timing.
 
 On a disposable Windows or macOS desktop, set `RD_TEST_CAPTURE=1` and run
 `cargo test --release desktop_frame_echoes_input` from `native/`. This captures and encodes
@@ -45,15 +63,20 @@ The default is TCP at 2 Mbit/s. `UDP=1` allows WebTransport. Check `picture` for
 and resolution. The delayed run holds back WebSocket input to check that UDP moves cannot start a
 drag before the button press. Set `IDLE_SECONDS` to observe resolution changes after motion stops.
 
+Use `WHEEL_STEP=120` for an XTest bridge that emits one button event per wheel notch.
+The default 11-unit input models fractional scrolling. On that bridge, 300 such inputs produce
+only 27 ticks. Compare runs with the same wheel step.
+
 Compare `updates` and the p95, p99 and worst gaps in milliseconds. The test samples visible position
 changes on browser refreshes. Several draws can reach the same refresh. Click times run from button
 press to a visible colour change. Repeat each run with the same viewport, host, display mode and link.
 Close the fixture or create its stop file when done.
 
 With the same fixture, run `node mobile-drag-check.mjs https://HOST/ 7` for a three-pass drag
-at 3× zoom in mobile Chrome emulation. Set `TCP=1` to disable WebTransport. It uses host resolution,
+at 3× zoom in mobile Chrome emulation. Set `TCP=1` to disable WebTransport. It uses the phone default size,
 reduced colour and a local pointer. Arrays give the median, p95 and maximum. Compare visible updates
-per second, gaps and horizontal cursor drift in CSS pixels. At 750 ms and 3 s after release,
+per second, gaps and horizontal cursor drift in CSS pixels. Drift includes refreshes
+where the window stayed still while the pointer moved. At 750 ms and 3 s after release,
 check the window against both the visible pointer and the intended target. They can be
 aligned with each other while still short of the target.
 Move-to-refresh time covers only moves matched to a sampled window update. Check the match count
@@ -84,6 +107,25 @@ selection before connecting and fallback when the requested name is missing.
 On an idle, owner-accessible Tailscale host, `node mcp-check.mjs https://HOST/` temporarily enables
 view-only MCP for this device. It verifies the generated commands, access checks, screenshot and
 revocation. The test requests the last screen and keeps the image in memory. It sends no desktop input.
+On a disposable desktop only, append `--control` to exercise pointer input, held keys, crops,
+sequences, exclusive video, Esc and takeover by another viewer. The test also checks connection
+reuse and denial after revocation.
+
+For the [watch adapter](../docs/local-computer-use.md#local-watch-tool), use a disposable X11
+desktop at 3456 × 2234 with the Tk fixture below. Use a host certificate trusted by Node and
+have FFmpeg on PATH. Run `node live-mcp-check.mjs https://HOST/` on the test client. The script
+checks the embedded download, ignores pointer-only motion, observes the delayed change and
+interrupts a held chord. It opens a control grant and sends clicks, a drag and a scroll.
+
+```python
+import tkinter as tk
+
+root = tk.Tk()
+root.attributes("-fullscreen", True)
+root.configure(bg="#263443")
+root.bind("<Button-5>", lambda _: root.after(120, lambda: root.configure(bg="#eef7ff")))
+root.mainloop()
+```
 
 On a disposable host with a still desktop, run `node pointer-check.mjs https://HOST/ auto host 1`.
 Repeat with `no` (Local) and `yes` (Streamed). The script checks the mode and first click, and reports

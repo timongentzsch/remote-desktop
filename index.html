@@ -72,6 +72,8 @@
   #agent select { padding: 6px 0; margin: 0; text-decoration: underline; }
   #agent button { border: 1px solid var(--text); background: var(--ground); height: var(--control); }
   #agent code { font: inherit; overflow-wrap: anywhere; user-select: all; }
+  #agent-download { display:block; margin-top: 8px; }
+  #agent-download a { color:var(--text); }
   #agent button:disabled { opacity: .5; cursor: default; }
   #agent-note { overflow-wrap: anywhere; }
   #agent.active #agent-toggle { color: var(--warn); border-color: currentColor; }
@@ -152,7 +154,7 @@
   .steps input { appearance: none; width: 12px; height: 12px; margin: 0; border: 1px solid var(--text); background: none; cursor: pointer; }
   .steps input:checked { background: var(--text); }
   /* The lines between the settings are the grid's own ground showing through its gaps. */
-  .settings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: var(--line); border-bottom-color: var(--text); }
+  .settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22ch), 1fr)); gap: 1px; background: var(--line); border-bottom-color: var(--text); }
   .setting { min-width: 0; height: var(--control); padding: 0 var(--inset); display: flex; align-items: center; gap: 8px; background: var(--ground); color: var(--muted); white-space: nowrap; }
   .setting.wide { grid-column: 1 / -1; }
   .display-info { margin: 0; padding: 8px var(--inset); }
@@ -211,7 +213,6 @@
   .touch .panel > * { flex: none; }
   .touch .overlay :is(.stats, .delay, .display-info) { padding-block: 5px; }
   .touch .actions { position: sticky; bottom: 0; border-top: 1px solid var(--line); }
-  .touch .setting:has([name=sound]) { grid-column: 1 / -1; }
   .touch :is(.now, .legend) { flex-wrap: wrap; row-gap: 2px; }
   .touch.connected:not(.no-local-pointer) .point { display: block; }
   .point { width: 16px; height: 24px; background: 0 0 / 100% 100% no-repeat url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 21"><path d="M.5.9v17l4.500-4 3.500 6.600 3-1.600-3.500-6.400h5.500z" fill="white" stroke="black"/></svg>'); }
@@ -282,9 +283,15 @@
             <option value="control">View and control</option>
           </select>
         </label>
-        <span class="says">All apps on this Tailscale device get access. Screenshots can go to your AI provider. Control applies to the entire desktop.</span>
+        <label class="option"><input id="agent-live" type="checkbox" autocomplete="off">Allow live video for compatible agents</label>
+        <span class="says">All apps on this Tailscale device get access. Screen content can go to your AI provider. Control applies to the entire desktop.</span>
         <button type="button" id="agent-toggle">Enable MCP</button>
         <span class="says" id="agent-note" role="status"></span>
+        <div id="agent-adapter" hidden>
+          <label class="option"><input id="agent-watch" type="checkbox" autocomplete="off">Add the local watch tool</label>
+          <span class="says" id="agent-download" hidden>Save <a href="/live-mcp.mjs" download>live-mcp.mjs</a> in Downloads.
+            Requires Node.js 22+ and FFmpeg on the agent device. Review the script before running it.</span>
+        </div>
         <span class="says" id="agent-hint"></span>
         <code id="agent-command"></code>
         <button type="button" id="agent-copy">Copy command</button>
@@ -452,6 +459,7 @@ const connected = () => document.body.classList.contains('connected');
 // A device that is worked with fingers and has no pointer of its own gets the trackpad (see "Fingers").
 const TOUCH = matchMedia('(hover: none) and (pointer: coarse)').matches;
 document.body.classList.toggle('touch', TOUCH);
+const SETTINGS_KEY = TOUCH ? 'touchSettings' : 'settings';
 const utf8 = new TextEncoder();
 const canSend = (way = socket) => greeted && way === socket && way.readyState === WebSocket.OPEN;
 const send = (...message) => canSend() && socket.send(JSON.stringify(message));
@@ -586,7 +594,7 @@ function videoPlayer(failed) {
   const pending = [], interval = 1000 / settings.fps.value;
   const jitterFloor = interval / 3;
   let previous, jitter = 0, refresh;
-  let presenting = false, generation = 0, lastDraw = -Infinity;
+  let presenting = false, generation = 0, lastDraw = -Infinity, lastStamp = -Infinity;
   const dragging = () => drag.size || buttonHeld();
   const drop = () => pending.shift().frame.close();
   function discard() {
@@ -597,7 +605,7 @@ function videoPlayer(failed) {
     decoded = decodeTime = 0;
     previous = undefined;
     jitter = 0;
-    lastDraw = -Infinity;
+    lastDraw = lastStamp = -Infinity;
   }
   const decoder = new VideoDecoder({
     async output(frame) {
@@ -615,14 +623,25 @@ function videoPlayer(failed) {
       if (presenting) return;
       presenting = true;
       try {
-        // Wait only once per paint. A drag may start or end while we wait.
-        if (!stacked && !dragging() && arrived - lastDraw < 2 * interval) await new Promise(requestAnimationFrame);
+        // A slower source has already left a refresh free. Don't add another
+        // wait unless packets caught up or the sender is running at the cap.
+        const budget = interval + Math.max(jitterFloor, jitter);
+        const spaced = arrived - lastDraw >= interval && (frame.timestamp - lastStamp) / 1000 > budget;
+        if (!stacked && !dragging() && !spaced && arrived - lastDraw < 2 * interval) {
+          await new Promise(requestAnimationFrame);
+        }
         while (pending.length) {
           const active = dragging();
-          // When a drag catches up in a burst, present its newest complete position.
+          // After a stall the decoder may deliver widely spaced pictures together.
+          // Bound both the wait for paint and the time covered by the queue.
           lastDraw = performance.now();
-          if (pending.length > 1 && (active || lastDraw - pending[0].arrived > interval + Math.max(jitterFloor, jitter))) drop();
+          if (pending.length > 1) {
+            const [first, latest] = pending;
+            const span = (latest.frame.timestamp - first.frame.timestamp) / 1000;
+            if (active || Math.max(lastDraw - first.arrived, span) > budget) drop();
+          }
           const next = pending.shift(), current = generation;
+          lastStamp = next.frame.timestamp;
           if (stacked && unpacker) {
             const cost = await unpacker(next.frame, (...args) => current === generation && draw(next.move, ...args));
             if (current === generation && decoded) decodeTime += cost;
@@ -1482,8 +1501,16 @@ addEventListener('resize', place);
 visualViewport.addEventListener('resize', place);
 visualViewport.addEventListener('scroll', place);
 
-// With the size set to the client, the host makes its screen to this window: its size in CSS pixels and how
-// many device pixels each has. It is told at login, and again once a resize has settled.
+// Limit the video, never the shared desktop. Keep the same ceiling through rotation and local zoom.
+const PHONE_LIMITS = { auto: 1920, compact: 1280 };
+function videoSize() {
+  const size = settings.size.value;
+  const display = Math.round(Math.max(screen.width, screen.height) * devicePixelRatio);
+  const limit = TOUCH && PHONE_LIMITS[size];
+  return limit ? { size: 'auto', display: Math.min(display, limit) } : { size, display };
+}
+
+// Only Client asks the host to resize the desktop when the browser window changes.
 const WINDOW_SETTLE = 300;
 const windowSize = () => [innerWidth, innerHeight, devicePixelRatio];
 let resizing, clientWindow, windowsScale;
@@ -1663,9 +1690,7 @@ function connect(retrying = false) {
     if (socket !== ws || ws.readyState !== WebSocket.OPEN) return;
     const hello = {
       password: login.password.value, window: windowSize(), hevc, touch: TOUCH,
-      // The display's longer side in device pixels: the host sends no larger a picture than it shows.
-      display: Math.round(Math.max(screen.width, screen.height) * devicePixelRatio),
-      ...Object.fromEntries(new FormData(settings)),
+      ...Object.fromEntries(new FormData(settings)), ...videoSize(),
     };
     if (!unpacker) hello.chroma = REDUCED;
     if (hello.size === 'client') {
@@ -1887,8 +1912,9 @@ function waitForDrag(extend = true) {
   // A new gesture on a still desktop still gets the shorter fallback.
   const synced = touch?.immediate === false, waitingAt = aim;
   if (drag.size) dragTimer = setTimeout(() => {
-    // Keep a moving gesture locked to video through an extended loss burst.
-    if (extend && synced && touch?.immediate === false && buttonHeld() && aim !== waitingAt) return waitForDrag(false);
+    // The first echo can also arrive late. Give an ongoing drag one extra
+    // interval before switching to local motion. A stationary finger never waits twice.
+    if (extend && touch && !touch.immediate && buttonHeld() && aim !== waitingAt) return waitForDrag(false);
     if (touch && !touch.immediate) {
       // Keep the IDs through the fallback so a delayed first picture can still anchor the pointer.
       touch.immediate = true;
@@ -2092,30 +2118,36 @@ const enterFullscreen = () => {
 };
 
 // A dedicated socket holds permission. No password or reusable secret goes in shell history.
-const agent = $('agent'), mode = $('agent-mode'), toggle = $('agent-toggle');
+const agent = $('agent'), mode = $('agent-mode'), toggle = $('agent-toggle'), liveVideo = $('agent-live');
 const agentTitle = agent.querySelector('summary'), agentLabel = agentTitle.textContent;
 const AGENT_PING = 30000;
 const endpoint = document.documentElement.dataset.mcp;
 let grant;
 function agentSetup() {
   const client = $('agent-client').value;
+  const adapter = liveVideo.checked && client !== 'url';
+  $('agent-adapter').hidden = !adapter;
+  const watch = adapter && $('agent-watch').checked;
+  $('agent-download').hidden = !watch;
   const host = location.hostname;
   const name = 'desktop-' + (/^[0-9.]+$/.test(host) ? host.replaceAll('.', '-') : host.split('.')[0]);
   const url = location.origin + endpoint;
+  const local = `-- node "$HOME/Downloads/live-mcp.mjs" ${url}`;
+  const server = watch ? local : `--url ${url}`;
   $('agent-command').textContent = {
-    claude: `claude mcp add --scope user --transport http ${name} ${url}`,
-    codex: `codex mcp add ${name} --url ${url}`,
-    opencode: `opencode mcp add --global ${name} --url ${url}`,
+    claude: `claude mcp add --scope user --transport ${watch ? 'stdio' : 'http'} ${name} ${watch ? local : url}`,
+    codex: `codex mcp add ${name} ${server}`,
+    opencode: `opencode mcp add ${name} ${server}`,
     url,
   }[client];
-  $('agent-hint').textContent = client === 'url' ? 'Use this Streamable HTTP URL' : 'Run once in a terminal to update your user config';
+  $('agent-hint').textContent = client === 'url' ? 'Use this Streamable HTTP URL' : 'Run once in a terminal, then reconnect your agent';
   $('agent-copy').textContent = client === 'url' ? 'Copy URL' : 'Copy command';
 }
 function agentState(note) {
   const active = !!grant;
   agent.classList.toggle('active', active);
-  agentTitle.textContent = active ? 'MCP active · ' + mode.selectedOptions[0].text : agentLabel;
-  mode.disabled = settings.inert = active;
+  agentTitle.textContent = active ? 'MCP active · ' + mode.selectedOptions[0].text + (liveVideo.checked ? ' · Video allowed' : '') : agentLabel;
+  liveVideo.disabled = mode.disabled = settings.inert = active;
   toggle.disabled = !active && (!settings.screen.value || virtualDisplay());
   toggle.textContent = active ? 'Stop MCP' : 'Enable MCP';
   $('agent-note').textContent = note || (virtualDisplay() ? 'Choose Auto or Host size to share a screen.' :
@@ -2127,7 +2159,7 @@ function stopAgent() {
 if (endpoint && /^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(location.origin)) {
   agent.hidden = false;
   agentSetup();
-  $('agent-client').onchange = agentSetup;
+  $('agent-client').onchange = liveVideo.onchange = $('agent-watch').onchange = agentSetup;
   $('agent-copy').onclick = async () => {
     try {
       await navigator.clipboard.writeText($('agent-command').textContent);
@@ -2145,21 +2177,30 @@ if (endpoint && /^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(location.origin)) {
     const ws = grant = openSocket();
     agentState('Requesting access…');
     let heartbeat, reason;
-    ws.onopen = () => ws.send(JSON.stringify({mcp: mode.value, screen: settings.screen.value}));
+    ws.onopen = () => ws.send(JSON.stringify({mcp: mode.value, screen: settings.screen.value, live: liveVideo.checked}));
     ws.onmessage = event => {
       if (event.data === 'pong') return;
       const [kind, message] = JSON.parse(event.data);
       if (kind !== 'mcp') { reason = message; return; }
-      agentState(message + ' · ' + mode.selectedOptions[0].text + '. Keep this tab open. Add once on this device, then restart your agent.');
+      agentState(message + ' · ' + mode.selectedOptions[0].text + '. Keep this tab open. Press Esc here to stop.' +
+        (mode.value === 'control' ? ' Input from a remote viewer stops control.' : ''));
       heartbeat = setInterval(() => { if (ws.readyState === WebSocket.OPEN) ws.send('ping'); }, AGENT_PING);
     };
     ws.onclose = () => {
       clearInterval(heartbeat);
       grant = null;
+      liveVideo.checked = $('agent-watch').checked = false;
+      agentSetup();
       agentState(reason || 'MCP stopped.');
     };
   };
   addEventListener('pagehide', stopAgent);
+  addEventListener('keydown', event => {
+    if (grant && event.key === 'Escape') {
+      event.preventDefault();
+      stopAgent();
+    }
+  });
 }
 
 // Screen enumeration uses the same authentication as streaming, without waking or resizing the host.
@@ -2173,7 +2214,11 @@ let displayKind, displayFallback = false, discovery, missingScreen = false, disp
 const virtualDisplay = () => settings.size.value === 'client' && !displayFallback && ['virtual', 'mirror'].includes(displayKind);
 function showDisplay() {
   const client = settings.size.value === 'client';
-  const shared = 'People at the host can see this screen.';
+  let shared = 'People at the host can see this screen.';
+  if (TOUCH) {
+    const { size, display } = videoSize();
+    shared += size === 'host' ? ' Full host resolution.' : ` Video adapts up to ${display} px on the long edge.`;
+  }
   displayWarning = [displayFallback && 'Client sizing unavailable. Showing a host display.', missingScreen && !virtualDisplay() &&
     'Selected screen unavailable. Using the first available screen.'].filter(Boolean).join(' ');
   const message = client && !displayFallback ?
@@ -2243,7 +2288,7 @@ function showChoices() {
 settings.onchange = event => {
   if (event.target === settings.screen) missingScreen = false;
   try {
-    localStorage.settings = JSON.stringify(Object.fromEntries(SAVED.map(name => [name, settings[name].value])));
+    localStorage[SETTINGS_KEY] = JSON.stringify(Object.fromEntries(SAVED.map(name => [name, settings[name].value])));
     localStorage.shown = settings.shown.checked;
   } catch {}
   const { name } = event.target;
@@ -2260,8 +2305,16 @@ $('leave').onclick = () => {
 };
 $('fullscreen').onclick = () => document.fullscreenElement ? document.exitFullscreen() : enterFullscreen();
 
+if (TOUCH) {
+  settings.size.querySelector('[value=client]').remove();
+  settings.size.add(new Option('Compact', 'compact'), settings.size.querySelector('[value=host]'));
+  settings.size.title = 'Auto and Compact adapt video resolution. Host keeps all pixels for zooming in.';
+}
 try {
-  const saved = JSON.parse(localStorage.settings);
+  const stored = localStorage[SETTINGS_KEY];
+  const saved = JSON.parse(stored ?? localStorage.settings);
+  // Earlier phone sessions saved a forced Host size even when only the sound changed.
+  if (TOUCH && !stored) delete saved.size;
   if (saved.screen) settings.screen.add(new Option(saved.screen));
   for (const name of SAVED) {
     if (name in saved) settings[name].value = saved[name];
@@ -2269,11 +2322,10 @@ try {
   }
 } catch {}
 try { settings.shown.checked = localStorage.shown === 'true'; } catch {}
-// A phone is shown the host's screen as it is, which it zooms into itself, and
-// its menu stays above the trackpad.
-for (const [name, value] of TOUCH ? [['size', 'host'], ['pin', 'bottom'], ['shown']] : []) {
-  if (value) settings[name].value = value;
-  settings[name].closest('label').hidden = true;
+// The phone menu stays above the trackpad.
+if (TOUCH) {
+  settings.pin.value = 'bottom';
+  settings.pin.closest('label').hidden = settings.shown.closest('label').hidden = true;
 }
 if (!document.documentElement.requestFullscreen) login.fullscreen.closest('label').hidden = $('fullscreen').hidden = true;
 showChoices();

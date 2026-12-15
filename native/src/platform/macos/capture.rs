@@ -12,6 +12,7 @@ use crate::stream::Stream;
 const NOT_RECORDING: &str = "macOS does not let it record the screen. At the Mac, run: remote-desktop install";
 
 unsafe extern "C" {
+    fn mach_absolute_time() -> u64;
     /// Whether the host may record the screen. macOS answers a running host as it did when it first asked: one
     /// that was allowed meanwhile learns it when it starts again.
     pub safe fn may_record() -> bool;
@@ -33,9 +34,15 @@ unsafe extern "C" {
         stride: *mut usize,
         width: *mut usize,
         height: *mut usize,
+        display_time: *mut u64,
     ) -> c_int;
     fn capture_release(frame: *mut c_void);
     fn capture_stop(capture: *mut c_void);
+}
+
+// SCStreamFrameInfoDisplayTime uses the Mach absolute clock.
+pub(crate) fn move_time() -> u64 {
+    unsafe { mach_absolute_time() }
 }
 
 /// The display's size in pixels: the virtual display's as it was made (see virtual_screen.rs).
@@ -76,7 +83,7 @@ pub fn run(stream: &mut Stream) -> Result<(), String> {
     let mut checked = (0, 0);
     while stream.wanted() {
         let layout = (super::DISPLAY_REVISION.load(Ordering::Relaxed), DISPLAY.load(Ordering::SeqCst));
-        if !reuse_display(checked, layout, stream.shared.snapshot.is_some()) {
+        if !reuse_display(checked, layout, stream.shared.granted_screen.is_some()) {
             if super::display(stream) != Ok(display) || pixels(display) != size {
                 break;
             }
@@ -85,10 +92,28 @@ pub fn run(stream: &mut Stream) -> Result<(), String> {
         let millis = crate::platform::poll_millis(stream.patience());
         let (mut frame, mut pixels, mut stride, mut width, mut height) =
             (std::ptr::null_mut(), std::ptr::null(), 0, 0, 0);
-        match unsafe { capture_next(capture, millis, &mut frame, &mut pixels, &mut stride, &mut width, &mut height) } {
+        let mut display_time = 0;
+        let status = unsafe {
+            capture_next(
+                capture,
+                millis,
+                &mut frame,
+                &mut pixels,
+                &mut stride,
+                &mut width,
+                &mut height,
+                &mut display_time,
+            )
+        };
+        match status {
             1 => {
                 let bytes = unsafe { std::slice::from_raw_parts(pixels, stride * height) };
-                stream.picture(bytes, stride, width, height, stream.shared.movement());
+                let movement = if display_time == 0 {
+                    stream.shared.movement()
+                } else {
+                    stream.shared.rendered_move(display_time)
+                };
+                stream.picture(bytes, stride, width, height, movement);
                 unsafe { capture_release(frame) };
             }
             0 => {}

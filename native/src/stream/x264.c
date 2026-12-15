@@ -50,6 +50,10 @@ struct encoder *software_open(const struct encoder_setup *setup)
        backgrounds that text sits on. Without it the same rate factor gave the same quality at every effort,
        and superfast 0.4 dB more for its 17% fewer bits. */
     param.rc.i_aq_mode = X264_AQ_NONE;
+    /* Retain entropy coding and the in-loop filter at ultrafast. Both work
+       without lookahead, and the filter smooths block edges in references. */
+    param.b_cabac = 1;
+    param.b_deblocking_filter = 1;
     /* Give the opening keyframe the full allowance, including after a resize. */
     param.rc.f_vbv_buffer_init = 1.0f;
     set_rate(&param, setup->kbps, BUFFER_KBITS(setup->kbps, setup->buffer), setup->quality);

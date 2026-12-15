@@ -33,6 +33,11 @@ jobs:
           sudo apt-get install --yes nasm
           pip install cargo-zigbuild
       - run: cargo fmt --check
+      - name: Check playback, packet recovery and repeatable rate decisions
+        run: |
+          node ../tests/playback-check.mjs
+          node ../tests/paired-check.mjs
+          sh ../tests/rate-replay.sh > /dev/null
       - run: cargo clippy --release --all-targets -- --deny warnings
       - run: cargo test --release
       - name: Build for glibc 2.28 and newer

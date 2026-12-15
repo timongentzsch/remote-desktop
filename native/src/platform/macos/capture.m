@@ -20,6 +20,7 @@
 
 @interface Capture : Recording
 @property(nonatomic) CVPixelBufferRef latest;
+@property(nonatomic) uint64_t displayTime;
 @end
 
 @implementation Capture
@@ -35,6 +36,7 @@
     [self.arrived lock];
     CVPixelBufferRelease(self.latest);
     self.latest = CVPixelBufferRetain(picture);
+    self.displayTime = [info[SCStreamFrameInfoDisplayTime] unsignedLongLongValue];
     [self.arrived signal];
     [self.arrived unlock];
 }
@@ -113,7 +115,8 @@ void *capture_start(uint32_t display, size_t width, size_t height, int fps, int 
 
 /* Waits up to `millis` for a new frame. 1 with it locked for reading as BGRA rows, 0 if none came, -1 if the
    stream stopped. */
-int capture_next(void *handle, int millis, void **frame, const uint8_t **pixels, size_t *stride, size_t *width, size_t *height)
+int capture_next(void *handle, int millis, void **frame, const uint8_t **pixels, size_t *stride, size_t *width,
+                 size_t *height, uint64_t *displayTime)
 {
     Capture *capture = (__bridge Capture *)handle;
     NSDate *until = [NSDate dateWithTimeIntervalSinceNow:millis / 1000.0];
@@ -121,6 +124,7 @@ int capture_next(void *handle, int millis, void **frame, const uint8_t **pixels,
     while (!capture.latest && !capture.stopped && [capture.arrived waitUntilDate:until])
         ;
     CVPixelBufferRef buffer = capture.latest;
+    *displayTime = capture.displayTime;
     capture.latest = NULL;
     BOOL stopped = capture.stopped;
     [capture.arrived unlock];

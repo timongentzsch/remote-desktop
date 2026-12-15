@@ -58,6 +58,8 @@ pub use linux::{
     displays::wake_displays,
     pointer::{mode as pointer_mode, shared as shared_pointer},
 };
+#[cfg(not(target_os = "linux"))]
+pub(crate) use os::capture::move_time;
 pub use os::{screens, virtual_screen};
 
 #[cfg(not(target_os = "linux"))]

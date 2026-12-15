@@ -39,12 +39,16 @@ export const pointerPlaces = `
 // Reload so the client sees a touch device when it first chooses the controls.
 export function withPhone(address, check) {
   return withPage(address, async page => {
-    const { command, wait } = page;
+    const { command, evaluate, wait } = page;
     await command('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
     await command('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
-    await command('Page.reload');
-    await wait("document.readyState === 'complete' && typeof connected === 'function' && TOUCH");
-    return check(page);
+    const reload = async () => {
+      await evaluate('window.reloading = true');
+      await command('Page.reload');
+      await wait("!window.reloading && document.readyState === 'complete' && typeof connected === 'function' && TOUCH");
+    };
+    await reload();
+    return check({ ...page, reload });
   });
 }
 
@@ -97,12 +101,15 @@ export async function withPage(address, check, evaluateOptions = { awaitPromise:
     // DevTools can publish the target URL while its execution context is still about:blank.
     const wait = async condition => {
       const deadline = Date.now() + 15000;
-      while (!await evaluate(condition)) {
+      while (!await evaluate(condition).catch(error => {
+        if (/Cannot find default execution context|Execution context was destroyed/.test(error.message)) return false;
+        throw error;
+      })) {
         if (Date.now() >= deadline) throw Error('Timed out waiting for ' + condition);
         await sleep(100);
       }
     };
-    await wait("location.href !== 'about:blank' && document.readyState === 'complete'");
+    await wait("typeof connected === 'function' && document.readyState === 'complete'");
     // Logs in as the page's Connect button does, without going full screen, with the password in PASSWORD_FILE if
     // that is set; `before` chooses settings first.
     const password = process.env.PASSWORD_FILE && `login.password.value = ${JSON.stringify(readFileSync(process.env.PASSWORD_FILE, 'utf8').trimEnd())};`;
