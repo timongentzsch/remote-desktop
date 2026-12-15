@@ -20,6 +20,12 @@ View only is sufficient for inspection. Never enable or upgrade your own access.
    unexpected prompts, stop the group and observe again. A completed count only means
    the inputs were sent.
 
+When waiting for a visible change, pass the previous frame token as `after` to
+`screenshot`. An unchanged result has no new image. Reuse the last image only
+within the same grant. Avoid polling in a tight loop. A compatible client can
+observe live video if the user enabled it. Verify decisions and coordinates
+against a fresh MCP screenshot. Never start recording or forwarding the feed.
+
 For example, after confirming that the intended Mac document has focus, open Find.
 
 ```json

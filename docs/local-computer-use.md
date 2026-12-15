@@ -21,7 +21,11 @@ Use **Stop MCP** to revoke access. Moving the mouse does not stop a sequence.
 ## Observe, act, verify
 
 Take a screenshot first. Use its top-left origin and reported dimensions, even on a
-Retina display. The host returns a JPEG up to 1280 pixels on the long edge.
+Retina display. The host returns a JPEG up to 1280 pixels on the long edge and a
+frame token. If you expect an update, pass the token to `screenshot` as
+`{"after":"0123456789abcdef"}`. If the frame still matches, the host waits about
+one second for a change. An unchanged result contains only text. Use a plain
+`screenshot` when you need an unconditional image.
 
 | Tool or sequence step | Arguments |
 |---|---|
@@ -49,12 +53,32 @@ On interruption, later steps are skipped. Earlier actions may already have taken
 effect. Check the screen again before retrying. If the display changes, stop and
 grant a new session.
 
+## Live video
+
+On the connect screen, select **Allow live video for compatible agents** before
+enabling MCP. This is off by default. The client must open the feed explicitly.
+View-only mode still blocks input. Stop MCP to end the feed and the grant.
+
+The [MCP tools specification](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)
+supports image results. Continuous video uses a separate extension. A native client
+can look for `capabilities.experimental.desktopVideo` in the initialize response.
+On the same HTTPS origin, POST `{}` as `application/json` to the advertised
+`/mcp/live` path. The response is a video-only FLV stream carrying H.264. It uses
+the selected screen and includes the pointer. One stream per grant can run
+alongside MCP actions. Closing the video connection leaves the grant active.
+
+Only clients on the granted device can open the stream. Browser requests with
+an Origin header are rejected. Standard MCP setup commands alone do not give a
+client a video decoder. Use screenshots for decisions and coordinate mapping,
+since the encoder can round the video dimensions. Avoid saving or forwarding
+frames unless requested.
+
 ## How this compares with other clients
 
 [OpenAI Skydive](https://openai.com/index/meet-skydive/) streams desktop video during
 actions. Its [Mac controls](https://help.openai.com/en/articles/20001745-using-skydive-on-your-mac)
-distinguish temporarily interrupting input from stopping the task. This MCP host
-captures on demand and has no continuous feed to the model.
+distinguish temporarily interrupting input from stopping the task. Our host can
+stream to a compatible client. It does not automatically send video to a model.
 
 The [OpenAI computer tool](https://developers.openai.com/api/docs/guides/tools-computer-use)
 groups mouse and keyboard actions before a screenshot.

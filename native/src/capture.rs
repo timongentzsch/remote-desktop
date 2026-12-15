@@ -85,6 +85,8 @@ pub struct Shared {
     #[cfg(target_os = "linux")]
     pub touch_move: std::sync::Mutex<Option<(u32, Instant)>>,
     pub stop: AtomicBool,
+    /// An agent must never follow the fallback to a different screen.
+    pub granted_screen: Option<crate::screen::Screen>,
     pub snapshot: Option<crate::stream::snapshot::Request>,
     /// Set by the session when its client needs a frame it can decode without any before it,
     pub fresh: AtomicBool,

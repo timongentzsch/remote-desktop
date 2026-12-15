@@ -109,12 +109,12 @@ Tailscale user. MCP is unavailable on the login screen, on tagged clients and wi
 3. Copy the Claude Code, Codex or OpenCode command and run it once in a terminal. It adds the host to
    your user configuration. Other clients can use the Streamable HTTP URL. Restart or reconnect the agent.
 
-The host serves MCP over its existing HTTPS port. Each screenshot captures one frame of the selected
-screen. Control adds pointer, scroll, drag, keyboard and text tools. Take a screenshot first.
-`sequence` sends up to eight actions in order and returns one new screenshot. See the
-[agent skill](.agents/skills/remote-desktop/SKILL.md) and [Mac setup and limits](docs/local-computer-use.md).
+Start with `screenshot`. Pass its frame token as `after` to wait for a change without receiving duplicate
+images. Control adds pointer, scroll, drag, keyboard and text tools. `sequence` sends up to eight actions
+and returns one new screenshot. Compatible clients can also request [live video](docs/local-computer-use.md#live-video)
+if you explicitly enable it. See the [agent skill](.agents/skills/remote-desktop/SKILL.md).
 
-**Any app on the enabled device can use this access.** Clients and model providers may retain screenshots.
+**Any app on the enabled device can use this access.** Clients and model providers may retain screen content.
 Keyboard input affects the focused application anywhere on the desktop. Click **Stop MCP** to revoke
 access. Closing the tab also stops access once the host detects the disconnect. Enable it again for
 the next session. The saved command contains no password.

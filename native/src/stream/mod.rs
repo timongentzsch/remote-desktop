@@ -300,7 +300,7 @@ impl Stream {
     ) -> Result<Option<&'a crate::screen::Screen>, String> {
         let wanted = self.settings.screen.as_deref();
         let selected = crate::screen::choose(screens, wanted);
-        if self.shared.snapshot.is_some() && selected.map(|s| s.name.as_str()) != wanted {
+        if self.shared.granted_screen.as_ref().is_some_and(|screen| selected != Some(screen)) {
             return Err(snapshot::CHANGED.into());
         }
         Ok(selected)
@@ -339,7 +339,11 @@ impl Stream {
     /// green, red and a fourth byte that is ignored.
     pub fn picture(&mut self, pixels: &[u8], stride: usize, width: usize, height: usize, movement: u32) {
         if let Some(shot) = &self.shared.snapshot {
-            self.ended = Some(shot.save(pixels, stride, width, height, self.red_first));
+            if let Err(error) = shot.save(pixels, stride, width, height, self.red_first) {
+                self.ended = Some(Err(error));
+            } else if shot.picture.get().is_some() {
+                self.ended = Some(Ok(()));
+            }
             return;
         }
         let started = Instant::now();

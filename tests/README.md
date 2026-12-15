@@ -89,8 +89,9 @@ selection before connecting and fallback when the requested name is missing.
 On an idle, owner-accessible Tailscale host, `node mcp-check.mjs https://HOST/` temporarily enables
 view-only MCP for this device. It verifies the generated commands, access checks, screenshot and
 revocation. The test requests the last screen and keeps the image in memory. It sends no desktop input.
-On a disposable desktop only, append `--control` to move the pointer and check action validation,
-one screenshot per sequence, concurrent requests and revocation during a wait.
+On a disposable desktop only, append `--control` to enable video and move the pointer. This checks
+action validation, changed frames, one screenshot per sequence, exclusive video access, concurrent
+requests and revocation during a wait.
 
 On a disposable host with a still desktop, run `node pointer-check.mjs https://HOST/ auto host 1`.
 Repeat with `no` (Local) and `yes` (Streamed). The script checks the mode and first click, and reports

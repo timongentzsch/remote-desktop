@@ -281,7 +281,8 @@
             <option value="control">View and control</option>
           </select>
         </label>
-        <span class="says">All apps on this Tailscale device get access. Screenshots can go to your AI provider. Control applies to the entire desktop.</span>
+        <label class="option"><input id="agent-live" type="checkbox" autocomplete="off">Allow live video for compatible agents</label>
+        <span class="says">All apps on this Tailscale device get access. Screen content can go to your AI provider. Control applies to the entire desktop.</span>
         <button type="button" id="agent-toggle">Enable MCP</button>
         <span class="says" id="agent-note" role="status"></span>
         <span class="says" id="agent-hint"></span>
@@ -2099,7 +2100,7 @@ const enterFullscreen = () => {
 };
 
 // A dedicated socket holds permission. No password or reusable secret goes in shell history.
-const agent = $('agent'), mode = $('agent-mode'), toggle = $('agent-toggle');
+const agent = $('agent'), mode = $('agent-mode'), toggle = $('agent-toggle'), liveVideo = $('agent-live');
 const agentTitle = agent.querySelector('summary'), agentLabel = agentTitle.textContent;
 const AGENT_PING = 30000;
 const endpoint = document.documentElement.dataset.mcp;
@@ -2121,8 +2122,8 @@ function agentSetup() {
 function agentState(note) {
   const active = !!grant;
   agent.classList.toggle('active', active);
-  agentTitle.textContent = active ? 'MCP active · ' + mode.selectedOptions[0].text : agentLabel;
-  mode.disabled = settings.inert = active;
+  agentTitle.textContent = active ? 'MCP active · ' + mode.selectedOptions[0].text + (liveVideo.checked ? ' · Video allowed' : '') : agentLabel;
+  liveVideo.disabled = mode.disabled = settings.inert = active;
   toggle.disabled = !active && (!settings.screen.value || virtualDisplay());
   toggle.textContent = active ? 'Stop MCP' : 'Enable MCP';
   $('agent-note').textContent = note || (virtualDisplay() ? 'Choose Auto or Host size to share a screen.' :
@@ -2152,7 +2153,7 @@ if (endpoint && /^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(location.origin)) {
     const ws = grant = openSocket();
     agentState('Requesting access…');
     let heartbeat, reason;
-    ws.onopen = () => ws.send(JSON.stringify({mcp: mode.value, screen: settings.screen.value}));
+    ws.onopen = () => ws.send(JSON.stringify({mcp: mode.value, screen: settings.screen.value, live: liveVideo.checked}));
     ws.onmessage = event => {
       if (event.data === 'pong') return;
       const [kind, message] = JSON.parse(event.data);
@@ -2163,6 +2164,7 @@ if (endpoint && /^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(location.origin)) {
     ws.onclose = () => {
       clearInterval(heartbeat);
       grant = null;
+      liveVideo.checked = false;
       agentState(reason || 'MCP stopped.');
     };
   };

@@ -6,6 +6,17 @@ import { sleep, withPage } from './browser.mjs';
 
 const address = new URL(process.argv[2]);
 const mcp = new URL('/mcp', address);
+function video(options = {}) {
+  return new Promise((resolve, reject) => {
+    const req = request(new URL('/mcp/live', address), {
+      method: 'POST', rejectUnauthorized: !process.env.TEST_CERT,
+      headers: {'Content-Type':'application/json', 'Content-Length':2}, ...options,
+    }, resolve);
+    req.on('error', reject);
+    req.end('{}');
+  });
+}
+
 function post(method, params = {}, options = {}) {
   const id = method.startsWith('notifications/') ? undefined : 1;
   const body = JSON.stringify({ jsonrpc: '2.0', id, method, params });
@@ -47,6 +58,8 @@ await withPage(address.href, async ({ evaluate, wait }) => {
   assert.equal((await post('server/discover')).code, -32601);
   const initialized = await post('initialize', {protocolVersion:'2025-11-25', capabilities:{},clientInfo:{name:'test',version:'1'}});
   assert.equal(initialized.protocolVersion, '2025-11-25');
+  assert(!initialized.capabilities.experimental);
+  assert.equal((await video()).statusCode, 403);
   assert.equal(await post('notifications/initialized'), 202);
   assert.deepEqual((await post('tools/list')).tools.map(t => t.name), ['screenshot']);
   const denied = await post('tools/call', {name:'click',arguments:{}});
@@ -63,8 +76,23 @@ await withPage(address.href, async ({ evaluate, wait }) => {
   assert.equal(await post('tools/list'), 403);
   console.log('Setup, view-only permissions, screenshot and revocation passed');
   if (!process.argv.includes('--control')) return;
-  await evaluate("mode.value='control'; toggle.click(); true");
+  await evaluate("mode.value='control'; liveVideo.checked=true; toggle.click(); true");
   await wait("grant && $('agent-note').textContent.includes('Keep this tab')");
+  assert(await evaluate("liveVideo.disabled && agentTitle.textContent.includes('Video allowed')"));
+  const live = (await post('initialize')).capabilities.experimental.desktopVideo;
+  assert.equal(live.path, '/mcp/live');
+  assert.equal((await video({headers:{Origin:'https://example.org'}})).statusCode, 403);
+  if (process.env.OTHER_PEER) assert.equal((await video({localAddress:process.env.OTHER_PEER})).statusCode, 403);
+  const feed = await video();
+  assert.equal(feed.statusCode, 200);
+  assert.equal(feed.headers['content-type'], live.mimeType);
+  let header = Buffer.alloc(0), bytes = 0;
+  const closed = new Promise(resolve => feed.once('close',resolve));
+  feed.on('data', chunk => {
+    bytes += chunk.length;
+    if (header.length < 3) header = Buffer.concat([header,chunk.subarray(0,3)]);
+  });
+  assert.equal((await video()).statusCode, 409);
   const call = (name, args = {}) => post('tools/call', {name, arguments:args});
   const batch = actions => call('sequence', {actions});
   const move = {type:'move', x:23, y:35};
@@ -74,6 +102,11 @@ await withPage(address.href, async ({ evaluate, wait }) => {
   assert.match((await batch([move])).content[0].text, /screenshot before/);
   const initial = await call('screenshot');
   assert(!initial.isError);
+  assert.equal(header.subarray(0,3).toString(), 'FLV');
+  const before = bytes;
+  const after = initial.content[2].text.split(' ')[1];
+  assert.match(after, /^[0-9a-f]{16}$/);
+  assert((await call('screenshot',{after:'invalid'})).isError);
   const bad = await batch([move, {type:'press', keys:'bad-key'}]);
   assert(bad.isError && bad.content[0].text.includes('No input sent'));
   const result = await batch([move,{type:'wait',ms:80}]);
@@ -82,6 +115,8 @@ await withPage(address.href, async ({ evaluate, wait }) => {
   assert.equal(result.content[1].text, initial.content[0].text);
   assert.equal(result.content[2].mimeType, 'image/jpeg');
   assert.equal(result.content.filter(c => c.type === 'image').length, 1);
+  assert(bytes > before && !feed.destroyed);
+  assert((await call('screenshot',{after})).content.some(c => c.type === 'image'));
   const pending = batch([{type:'wait',ms:1000},move]);
   await sleep(120);
   assert.match((await call('screenshot')).content[0].text, /Another tool/);
@@ -89,6 +124,9 @@ await withPage(address.href, async ({ evaluate, wait }) => {
   await wait('!grant');
   const stopped = await pending;
   assert(stopped.isError && stopped.content[0].text.includes('MCP access stopped'));
+  await Promise.race([closed,sleep(2000)]);
+  assert(feed.destroyed && await evaluate('!liveVideo.checked'));
+  assert.equal((await video()).statusCode, 403);
   assert.equal(await post('ping'), 403);
   console.log('Control, full validation, serialized input, one final image and interruption passed');
 });

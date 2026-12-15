@@ -274,7 +274,7 @@ fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
             name.eq_ignore_ascii_case(wanted).then(|| value.trim())
         })
     };
-    if path == session::mcp::PATH {
+    if matches!(path, session::mcp::PATH | session::mcp::LIVE) {
         // Agents are native HTTP clients. Reject requests from browser pages, including cross-site POSTs.
         if header("origin").is_some() {
             return connection.write(&empty_response("403 Forbidden"));
@@ -299,6 +299,12 @@ fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
         };
         let mut body = vec![0; length];
         (&*connection).read_exact(&mut body)?;
+        if path == session::mcp::LIVE {
+            if !serde_json::from_slice::<serde_json::Value>(&body).is_ok_and(|value| value == serde_json::json!({})) {
+                return connection.write(&empty_response("400 Bad Request"));
+            }
+            return access.stream(host, &connection);
+        }
         let response = match session::mcp::reply(host, &access, &body) {
             Some(message) => ok("application/json", "no-store", &message),
             None => empty_response("202 Accepted"),
@@ -372,7 +378,7 @@ fn ok(content_type: &str, keeping: &str, body: &[u8]) -> Vec<u8> {
 }
 
 /// A response with nothing in it but its status, such as "404 Not Found".
-fn empty_response(status: &str) -> Vec<u8> {
+pub(crate) fn empty_response(status: &str) -> Vec<u8> {
     format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
 }
 

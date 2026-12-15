@@ -87,7 +87,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
             && host.files.load(Ordering::Relaxed)
         {
             connection.set_patience(SILENCE_LIMIT);
-            mcp::grant(connection, host, device, mode, login["screen"].as_str());
+            mcp::grant(connection, host, device, mode, login["screen"].as_str(), login["live"] == true);
         }
         return;
     }

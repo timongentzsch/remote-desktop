@@ -83,7 +83,7 @@ pub fn run(stream: &mut Stream) -> Result<(), String> {
     let mut checked = (0, 0);
     while stream.wanted() {
         let layout = (super::DISPLAY_REVISION.load(Ordering::Relaxed), DISPLAY.load(Ordering::SeqCst));
-        if !reuse_display(checked, layout, stream.shared.snapshot.is_some()) {
+        if !reuse_display(checked, layout, stream.shared.granted_screen.is_some()) {
             if super::display(stream) != Ok(display) || pixels(display) != size {
                 break;
             }
