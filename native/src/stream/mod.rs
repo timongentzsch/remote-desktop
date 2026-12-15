@@ -17,7 +17,7 @@ pub use flv::resume;
 
 use crate::capture::{self, HEIGHTS, Output, Settings, Shape, Shared, Sink};
 use convert::Shrinker;
-use encode::{EFFORTS, Encoded, Encoder, LONGEST_BUFFER, MOVING_QUALITY, STILL_QUALITY, Setup, Want};
+use encode::{EFFORTS, Encoded, Encoder, LONGEST_BUFFER, STILL_QUALITY, Setup, Want};
 use flv::Packet;
 
 /// How many times a second a still picture is encoded again to bring it up to the quality target. Far fewer
@@ -691,7 +691,7 @@ impl Stream {
         let mut encoder = Encoder::open(setup).ok_or("could not open the encoder")?;
         self.opened += 1;
         self.motion_fps = fps;
-        self.tuning = (fps, MOVING_QUALITY, buffer);
+        self.tuning = (fps, encoder.moving_quality, buffer);
         let how = match (encoder.gpu, self.effort) {
             (true, _) => format!("as {} on the GPU with {}", encoder.codec.name(), encoder.name),
             (false, effort) => format!("with x264, effort {effort} of {}", EFFORTS - 1),
@@ -728,7 +728,7 @@ impl Stream {
         let (fps, quality, buffer) = match frame {
             Frame::New => {
                 let fps = self.motion_fps;
-                (fps, MOVING_QUALITY, moving_buffer(self.shared.patience.load(Ordering::Relaxed), fps))
+                (fps, encoder.moving_quality, moving_buffer(self.shared.patience.load(Ordering::Relaxed), fps))
             }
             Frame::Refined => (REFINE_FPS, STILL_QUALITY, LONGEST_BUFFER),
         };
@@ -953,10 +953,25 @@ mod tests {
             return;
         }
         let shared = Arc::new(Shared::default());
-        shared.moved(42);
+        shared.move_touch(42, || {});
         let (sink, receive) = movement_tags(false);
         crate::platform::capture(auto_size_settings(), shared, sink).unwrap();
         assert_eq!(receive.try_recv().unwrap(), [0, 0, 42]);
+    }
+
+    #[test]
+    fn motion_resumes_at_the_encoders_target_after_refinement() {
+        let shared = Arc::new(Shared::default());
+        let mut stream = Stream::new(auto_size_settings(), shared, Box::new(|_| true));
+        let picture = |stream: &mut Stream| stream.picture(&[90; 256 * 256 * 4], 256 * 4, 256, 256, 0);
+        picture(&mut stream);
+        let target = stream.encoder.as_ref().unwrap().moving_quality;
+        assert_eq!(stream.tuning.1, target);
+        stream.encoded = Instant::now() - stream.refinement_interval();
+        assert!(!stream.refine());
+        assert_eq!(stream.tuning.1, STILL_QUALITY);
+        picture(&mut stream);
+        assert_eq!(stream.tuning.1, target);
     }
 
     #[test]
@@ -964,9 +979,9 @@ mod tests {
         let shared = Arc::new(Shared::default());
         let (sink, frames) = movement_tags(true);
         let mut stream = Stream::new(auto_size_settings(), shared.clone(), sink);
-        shared.moved(1);
+        shared.move_touch(1, || {});
         let captured = shared.movement();
-        shared.moved(2);
+        shared.move_touch(2, || {});
         stream.picture(&[90; 64 * 64 * 4], 64 * 4, 64, 64, captured);
         shared.fresh.store(true, Ordering::Relaxed);
         stream.refine();

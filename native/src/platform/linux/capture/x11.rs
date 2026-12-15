@@ -19,14 +19,16 @@ use crate::stream::Stream;
 // Recheck a move that arrived during the wait, but never chase a continuous input stream.
 const TOUCH_PAINT: Duration = Duration::from_millis(2);
 
-fn painted_move(shared: &Shared, started: Instant) -> u32 {
+fn painted_move(shared: &Shared, started: Instant) -> std::sync::MutexGuard<'_, Option<(u32, Instant)>> {
     let deadline = started + TOUCH_PAINT * 2;
     loop {
-        let Some((id, at)) = *shared.touch_move.lock().unwrap() else { return 0 };
+        let movement = shared.touch_move.lock().unwrap();
+        let Some((_, at)) = *movement else { return movement };
         let wait = deadline.min(at + TOUCH_PAINT).saturating_duration_since(Instant::now());
         if wait.is_zero() {
-            return id;
+            return movement;
         }
+        drop(movement);
         std::thread::sleep(wait);
     }
 }
@@ -126,10 +128,15 @@ fn capture(stream: &mut Stream) -> Result<Ended, Box<dyn std::error::Error>> {
         }
         let started = Instant::now();
         if stale && started >= due {
-            let movement = painted_move(&stream.shared, started);
+            let pending = painted_move(&stream.shared, started);
             x.damage_subtract(damage, x11rb::NONE, x11rb::NONE)?;
-            let copied =
-                x.shm_get_image(root, left, top, width, height, !0, ImageFormat::Z_PIXMAP.into(), segment, 0)?.reply();
+            let copy = x.shm_get_image(root, left, top, width, height, !0, ImageFormat::Z_PIXMAP.into(), segment, 0)?;
+            // Queue the copy before accepting the next move. Keep input
+            // flowing while the server copies the pixels and replies.
+            x.flush()?;
+            let movement = pending.map_or(0, |(id, _)| id);
+            drop(pending);
+            let copied = copy.reply();
             // A screen that has just shrunk refuses the copy before its announcement of that has been read.
             if copied.is_err() {
                 let now = x.get_geometry(root)?.reply()?;
@@ -201,13 +208,18 @@ mod tests {
     }
 
     #[test]
-    fn the_paint_deadline_does_not_discard_the_last_move() {
+    fn input_and_capture_submit_between_complete_moves_even_at_the_deadline() {
         let shared = Shared::default();
         let start = Instant::now() - TOUCH_PAINT * 2;
-        assert_eq!(painted_move(&shared, start), 0);
-        shared.moved(1);
-        shared.moved(2);
-        assert_eq!(painted_move(&shared, start), 2);
+        assert!(painted_move(&shared, start).is_none());
+        shared.move_touch(1, || {});
+        let busy = || assert!(shared.touch_move.try_lock().is_err());
+        shared.move_touch(2, busy);
+        let pending = painted_move(&shared, start);
+        busy();
+        assert_eq!(pending.unwrap().0, 2);
+        drop(pending);
+        assert_eq!(shared.movement(), 2);
     }
 
     #[test]

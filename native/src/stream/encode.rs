@@ -39,8 +39,13 @@ unsafe extern "C" {
 /// The quality targets, on H.264's scale of quantisers (lower is better): for a picture that moves, and for one
 /// that stands still and is refined (see stream/mod.rs). A still picture is looked at closely and costs nothing
 /// once it is sharp, so it is made sharper than moving ones, which would cost that much on every frame.
-pub const MOVING_QUALITY: u32 = 20;
+const MOVING_QUALITY: c_int = 20;
 pub const STILL_QUALITY: u32 = 12;
+
+// VA-API H.264 uses a fixed quantiser until it hits the rate cap. Leave
+// room for bursts so a small shortfall doesn't force a resolution cut.
+#[cfg(target_os = "linux")]
+const VAAPI_H264_QUALITY: c_int = 22;
 
 /// For how many milliseconds of the bitrate cap one frame may take what it allows, at most. A frame that takes
 /// more of the link's time than the client has patience for holds up those behind it, so the stream allows a
@@ -78,7 +83,7 @@ impl Setup {
             height: height as c_int,
             fps: fps as c_int,
             kbps: kbps as c_int,
-            quality: MOVING_QUALITY as c_int,
+            quality: MOVING_QUALITY,
             effort: effort as c_int,
             hevc: 0,
             buffer: LONGEST_BUFFER as c_int,
@@ -199,7 +204,7 @@ pub fn probe() -> bool {
 
 /// The GPU's encoder: through VA-API for a client that decodes HEVC, then NVIDIA's, which encodes HEVC for such a
 /// client itself, then H.264 through VA-API. Null where none can be used.
-fn gpu_open(setup: &Setup) -> *mut Raw {
+fn gpu_open(setup: &mut Setup) -> *mut Raw {
     let mut raw: *mut Raw = ptr::null_mut();
     #[cfg(target_os = "linux")]
     if setup.hevc != 0 {
@@ -210,6 +215,7 @@ fn gpu_open(setup: &Setup) -> *mut Raw {
     }
     #[cfg(target_os = "linux")]
     if raw.is_null() {
+        setup.quality = VAAPI_H264_QUALITY;
         raw = unsafe { vaapi_open(setup, Codec::H264) };
     }
     raw
@@ -226,6 +232,7 @@ pub struct Encoder {
     pub gpu: bool,
     pub name: &'static str,
     pub codec: Codec,
+    pub moving_quality: u32,
 }
 
 impl Encoder {
@@ -236,7 +243,7 @@ impl Encoder {
 
     fn open_on(gpu: bool, mut setup: Setup) -> Option<Self> {
         setup.buffer = buffer_ms(gpu, setup.buffer as u32) as c_int;
-        let raw = if gpu { gpu_open(&setup) } else { unsafe { software_open(&setup) } };
+        let raw = if gpu { gpu_open(&mut setup) } else { unsafe { software_open(&setup) } };
         // Built only on success: dropping an `Encoder` closes the pointer it holds.
         if raw.is_null() {
             return None;
@@ -249,7 +256,8 @@ impl Encoder {
         let name = unsafe { CStr::from_ptr(ops.name) }.to_str().unwrap_or("?");
         let codec = if codec == Codec::Hevc as c_int { Codec::Hevc } else { Codec::H264 };
         let (width, height) = (setup.width as usize, setup.height as usize);
-        Some(Self { raw, picture: Some(Default::default()), ops, width, height, gpu, name, codec })
+        let moving_quality = setup.quality as u32;
+        Some(Self { raw, picture: Some(Default::default()), ops, width, height, gpu, name, codec, moving_quality })
     }
 
     /// Tightly packed Y, U and V, kept for refinements until the next capture.
@@ -407,7 +415,7 @@ mod tests {
                 assert!(length > 0 && 4 + length <= encoded.unit.len(), "NAL units carry their length in front");
                 assert_eq!(encoded.keyframe, expect_keyframe);
             }
-            assert!(encoder.set_rate(500, 60, MOVING_QUALITY, 50), "the bitrate cap can change mid-stream");
+            assert!(encoder.set_rate(500, 60, encoder.moving_quality, 50), "the bitrate cap can change mid-stream");
             assert!(
                 encoder.encode(2, Want::Next, None).is_some_and(|encoded| !encoded.keyframe),
                 "and the stream simply continues"

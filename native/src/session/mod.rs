@@ -259,9 +259,11 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
                 mcp::take_over(&host);
                 let shown = screen::choose(&screens, selected.as_deref());
                 let (x, y) = shown.map_or((x, y), |screen| screen::place(screen, &screens, x, y));
-                host.input.move_to(x, y);
+                let inject = || host.input.move_to(x, y);
                 if touch {
-                    shared.moved(count);
+                    shared.move_touch(count, inject);
+                } else {
+                    inject();
                 }
             }
         }

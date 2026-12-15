@@ -41,10 +41,15 @@ pub const HEIGHTS: [usize; 4] = [1080, 720, 540, 360];
 const MOVE_HISTORY: usize = 16;
 
 impl Shared {
-    pub fn moved(&self, count: u32) {
+    /// On Linux, submit touch input and publish its ID in the same critical
+    /// section. X11 can then submit a screen copy between two complete moves.
+    pub fn move_touch(&self, count: u32, inject: impl FnOnce()) {
+        #[cfg(target_os = "linux")]
+        let mut movement = self.touch_move.lock().unwrap();
+        inject();
         #[cfg(target_os = "linux")]
         {
-            *self.touch_move.lock().unwrap() = Some((count, Instant::now()));
+            *movement = Some((count, Instant::now()));
         }
         #[cfg(not(target_os = "linux"))]
         self.record_move(count, crate::platform::move_time());
