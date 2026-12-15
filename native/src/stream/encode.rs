@@ -391,13 +391,13 @@ mod tests {
     fn each_frame_is_encoded_immediately() {
         let _alone = GPU.lock();
         // The GPU's encoder has a minimum picture size well above x264's.
-        for mut encoder in encoders(256, 256, 1000) {
+        for (index, mut encoder) in encoders(256, 256, 1000).into_iter().enumerate() {
             assert!(encoder.encode(0, Want::Next, None).is_none(), "no picture yet");
             let configuration = encoder.configuration();
             assert_eq!(configuration[0], 1, "an avcC record");
-            // x264 uses the baseline profile at its least effort and the high one above.
-            let profiles: &[u8] = if encoder.gpu { &[100] } else { &[66, 100] };
-            assert!(profiles.contains(&configuration[1]), "the stream's profile");
+            // CABAC requires Main even at x264's lowest effort. All other encoders use High.
+            let profile = if index == 0 { 77 } else { 100 };
+            assert_eq!(configuration[1], profile, "the stream's profile");
             for (frame, expect_keyframe) in [(0, true), (1, false)] {
                 for plane in encoder.planes() {
                     plane.fill(100 + frame * 50);
