@@ -41,6 +41,7 @@ unsafe extern "C" {
 /// once it is sharp, so it is made sharper than moving ones, which would cost that much on every frame.
 const MOVING_QUALITY: c_int = 20;
 pub const STILL_QUALITY: u32 = 12;
+pub const VAAPI: &str = "vaapi";
 
 // VA-API H.264 uses a fixed quantiser until it hits the rate cap. Leave
 // room for bursts so a small shortfall doesn't force a resolution cut.
@@ -363,7 +364,6 @@ mod tests {
     /// Held by a test while it uses the GPU's encoder, which only one can have at a time.
     static GPU: Mutex<()> = Mutex::new(());
 
-    const VAAPI: &str = "vaapi";
     const NVENC: &str = "nvenc";
     fn setup() -> Setup {
         Setup::new(640, 480, 60, 2000, 0)

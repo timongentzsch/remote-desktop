@@ -126,8 +126,9 @@ impl Rest {
     }
 }
 
-/// Leave room for motion and the keyframe when increasing resolution.
-const GROWTH_SHARE: f64 = 0.8;
+/// Leave room for motion and a keyframe when growing. Tolerate the same
+/// margin before forcing a resize on a slower source.
+const RESIZE_SHARE: f64 = 0.8;
 /// A larger budget can shorten the cooldown for a size that proved too expensive.
 const RECOVERY_GAIN: f64 = 1.5;
 
@@ -174,7 +175,7 @@ impl Weighed {
         let ratio = next as f64 / height as f64;
         let growth = ratio * ratio.sqrt();
         let per_second = self.bytes as f64 * fps as f64 / self.frames as f64;
-        per_second * growth <= crate::rate::bytes_per_second(kbps) as f64 * GROWTH_SHARE
+        per_second * growth <= crate::rate::bytes_per_second(kbps) as f64 * RESIZE_SHARE
     }
 }
 
@@ -382,11 +383,23 @@ impl Stream {
         if rate >= self.settings.kbps / 2 {
             return;
         }
-        // A cut to spare capacity need not disturb a light workload. A repair
-        // can cost a full keyframe even when the preceding motion was cheap.
-        if !self.repair_requested()
-            && (self.weighed.span.is_zero() || crate::rate::kbps(self.weighed.bytes, self.weighed.span) <= rate as f64)
+        let sample = &self.weighed;
+        let demand = if sample.span.is_zero() { 0.0 } else { crate::rate::kbps(sample.bytes, sample.span) };
+        // VA-API budgets each frame at the viewer's cap. For slower motion
+        // near the new budget, try the measured cadence before paying for a
+        // resize and a keyframe. A fast source restores the cap immediately.
+        let fps = sample.motion_fps(self.settings.fps);
+        if fps < self.settings.fps
+            && demand * RESIZE_SHARE <= rate as f64
+            && self.encoder.as_ref().is_some_and(|e| e.name == encode::VAAPI && e.codec == encode::Codec::H264)
+            && !self.shared.fresh.load(Ordering::Acquire)
+            && self.shared.confirmed.load(Ordering::Relaxed) != 0
         {
+            self.motion_fps = fps;
+            return;
+        }
+        // A repair can cost a full keyframe even when preceding motion was cheap.
+        if !self.repair_requested() && demand <= rate as f64 {
             return;
         }
         let from = self.settings.height.unwrap_or_else(|| self.fit_display(self.screen).1);
@@ -905,6 +918,31 @@ mod tests {
         stream.weighed = Weighed::default();
         stream.fit_cut(200);
         assert_eq!(stream.settings.height, Some(360));
+    }
+
+    #[test]
+    fn a_marginal_cut_can_use_spare_frame_time_until_motion_accelerates() {
+        let settings = Settings { kbps: 4000, ..auto_size_settings() };
+        let shared = Arc::new(Shared::default());
+        let mut stream = Stream::new(settings, shared.clone(), Box::new(|_| true));
+        stream.open(640, 720).unwrap();
+        shared.confirmed.store(1, Ordering::Relaxed);
+        stream.weighed = Weighed {
+            span: Duration::from_secs(1),
+            frames: 30,
+            bytes: crate::rate::bytes_per_second(1400),
+            ..Weighed::default()
+        };
+        stream.fit_cut(1200);
+        if stream.encoder.as_ref().unwrap().name == encode::VAAPI {
+            assert!(!stream.reopen);
+            assert_eq!(stream.motion_fps, 30);
+            stream.last_picture = Some(Instant::now());
+            stream.picture(&vec![90; 640 * 720 * 4], 640 * 4, 640, 720, 0);
+            assert_eq!(stream.motion_fps, 60);
+            stream.fit_cut(500);
+        }
+        assert!(stream.reopen);
     }
 
     #[test]
