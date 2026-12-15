@@ -20,14 +20,16 @@ const BLOCK: usize = 64;
 /// lost by chance. At 60 frames a second that is a frame every few minutes, which costs a moment's standstill.
 const GOES_MISSING: f64 = 1e-4;
 
-/// Products in the field of 256 elements that x^8 + x^4 + x^3 + x^2 + 1 defines, and each element's inverse.
+/// Products in the field of 256 elements that x^8 + x^4 + x^3 + x^2 + 1 defines, each element's inverse,
+/// and 4-bit nibble tables for SIMD shuffle multiplication.
 const ELEMENTS: usize = u8::MAX as usize + 1;
-type Field = ([[u8; ELEMENTS]; ELEMENTS], [u8; ELEMENTS]);
+type Field = ([[u8; ELEMENTS]; ELEMENTS], [u8; ELEMENTS], [[u8; 16]; ELEMENTS], [[u8; 16]; ELEMENTS]);
 static FIELD: Field = field();
 
 const fn field() -> Field {
     const POLYNOMIAL: u16 = 0x11D;
     let (mut products, mut inverses) = ([[0u8; ELEMENTS]; ELEMENTS], [0u8; ELEMENTS]);
+    let (mut low, mut high) = ([[0u8; 16]; ELEMENTS], [[0u8; 16]; ELEMENTS]);
     let mut a = 1;
     while a < products.len() {
         let mut b = 1;
@@ -41,9 +43,15 @@ const fn field() -> Field {
             }
             b += 1;
         }
+        let mut nibble = 0;
+        while nibble < 16 {
+            low[a][nibble] = products[a][nibble];
+            high[a][nibble] = products[a][nibble << 4];
+            nibble += 1;
+        }
         a += 1;
     }
-    (products, inverses)
+    (products, inverses, low, high)
 }
 
 /// What shard `shard` of a block is multiplied by in its spare `spare`.
@@ -51,12 +59,101 @@ fn factor(spare: usize, shard: usize) -> u8 {
     FIELD.1[shard ^ (ELEMENTS - 1 - spare)]
 }
 
+fn add_scalar(to: &mut [u8], from: &[u8], factor: u8) {
+    let products = &FIELD.0[factor as usize];
+    for (to, &from) in to.iter_mut().zip(from) {
+        *to ^= products[from as usize];
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn add_neon(to: &mut [u8], from: &[u8], low: &[u8; 16], high: &[u8; 16]) -> usize {
+    use std::arch::aarch64::*;
+    let (mut i, len) = (0, to.len().min(from.len()));
+    unsafe {
+        let (t_lo, t_hi, mask) = (vld1q_u8(low.as_ptr()), vld1q_u8(high.as_ptr()), vdupq_n_u8(0x0F));
+        while i + 16 <= len {
+            let x = vld1q_u8(from.as_ptr().add(i));
+            let lo = vqtbl1q_u8(t_lo, vandq_u8(x, mask));
+            let hi = vqtbl1q_u8(t_hi, vshrq_n_u8::<4>(x));
+            let cur = vld1q_u8(to.as_ptr().add(i));
+            vst1q_u8(to.as_mut_ptr().add(i), veorq_u8(cur, veorq_u8(lo, hi)));
+            i += 16;
+        }
+    }
+    i
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn add_ssse3(to: &mut [u8], from: &[u8], low: &[u8; 16], high: &[u8; 16]) -> usize {
+    use std::arch::x86_64::*;
+    let (mut i, len) = (0, to.len().min(from.len()));
+    unsafe {
+        let t_lo = _mm_loadu_si128(low.as_ptr().cast());
+        let t_hi = _mm_loadu_si128(high.as_ptr().cast());
+        let mask = _mm_set1_epi8(0x0F);
+        while i + 16 <= len {
+            let x = _mm_loadu_si128(from.as_ptr().add(i).cast());
+            let lo = _mm_shuffle_epi8(t_lo, _mm_and_si128(x, mask));
+            let hi = _mm_shuffle_epi8(t_hi, _mm_and_si128(_mm_srli_epi16::<4>(x), mask));
+            let cur = _mm_loadu_si128(to.as_ptr().add(i).cast());
+            _mm_storeu_si128(to.as_mut_ptr().add(i).cast(), _mm_xor_si128(cur, _mm_xor_si128(lo, hi)));
+            i += 16;
+        }
+    }
+    i
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_avx2(to: &mut [u8], from: &[u8], low: &[u8; 16], high: &[u8; 16]) -> usize {
+    use std::arch::x86_64::*;
+    let (mut i, len) = (0, to.len().min(from.len()));
+    unsafe {
+        let t_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(low.as_ptr().cast()));
+        let t_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(high.as_ptr().cast()));
+        let mask = _mm256_set1_epi8(0x0F);
+        while i + 32 <= len {
+            let x = _mm256_loadu_si256(from.as_ptr().add(i).cast());
+            let lo = _mm256_shuffle_epi8(t_lo, _mm256_and_si256(x, mask));
+            let hi = _mm256_shuffle_epi8(t_hi, _mm256_and_si256(_mm256_srli_epi16::<4>(x), mask));
+            let cur = _mm256_loadu_si256(to.as_ptr().add(i).cast());
+            _mm256_storeu_si256(to.as_mut_ptr().add(i).cast(), _mm256_xor_si256(cur, _mm256_xor_si256(lo, hi)));
+            i += 32;
+        }
+    }
+    i
+}
+
 /// Adds `factor` times `from` to `to`.
 fn add(to: &mut [u8], from: &[u8], factor: u8) {
-    let products = &FIELD.0[factor as usize];
-    for (to, from) in to.iter_mut().zip(from) {
-        *to ^= products[*from as usize];
+    if factor == 0 {
+        return;
     }
+    if factor == 1 {
+        for (to, &from) in to.iter_mut().zip(from) {
+            *to ^= from;
+        }
+        return;
+    }
+    let (low, high) = (&FIELD.2[factor as usize], &FIELD.3[factor as usize]);
+    #[allow(unused_mut)]
+    let mut done = 0;
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        done = unsafe { add_neon(to, from, low, high) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            done = unsafe { add_avx2(to, from, low, high) };
+        } else if std::arch::is_x86_feature_detected!("ssse3") {
+            done = unsafe { add_ssse3(to, from, low, high) };
+        }
+    }
+    add_scalar(&mut to[done..], &from[done..], factor);
 }
 
 /// Count losses before the k-th successful delivery. Each term adds the chance of needing exactly
@@ -235,6 +332,21 @@ mod tests {
                 } else {
                     assert_eq!(&after, before);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn simd_add_matches_scalar_reference_for_all_factors_and_lengths() {
+        for len in [0, 1, 15, 16, 17, 31, 32, 33, 1187] {
+            let from = noise(len);
+            let initial = noise(len + 17)[17..].to_vec();
+            for factor in 0..=u8::MAX {
+                let mut got = initial.clone();
+                let mut expected = initial.clone();
+                add(&mut got, &from, factor);
+                add_scalar(&mut expected, &from, factor);
+                assert_eq!(got, expected, "mismatch at len={len}, factor={factor}");
             }
         }
     }

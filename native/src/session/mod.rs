@@ -435,7 +435,7 @@ fn send(
     let (mut written, mut patience) = (0, LOOK);
     let (mut reported, mut frames, mut sending, mut send) = (Instant::now(), 0, Duration::ZERO, 0.0);
     let mut datagrams = link.map(Datagrams::new);
-    let (mut by_udp, mut kbps) = (false, rate::start(ceiling));
+    let (mut by_udp, mut kbps, mut offer) = (false, rate::start(ceiling), rate::start(ceiling));
     // How many bytes of sound went out since the last report, and the rate that made, in kbit/s.
     let (mut spoken, mut sound) = (0, 0);
     let mut surplus = 0.0; // what a probe offers beyond the rate (see `rate::Verdict`)
@@ -464,7 +464,7 @@ fn send(
         let mut udp = datagrams.as_mut().filter(|_| by_udp);
         let patient = Duration::from_millis(shared.patience.load(Ordering::Relaxed).into());
         let room = match &mut udp {
-            Some(udp) => udp.has_room(Instant::now(), kbps, patient),
+            Some(udp) => udp.has_room(Instant::now(), offer, patient),
             None => controller.tcp_room(Instant::now(), written, report, patient),
         };
         let available = if room {
@@ -481,14 +481,14 @@ fn send(
             (Next::Video(piece, ready, frame), udp) => {
                 (left, sending) = (1, sending + ready.elapsed());
                 if let Some(udp) = udp {
-                    udp.piece(piece, frame, kbps, surplus);
+                    udp.piece(piece, frame, kbps, offer, surplus);
                     None
                 } else {
                     Some(ws::frame(ws::BINARY, &piece))
                 }
             }
             (Next::Sound(packet), Some(udp)) => {
-                spoken += udp.sound(packet, kbps);
+                spoken += udp.sound(packet, kbps, offer);
                 None
             }
             (Next::Sound(packet), None) => {
@@ -532,7 +532,7 @@ fn send(
         }
         let mut verdict = controller.step(&reading);
         let cut = kbps.saturating_sub(verdict.kbps) > kbps / REPAIR_CUT_DIVISOR;
-        (kbps, surplus) = (verdict.kbps, verdict.surplus);
+        (kbps, offer, surplus) = (verdict.kbps, verdict.offer, verdict.surplus);
         // The rate is what the link is given in all. Sound takes its part of that, which on a slow link is
         // no small one, though never most; and over UDP the spare datagrams take their share of the rest.
         let share = udp.as_ref().map_or(1.0, |udp| udp.share());
@@ -583,7 +583,7 @@ fn send(
             match &mut udp {
                 Some(udp) => {
                     let size = udp.link.room();
-                    udp.send((0..due.div_ceil(size)).map(|_| padding(size)).collect(), kbps);
+                    udp.send((0..due.div_ceil(size)).map(|_| padding(size)).collect(), kbps, offer);
                 }
                 None => written += write(&ws::frame(ws::BINARY, &padding(due)))?,
             }

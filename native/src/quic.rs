@@ -256,8 +256,9 @@ pub struct Link {
     waiting: Mutex<VecDeque<Vec<u8>>>,
     /// How many bytes are waiting there.
     queued: AtomicU64,
-    /// The session's bitrate in kbit/s, by which its datagrams are paced.
+    /// The session's bitrate in kbit/s, and the active probe offer if higher.
     kbps: AtomicU32,
+    offer: AtomicU32,
     /// What the client's connection counts, while one is bound to this link.
     counts: Mutex<Option<Arc<Counts>>>,
     /// The largest datagram the connection takes, in bytes.
@@ -302,8 +303,9 @@ impl Link {
     }
 
     /// Queues datagrams for the client. They leave paced by the bitrate given.
-    pub fn send(&self, datagrams: impl IntoIterator<Item = Vec<u8>>, kbps: u32) -> usize {
+    pub fn send(&self, datagrams: impl IntoIterator<Item = Vec<u8>>, kbps: u32, offer: u32) -> usize {
         self.kbps.store(kbps, Ordering::Relaxed);
+        self.offer.store(offer, Ordering::Relaxed);
         let mut waiting = self.waiting.lock().unwrap();
         let mut bytes = 0;
         for datagram in datagrams {
@@ -350,8 +352,9 @@ impl Link {
     }
 
     /// Prioritize sound over video without reversing a burst of audio packets.
-    pub fn send_sound(&self, datagram: Vec<u8>, kbps: u32) {
+    pub fn send_sound(&self, datagram: Vec<u8>, kbps: u32, offer: u32) {
         self.kbps.store(kbps, Ordering::Relaxed);
+        self.offer.store(offer, Ordering::Relaxed);
         let mut waiting = self.waiting.lock().unwrap();
         self.queued.fetch_add(datagram.len() as u64, Ordering::Relaxed);
         let at = waiting.partition_point(|packet| packet.first() == Some(&crate::ws::SOUND));
@@ -396,6 +399,23 @@ impl Endpoint {
     /// Serves the bound UDP socket on a thread of its own; `tailnet_only` as in `server::Host`.
     pub fn open(socket: UdpSocket, tailnet_only: bool) -> io::Result<Self> {
         socket.set_nonblocking(true)?;
+        // Best-effort larger socket buffers prevent silent kernel drops on high-rate keyframes or probe bursts.
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let buf: libc::c_int = 2 * 1024 * 1024;
+            for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+                unsafe {
+                    libc::setsockopt(
+                        socket.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        opt,
+                        (&raw const buf).cast(),
+                        size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                }
+            }
+        }
         let port = socket.local_addr()?.port();
         let started = Instant::now();
         let counters = Arc::new(Counters { started, latest: None.into() });
@@ -431,6 +451,7 @@ impl Endpoint {
             waiting: VecDeque::new().into(),
             queued: 0.into(),
             kbps: 0.into(),
+            offer: 0.into(),
             counts: None.into(),
             room: u32::from(SMALLEST_DATAGRAM).into(),
             status: u64::MAX.into(),
@@ -501,8 +522,13 @@ impl Client {
         }
         let link = self.link.as_ref()?;
         // A burst of recovery packets can overflow the same queue that lost the picture.
-        let factor = if link.status().1 == NOTHING { PACE } else { 1 };
-        let pace = (crate::rate::bytes_per_second(link.kbps.load(Ordering::Relaxed)) * factor) as f64;
+        let kbps = link.kbps.load(Ordering::Relaxed);
+        let offer = link.offer.load(Ordering::Relaxed).max(kbps);
+        let pace = if link.status().1 == NOTHING {
+            (crate::rate::bytes_per_second(kbps) * PACE).max(crate::rate::bytes_per_second(offer) * 5 / 4)
+        } else {
+            crate::rate::bytes_per_second(kbps)
+        } as f64;
         self.allowance = (self.allowance + pace * now.duration_since(self.paced).as_secs_f64()).min(BURST);
         self.paced = now;
         if let Some(room) = self.quic.datagrams().max_size() {

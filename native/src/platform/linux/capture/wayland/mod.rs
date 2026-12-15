@@ -180,6 +180,7 @@ impl Capture {
         // The file is the compositor's copy once sent; this one closes when it goes.
         let file = unsafe { OwnedFd::from_raw_fd(gpu.fd) };
         if !on_gpu.contains(&(gpu.format, gpu.modifier)) {
+            self.gpu_refused = true;
             return false;
         }
         let asked = Asked { opened, width, height, stride: gpu.pitch as usize };
@@ -244,6 +245,14 @@ impl Capture {
                     flip(memory.bytes(), pixels.stride, pixels.height);
                 }
                 self.stream.picture(memory.bytes(), pixels.stride, pixels.width, pixels.height, movement);
+                // Re-acquire zero-copy GPU capture once motion drops out of stacked 4:4:4.
+                if self.dmabuf.is_some()
+                    && !self.gpu_refused
+                    && matches!(self.protocol, Protocol::Standard(_))
+                    && self.stream.prefers_gpu()
+                {
+                    self.pixels = None;
+                }
             }
             // A buffer of an encoder that is gone makes way for one of the new encoder's.
             &mut Store::Gpu(opened) => {

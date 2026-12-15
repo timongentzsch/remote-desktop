@@ -27,6 +27,11 @@ fn repair_delay(bytes: usize, kbps: u32) -> Duration {
     Duration::from_secs_f64(bytes as f64 / rate::bytes_per_second(kbps).max(1) as f64).min(STUCK).saturating_sub(ASKED)
 }
 
+/// Bound packets in flight to one uncongested round trip at `pace` plus a burst headroom.
+fn flight_budget(pace: u64, shortest: Duration) -> u64 {
+    (u128::from(pace) * shortest.as_micros() / 1_000_000) as u64 + rate::UDP_HEADROOM
+}
+
 /// Per-piece decay of the measured payload and wire sizes.
 const KEPT: f64 = 0.95;
 const MEASURE: Duration = Duration::from_secs(1);
@@ -144,15 +149,15 @@ impl<'a> Datagrams<'a> {
         }
     }
 
-    pub(super) fn send(&mut self, datagrams: Vec<Vec<u8>>, kbps: u32) -> usize {
-        let bytes = self.link.send(datagrams, kbps);
+    pub(super) fn send(&mut self, datagrams: Vec<Vec<u8>>, kbps: u32, offer: u32) -> usize {
+        let bytes = self.link.send(datagrams, kbps, offer);
         self.written += bytes as u64;
         bytes
     }
 
     /// Substitute parity for probe padding. Exclude it from the normal repair budget.
     /// Prefix recovery frames with the piece number of their reference.
-    pub(super) fn piece(&mut self, mut piece: Vec<u8>, frame: Option<Frame>, kbps: u32, surplus: f64) {
+    pub(super) fn piece(&mut self, mut piece: Vec<u8>, frame: Option<Frame>, kbps: u32, offer: u32, surplus: f64) {
         // UDP starts at a configuration, skipping the file header. Deliver each decoder
         // reset with its keyframe so a lost picture cannot acknowledge an empty reset.
         let Some(Frame { id, after }) = frame else {
@@ -180,7 +185,7 @@ impl<'a> Datagrams<'a> {
         if standalone {
             self.link.discard_video();
         }
-        let took = self.send(datagrams, kbps);
+        let took = self.send(datagrams, kbps, offer);
         if standalone {
             self.since = Instant::now() + repair_delay(took, kbps);
         } else if !self.behind() {
@@ -192,11 +197,11 @@ impl<'a> Datagrams<'a> {
         self.pieces += 1;
     }
 
-    pub(super) fn sound(&mut self, message: Vec<u8>, kbps: u32) -> u64 {
+    pub(super) fn sound(&mut self, message: Vec<u8>, kbps: u32, offer: u32) -> u64 {
         let datagram = self.spoken.pack(message, self.link.room(), Instant::now() < self.pair_until);
         let bytes = datagram.len() as u64;
         self.written += bytes;
-        self.link.send_sound(datagram, kbps);
+        self.link.send_sound(datagram, kbps, offer);
         bytes
     }
 
@@ -235,7 +240,7 @@ impl<'a> Datagrams<'a> {
         let done = self.written.saturating_sub(fared.under_way) + pace * STRAGGLERS / 1000;
         let overdue = self.given.front().is_some_and(|&(at, given)| now.duration_since(at) >= deadline && done < given);
         // Bound the queue even before the deadline, using one uncongested round trip plus a burst.
-        let budget = pace * fared.shortest.as_millis() as u64 / 1000 + rate::UDP_HEADROOM;
+        let budget = flight_budget(pace, fared.shortest);
         (!overdue && fared.under_way <= budget)
             || self.given.back().is_some_and(|&(at, _)| {
                 // Lost tails can stay in flight for several RTTs. Allow one new frame to elicit
@@ -323,6 +328,13 @@ impl Audio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flight_budget_preserves_submillisecond_lan_rtt() {
+        let pace = rate::bytes_per_second(30_000);
+        let sub_ms = Duration::from_micros(900);
+        assert!(flight_budget(pace, sub_ms) > rate::UDP_HEADROOM);
+    }
 
     #[test]
     fn repair_wait_tracks_the_wire_size_but_has_a_deadline() {

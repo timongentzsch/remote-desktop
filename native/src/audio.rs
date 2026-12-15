@@ -37,12 +37,14 @@ impl Sound {
     /// Takes the next interleaved samples, as many as there are, and sends each frame that is complete.
     pub fn take(&mut self, samples: impl IntoIterator<Item = i16>) -> Result<(), String> {
         self.samples.extend(samples);
-        while self.samples.len() >= FRAME_SAMPLES * CHANNELS {
-            let frame: Vec<i16> = self.samples.drain(..FRAME_SAMPLES * CHANNELS).collect();
+        let frame_len = FRAME_SAMPLES * CHANNELS;
+        while self.samples.len() >= frame_len {
+            let frame = &self.samples[..frame_len];
             if frame.iter().any(|&sample| sample != 0) {
-                let size = self.encoder.encode(&frame, &mut self.encoded)?;
+                let size = self.encoder.encode(frame, &mut self.encoded)?;
                 (self.packet)(&self.encoded[..size]);
             }
+            self.samples.drain(..frame_len);
         }
         Ok(())
     }

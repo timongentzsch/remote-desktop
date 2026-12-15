@@ -63,20 +63,44 @@ pub fn bgrx_to_yuv(
 fn stack(colour: &[u8], (width, height): (usize, usize), [y, u, v]: [&mut [u8]; 3]) {
     let (full_u, full_v) = colour.split_at(width * height);
     let (half_width, half_height) = (width / 2, height / 2);
+    let (_, y_bottom) = y.split_at_mut(height * width);
+    let (y_u, y_v) = y_bottom.split_at_mut(half_height * width);
+    let (u_top, u_bot) = u.split_at_mut(half_height * half_width);
+    let (v_top, v_bot) = v.split_at_mut(half_height * half_width);
+
     for row in 0..half_height {
-        let (even, odd) = (2 * row * width, (2 * row + 1) * width);
-        let (top, bottom) = (row * half_width, (half_height + row) * half_width);
-        let tile = |quarter: usize| (height + quarter * half_height + row) * width;
-        for column in 0..half_width {
-            let (left, right) = (2 * column, 2 * column + 1);
-            u[top + column] = full_u[even + left];
-            v[top + column] = full_v[even + left];
-            u[bottom + column] = full_u[odd + right];
-            v[bottom + column] = full_v[odd + right];
-            y[tile(0) + column] = full_u[even + right];
-            y[tile(0) + half_width + column] = full_u[odd + left];
-            y[tile(1) + column] = full_v[even + right];
-            y[tile(1) + half_width + column] = full_v[odd + left];
+        let (u_even, u_odd) = (&full_u[2 * row * width..][..width], &full_u[(2 * row + 1) * width..][..width]);
+        let (v_even, v_odd) = (&full_v[2 * row * width..][..width], &full_v[(2 * row + 1) * width..][..width]);
+        let u_dst_top = &mut u_top[row * half_width..][..half_width];
+        let u_dst_bot = &mut u_bot[row * half_width..][..half_width];
+        let v_dst_top = &mut v_top[row * half_width..][..half_width];
+        let v_dst_bot = &mut v_bot[row * half_width..][..half_width];
+        let (yu_left, yu_right) = y_u[row * width..][..width].split_at_mut(half_width);
+        let (yv_left, yv_right) = y_v[row * width..][..width].split_at_mut(half_width);
+
+        for (((ue, uo), (ve, vo)), ((((ut, ub), (vt, vb)), (yul, yur)), (yvl, yvr))) in u_even
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(u_odd.as_chunks::<2>().0)
+            .zip(v_even.as_chunks::<2>().0.iter().zip(v_odd.as_chunks::<2>().0))
+            .zip(
+                u_dst_top
+                    .iter_mut()
+                    .zip(u_dst_bot.iter_mut())
+                    .zip(v_dst_top.iter_mut().zip(v_dst_bot.iter_mut()))
+                    .zip(yu_left.iter_mut().zip(yu_right.iter_mut()))
+                    .zip(yv_left.iter_mut().zip(yv_right.iter_mut())),
+            )
+        {
+            *ut = ue[0];
+            *vt = ve[0];
+            *ub = uo[1];
+            *vb = vo[1];
+            *yul = ue[1];
+            *yur = uo[0];
+            *yvl = ve[1];
+            *yvr = vo[0];
         }
     }
 }
