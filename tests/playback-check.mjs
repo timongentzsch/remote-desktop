@@ -71,6 +71,19 @@ key(0, false);
 key(0, true);
 move(7);
 assert.equal(delay, DRAG_WAIT);
+move(8);
+timer(); // A moving finger is still waiting for the first picture.
+assert.equal(shown.id, 6);
+followDrag(7);
+assert.equal(shown.id, 7);
+key(0, false);
+key(0, true);
+move(9);
+move(10);
+timer();
+move(11);
+timer();
+assert.equal(shown.id, 11); // Even the first picture has a bounded wait.
 finishDrag();
 assert.equal(timer, undefined);
 

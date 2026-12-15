@@ -191,6 +191,8 @@ await withPhone(process.argv[2], async ({ command, connect, evaluate, reload }) 
       return { id: moves & MASK24, position: aim };
     };
     const first = step(), lost = step(), last = step();
+    // Keep the pointer on the last picture even if the first echo takes longer than a still-screen timeout.
+    await new Promise(resolve => setTimeout(resolve, dragWait + 30));
     const waiting = error(CENTRE);
     followDrag(first.id);
     await new Promise(resolve => setTimeout(resolve, DRAG_WAIT + 30));

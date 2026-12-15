@@ -1893,8 +1893,9 @@ function waitForDrag(extend = true) {
   // A new gesture on a still desktop still gets the shorter fallback.
   const synced = touch?.immediate === false, waitingAt = aim;
   if (drag.size) dragTimer = setTimeout(() => {
-    // Keep a moving gesture locked to video through an extended loss burst.
-    if (extend && synced && touch?.immediate === false && buttonHeld() && aim !== waitingAt) return waitForDrag(false);
+    // The first echo can also arrive late. Give an ongoing drag one extra
+    // interval before switching to local motion. A stationary finger never waits twice.
+    if (extend && touch && !touch.immediate && buttonHeld() && aim !== waitingAt) return waitForDrag(false);
     if (touch && !touch.immediate) {
       // Keep the IDs through the fallback so a delayed first picture can still anchor the pointer.
       touch.immediate = true;
@@ -2111,7 +2112,7 @@ function agentSetup() {
   $('agent-command').textContent = {
     claude: `claude mcp add --scope user --transport http ${name} ${url}`,
     codex: `codex mcp add ${name} --url ${url}`,
-    opencode: `opencode mcp add --global ${name} --url ${url}`,
+    opencode: `opencode mcp add ${name} --global --url ${url}`,
     url,
   }[client];
   $('agent-hint').textContent = client === 'url' ? 'Use this Streamable HTTP URL' : 'Run once in a terminal to update your user config';

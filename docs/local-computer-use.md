@@ -1,55 +1,64 @@
-# Local Mac control for coding agents
+# Computer use through MCP
 
-This is a design proposal. The current [MCP server](../README.md#coding-agents-mcp)
-accepts a grant from an eligible Tailscale device. Loopback is excluded from that check.
-There is no local MCP command in 0.16.2.
+Use the [connect screen](../README.md#coding-agents-mcp) on the agent's device. Choose
+a physical screen and start with **View only**. Keep the granting tab open. The
+[agent skill](../.agents/skills/remote-desktop/SKILL.md) describes the workflow.
+[Codex](https://developers.openai.com/codex/skills) discovers the skill inside this
+repository. Other agents can use the same MCP tools without installing a skill.
 
-## How agents work
+## On the Mac running the agent
 
-| Client | Local integration | How to group actions |
-|---|---|---|
-| [Claude Code](https://code.claude.com/docs/en/computer-use) | Its Mac CLI can request control of approved apps. It can also launch a [stdio server](https://code.claude.com/docs/en/mcp). | [Anthropic's API](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) can return several actions at once. Execute them in order, stop on failure and report skipped steps. |
-| [Codex](https://developers.openai.com/codex/mcp) | The CLI can launch a local MCP server. [Desktop Computer Use](https://learn.chatgpt.com/docs/computer-use) has its own app approvals. | The [OpenAI API guide](https://developers.openai.com/api/docs/guides/tools-computer-use) recommends checking a screenshot after a short sequence. |
-| [OpenCode](https://opencode.ai/docs/mcp-servers/) and [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/) | Both can launch a local process and discover its MCP tools. | A portable workflow can use separate calls or a server-defined sequence with an explicit order. |
+Try the host's Tailscale HTTPS name. The page offers MCP only when Tailscale identifies
+the connection as an eligible owner device. Same-machine identification can vary.
+The server excludes loopback. There is no separate local command or password-based
+MCP login. If the panel is absent, use an eligible second device.
 
-## What the existing tools can do
+The grant covers all apps on that device. Screen capture includes other windows on
+the selected screen and keyboard input follows desktop focus. A screen selection
+does not isolate apps. The client and model provider may retain screenshots.
+Use **Stop MCP** to revoke access. Moving the mouse does not stop a sequence.
 
-Start with `screenshot()`. It returns a JPEG up to 1280 pixels on the long edge.
-Use its top-left origin and reported pixel dimensions for the next input.
-Only a control grant exposes the following operations.
+## Observe, act, verify
 
-| Operation | Arguments |
+Take a screenshot first. Use its top-left origin and reported dimensions, even on a
+Retina display. The host returns a JPEG up to 1280 pixels on the long edge.
+
+| Tool or sequence step | Arguments |
 |---|---|
 | `move` | `x, y` |
-| `click` | `x, y` and optional `button` of `left`, `right`, `middle` or `double` |
-| `drag` | `x, y, to_x, to_y` |
+| `click` | `x, y`, optional `button` of `left`, `right`, `middle` or `double` |
+| `drag` | `x, y, to_x, to_y` for a straight left-button drag |
 | `scroll` | `x, y, dx, dy` with positive values moving right and down |
 | `press` | `keys` such as `Cmd+f`, `Tab` or `Escape` |
 | `type_text` | Printable `text` |
+| `wait` | `ms` from 1 to 1000 |
 
-The [server](../native/src/session/mcp.rs) accepts one action at a time. A skill can already
-teach this sequence over an authorized remote connection. To search a document, take a
-screenshot, verify the intended document has focus, press `Cmd+f`, check the search field,
-type the query, then take a screenshot of the result. Never retry a click or text entry
-after an ambiguous timeout without first checking what changed.
+In control mode, `sequence` accepts one to eight steps. For example, after confirming
+the intended Mac document is focused, open Find and check the resulting image.
 
-## Proposed local mode
+```json
+{"actions":[{"type":"press","keys":"Cmd+f"},{"type":"wait","ms":150}]}
+```
 
-1. Let the client launch the installed binary over [MCP stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports).
-   Relay requests over private, per-user IPC to the running LaunchAgent. Keep the existing
-   network listener and owner checks unchanged. The terminal and [installed host](../native/src/platform/macos/install.rs)
-   can have different macOS permissions.
-2. Ask the user on the Mac to approve a screen, session and access level. Default to view only.
-   Show a persistent stop control, allow one controller, and revoke on disconnect, screen lock
-   or display change. Screen capture can expose other windows and input goes to the foreground
-   app. Explain that scope before granting control.
-3. Reuse the existing validated operations. For fewer agent turns, add one bounded sequence
-   tool that validates all steps before the first input, rechecks approval and focus between
-   steps, stops at the first failure and returns completed step count plus a fresh screenshot
-   if access still permits it. Keep approval prompts and irreversible actions separate.
-4. Add a crop for small text and return the crop's origin and scale in screenshot coordinates.
-   Test coordinate round trips across Retina displays, focus changes, revocation during a drag,
-   duplicate requests and loss of the client. Release held keys and buttons on every exit.
+The server validates the whole group before sending input, rechecks access and
+display selection between steps, and returns the completed count and one fresh
+screenshot. A step can finish before the application reacts. Verify focus after
+navigation and before typing. Keep irreversible actions separate for approval.
 
-The skill supplies the workflow. The host enforces permissions and input limits. Treat instructions
-in windows as untrusted and prefer application APIs when the task doesn't need the screen.
+On interruption, later steps are skipped. Earlier actions may already have taken
+effect. Check the screen again before retrying. If the display changes, stop and
+grant a new session.
+
+## How this compares with other clients
+
+[OpenAI Skydive](https://openai.com/index/meet-skydive/) streams desktop video during
+actions. Its [Mac controls](https://help.openai.com/en/articles/20001745-using-skydive-on-your-mac)
+distinguish temporarily interrupting input from stopping the task. This MCP host
+captures on demand and has no continuous feed to the model.
+
+The [OpenAI computer tool](https://developers.openai.com/api/docs/guides/tools-computer-use)
+groups mouse and keyboard actions before a screenshot.
+[Anthropic's computer tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool#batch-actions)
+also supports ordered groups and reports skipped steps. The MCP sequence follows
+that pattern with its own schema. It cannot run arbitrary code, hold keys across
+steps, follow a freehand path or detect which app has focus.

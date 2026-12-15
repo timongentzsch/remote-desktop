@@ -26,6 +26,11 @@
 #define RENDER_FIRST 128
 #define RENDER_NODES 8
 #define ENTRYPOINT VAEntrypointEncSlice
+/* Balanced H.264 motion estimation spends fewer bits on moving windows.
+   Keep the fast path for HEVC and workloads above the tested 60 Hz phone budget. */
+#define BALANCED_PIXELS_PER_SECOND (1920LL * 1280 * 60)
+#define BALANCED 4
+#define FASTEST 7
 /* The coarsest quantiser; and how much smaller a frame comes out a quantiser step coarser, about: six steps
    halve it, so 2^(1/6). */
 #define MOST_QP 51
@@ -190,7 +195,9 @@ int vaapi_add_packed(struct vaapi *encoder, unsigned kind, const uint8_t *nal, i
    sequence, as ffmpeg's encoders give them too. */
 static int add_idr(struct vaapi *encoder, VABufferID *buffers, int *count)
 {
-    VAEncMiscParameterBufferQualityLevel speed = { .quality_level = SPEED };
+    int balanced = encoder->codec->codec == CODEC_H264
+        && (int64_t)encoder->width * encoder->height * encoder->base.fps <= BALANCED_PIXELS_PER_SECOND;
+    VAEncMiscParameterBufferQualityLevel speed = { .quality_level = balanced ? BALANCED : FASTEST };
     uint8_t joined[MOST_PARAMETER_SETS * BITS_ROOM * 2];
     int size = 0;
     for (int at = 0; at < encoder->header_count; at++) {
@@ -268,7 +275,13 @@ static int encode_at(struct vaapi *encoder, int idr, int current, int qp)
     if (va.vaSyncSurface(display, encoder->surfaces[INPUT]) != VA_STATUS_SUCCESS
         || va.vaMapBuffer(display, encoder->coded, (void **)&segment) != VA_STATUS_SUCCESS)
         goto done;
-    /* The coded frame may come in several segments; one after another they are the byte stream. */
+    /* Convert a single segment directly from the mapping, without a staging copy. */
+    if (segment && !segment->next) {
+        size = nal_length_prefixed(&encoder->unit, segment->buf, segment->size, encoder->codec->codec);
+        va.vaUnmapBuffer(display, encoder->coded);
+        goto done;
+    }
+    /* A NAL unit may span multiple segments. */
     uint8_t *joined = NULL;
     int length = 0;
     for (VACodedBufferSegment *part = segment; part; part = part->next) {
