@@ -55,8 +55,8 @@ const STALE: Duration = Duration::from_millis(500);
 /// Check the most recent two delivery samples for a sudden drop on a busy UDP path.
 const DELIVERY_INTERVAL: Duration = Duration::from_millis(40);
 const DELIVERY_SPAN: Duration = DELIVERY_INTERVAL.saturating_mul(2);
-/// Extra UDP probe headroom for bursts between acknowledgements.
-const UNDER_WAY: u64 = 32 * 1024;
+/// Allow a burst between UDP acknowledgements, including during a probe.
+pub(crate) const UDP_HEADROOM: u64 = 32 * 1024;
 
 /// Retry after a cut. Back off exponentially on unsuccessful probes.
 const RETRY: Duration = Duration::from_secs(3);
@@ -364,11 +364,13 @@ impl Controller {
         let delivery = self.recent_delivery(reading);
         if active && let Some((rate, dropped)) = delivery {
             shedding = dropped > (1.0 - USED) * target && rate < USED * target && rate + dropped >= USED * target;
-            // Even a stream below its target can saturate a suddenly slower uplink.
-            // Require a larger queue and compare fresh delivery to actual demand.
-            falling = queued(QUEUE_LIMIT) && rate < demand * USED;
-            if shedding || falling || (building && (busy || backed_up) && rate < demand / 2.0) {
-                arrived = Some(rate);
+            // After a cut, short ACK gaps can reflect the old queue draining.
+            // Require fresh loss or a deficit over the whole window to cut again.
+            if shedding || !settling || !self.limited {
+                falling = queued(QUEUE_LIMIT) && rate < demand * USED;
+                if shedding || falling || (building && (busy || backed_up) && rate < demand / 2.0) {
+                    arrived = Some(rate);
+                }
             }
         }
         let collapse = shedding || falling || (building && arrived.is_some_and(|rate| rate < demand / 2.0));
@@ -540,7 +542,7 @@ impl Controller {
         // going on would only add delay. So would going on once the padding holds frames up.
         let slack = reading.probe_limit();
         let (margin, burst) =
-            if reading.lost.is_some() { (2 * REPORT + QUEUE_LIMIT, UNDER_WAY) } else { (REPORT + slack, 0) };
+            if reading.lost.is_some() { (2 * REPORT + QUEUE_LIMIT, UDP_HEADROOM) } else { (REPORT + slack, 0) };
         let explained = (pace * (reading.round_trip.unwrap_or_default() + margin).as_secs_f64()) as u64;
         let under_way = sent.saturating_sub(arrived.1.saturating_sub(probe.arrived.1));
         let full = rose(reading.round_trip, probe.round_trip, slack) || under_way > explained + burst;
@@ -850,8 +852,13 @@ mod tests {
     #[test]
     fn recent_delivery_detects_a_drop_hidden_by_earlier_fast_frames() {
         let start = Instant::now();
-        for (rtt, expected) in [(ROUND_TRIP, START), (ROUND_TRIP + QUEUE_LIMIT, 850)] {
+        let queued = ROUND_TRIP + QUEUE_LIMIT;
+        for (rtt, draining, expected) in [(ROUND_TRIP, false, START), (queued, false, 850), (queued, true, START)] {
             let mut c = measured(start);
+            if draining {
+                c.limited = true;
+                c.settled_at = start + SETTLING;
+            }
             c.rest(start, REST, true);
             for i in 1..=10 {
                 let bytes = i * 20_000;

@@ -43,10 +43,8 @@ const MOVING_QUALITY: c_int = 20;
 pub const STILL_QUALITY: u32 = 12;
 pub const VAAPI: &str = "vaapi";
 
-// VA-API H.264 uses a fixed quantiser until it hits the rate cap. Leave
-// room for bursts so a small shortfall doesn't force a resolution cut.
-#[cfg(target_os = "linux")]
-const VAAPI_H264_QUALITY: c_int = 22;
+// Leave room for bursts on x264 and VA-API H.264 to avoid unnecessary resolution cuts.
+const X264_VAAPI_QUALITY: c_int = 22;
 
 /// For how many milliseconds of the bitrate cap one frame may take what it allows, at most. A frame that takes
 /// more of the link's time than the client has patience for holds up those behind it, so the stream allows a
@@ -216,7 +214,7 @@ fn gpu_open(setup: &mut Setup) -> *mut Raw {
     }
     #[cfg(target_os = "linux")]
     if raw.is_null() {
-        setup.quality = VAAPI_H264_QUALITY;
+        setup.quality = X264_VAAPI_QUALITY;
         raw = unsafe { vaapi_open(setup, Codec::H264) };
     }
     raw
@@ -244,7 +242,12 @@ impl Encoder {
 
     fn open_on(gpu: bool, mut setup: Setup) -> Option<Self> {
         setup.buffer = buffer_ms(gpu, setup.buffer as u32) as c_int;
-        let raw = if gpu { gpu_open(&mut setup) } else { unsafe { software_open(&setup) } };
+        let raw = if gpu {
+            gpu_open(&mut setup)
+        } else {
+            setup.quality = X264_VAAPI_QUALITY;
+            unsafe { software_open(&setup) }
+        };
         // Built only on success: dropping an `Encoder` closes the pointer it holds.
         if raw.is_null() {
             return None;

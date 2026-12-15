@@ -231,8 +231,12 @@ impl<'a> Datagrams<'a> {
         let slack = (SWINGS * fared.swing).clamp(rate::QUEUE_WARNING, STUCK).min(patience);
         let deadline = fared.shortest + slack;
         rate::trim_history(&mut self.given, now, deadline);
-        let done = self.written.saturating_sub(fared.under_way) + rate::bytes_per_second(kbps) * STRAGGLERS / 1000;
-        self.given.front().is_none_or(|&(at, given)| now.duration_since(at) < deadline || done >= given)
+        let pace = rate::bytes_per_second(kbps);
+        let done = self.written.saturating_sub(fared.under_way) + pace * STRAGGLERS / 1000;
+        let overdue = self.given.front().is_some_and(|&(at, given)| now.duration_since(at) >= deadline && done < given);
+        // Bound the queue even before the deadline, using one uncongested round trip plus a burst.
+        let budget = pace * fared.shortest.as_millis() as u64 / 1000 + rate::UDP_HEADROOM;
+        (!overdue && fared.under_way <= budget)
             || self.given.back().is_some_and(|&(at, _)| {
                 // Lost tails can stay in flight for several RTTs. Allow one new frame to elicit
                 // an acknowledgement after both sending and delivery have fallen silent.
