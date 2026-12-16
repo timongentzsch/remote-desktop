@@ -9,11 +9,11 @@ use crate::fec;
 use crate::quic::{self, Link};
 use crate::{rate, stream};
 
-/// Budget for occasional bursts even on a clean link.
-const LEAST_LOSS: f64 = 0.01;
-/// Raise parity on a confirmed gap without inflating measured loss.
-const BURST_STEP: f64 = 0.10;
-const BURST_LIMIT: f64 = 0.20;
+/// Minimal parity floor on clean links; rely on zero-overhead paired repair first.
+const LEAST_LOSS: f64 = 0.002;
+/// Raise parity gently on a confirmed gap without inflating measured loss.
+const BURST_STEP: f64 = 0.04;
+const BURST_LIMIT: f64 = 0.12;
 /// Allow this many milliseconds of unacknowledged packets awaiting loss detection.
 const STRAGGLERS: u64 = 30;
 /// Jitter allowance in multiples of measured RTT variation.
@@ -36,6 +36,7 @@ fn flight_budget(pace: u64, shortest: Duration) -> u64 {
 const KEPT: f64 = 0.95;
 const MEASURE: Duration = Duration::from_secs(1);
 const LOSS_KEPT: f64 = 0.8;
+const LOSS_CLEAN_KEPT: f64 = 0.6;
 /// Try shared repair briefly after ordinary parity failed.
 const PAIR_WINDOW: Duration = MEASURE.saturating_mul(3);
 /// Match the browser’s recovery history (MOST_OPEN).
@@ -218,7 +219,8 @@ impl<'a> Datagrams<'a> {
             // Another connection may have taken the link, whose counts begin anew.
             let (more_sent, more_lost) = (fared.sent.saturating_sub(sent), fared.lost.saturating_sub(lost));
             let lately = more_lost as f64 / (more_sent as f64).max(1.0);
-            (self.loss, self.lately) = (lately.min(BURST_LIMIT).max(LOSS_KEPT * self.loss), lately);
+            let decay = if lately < 0.005 { LOSS_CLEAN_KEPT } else { LOSS_KEPT };
+            (self.loss, self.lately) = (lately.min(BURST_LIMIT).max(decay * self.loss), lately);
             self.counted = (now, fared.sent, fared.lost);
         }
         Some((self.written, fared))
@@ -227,26 +229,7 @@ impl<'a> Datagrams<'a> {
     /// Whether the link has taken what it was given, but for the latest and for stragglers.
     pub(super) fn has_room(&mut self, now: Instant, kbps: u32, patience: Duration) -> bool {
         let Some(fared) = self.link.fared(now) else { return true };
-        // Repeated polls while blocked add no new delivery deadline.
-        if self.given.back().is_none_or(|&(_, bytes)| bytes != self.written) {
-            self.given.push_back((now, self.written));
-        }
-        // Of the moments noted, the latest that is long enough ago says what should be done with by now.
-        // A growing queue also increases measured jitter. Do not let it extend its own deadline indefinitely.
-        let slack = (SWINGS * fared.swing).clamp(rate::QUEUE_WARNING, STUCK).min(patience);
-        let deadline = fared.shortest + slack;
-        rate::trim_history(&mut self.given, now, deadline);
-        let pace = rate::bytes_per_second(kbps);
-        let done = self.written.saturating_sub(fared.under_way) + pace * STRAGGLERS / 1000;
-        let overdue = self.given.front().is_some_and(|&(at, given)| now.duration_since(at) >= deadline && done < given);
-        // Bound the queue even before the deadline, using one uncongested round trip plus a burst.
-        let budget = flight_budget(pace, fared.shortest);
-        (!overdue && fared.under_way <= budget)
-            || self.given.back().is_some_and(|&(at, _)| {
-                // Lost tails can stay in flight for several RTTs. Allow one new frame to elicit
-                // an acknowledgement after both sending and delivery have fallen silent.
-                now.duration_since(at.max(fared.arrived.0)) >= fared.round_trip.max(ASKED)
-            })
+        check_room(&mut self.given, self.written, &fared, now, kbps, patience)
     }
 
     /// Whether the client has not got all that was sent.
@@ -271,7 +254,8 @@ impl<'a> Datagrams<'a> {
         }
         if missing != quic::NOTHING && (cut || missing >= self.fresh_from) {
             self.pair_until = now + PAIR_WINDOW;
-            self.loss = (self.loss + BURST_STEP).min(BURST_LIMIT);
+            let bump = if self.lately >= 0.005 { BURST_STEP } else { BURST_STEP / 2.0 };
+            self.loss = (self.loss + bump).min(BURST_LIMIT);
         } else {
             // A lost tail may leave no later packet to reveal the gap.
             let patience = if missing == quic::NOTHING { STUCK } else { ASKED };
@@ -323,6 +307,42 @@ impl Audio {
         self.previous[1] = message;
         data
     }
+}
+
+fn check_room(
+    given: &mut VecDeque<rate::Mark>,
+    written: u64,
+    fared: &quic::Fared,
+    now: Instant,
+    kbps: u32,
+    patience: Duration,
+) -> bool {
+    // Repeated polls while blocked add no new delivery deadline.
+    if given.back().is_none_or(|&(_, bytes)| bytes != written) {
+        given.push_back((now, written));
+    }
+    let priority = rate::Priority::from_duration(patience);
+    let flight_slack = priority.flight_slack();
+    let slack = match priority {
+        rate::Priority::ResponseFirst => (2 * fared.swing).clamp(Duration::from_millis(25), Duration::from_millis(80)),
+        _ => flight_slack.max((SWINGS * fared.swing).min(Duration::from_millis(180))),
+    };
+    // Of the moments noted, the latest that is long enough ago says what should be done with by now.
+    // A growing queue also increases measured jitter. Do not let it extend its own deadline indefinitely.
+    let deadline = fared.shortest + slack;
+    rate::trim_history(given, now, deadline);
+    let pace = rate::bytes_per_second(kbps);
+    let done = written.saturating_sub(fared.under_way) + pace * STRAGGLERS / 1000;
+    let overdue = given.front().is_some_and(|&(at, given)| now.duration_since(at) >= deadline && done < given);
+    // Bound the queue even before the deadline, allowing for measured jitter and the user's latency budget.
+    let effective_rtt = fared.shortest + (fared.swing * 2).min(Duration::from_millis(100)) + flight_slack / 2;
+    let budget = flight_budget(pace, effective_rtt);
+    (!overdue && fared.under_way <= budget)
+        || given.back().is_some_and(|&(at, _)| {
+            // Lost tails can stay in flight for several RTTs. Allow one new frame to elicit
+            // an acknowledgement after both sending and delivery have fallen silent.
+            now.duration_since(at.max(fared.arrived.0)) >= fared.round_trip.max(ASKED)
+        })
 }
 
 #[cfg(test)]
@@ -377,7 +397,42 @@ mod tests {
         for frame in 0..MOST_CARRIED as u64 + 10 {
             carried.note(frame as u32, frame);
         }
+        let carried = carried;
         assert_eq!(carried.piece(9), None);
         assert_eq!(carried.piece(10), Some(10));
+    }
+
+    #[test]
+    fn has_room_scales_with_patience_and_absorbs_jitter() {
+        let now = Instant::now();
+        let kbps = 8000; // 1000 B/ms
+        let fared = quic::Fared {
+            under_way: 110_000, // ~110 ms of data in flight (32 KB headroom + 78 ms)
+            sent: 110_000,
+            lost: 0,
+            arrived: (now, 0),
+            round_trip: Duration::from_millis(60),
+            shortest: Duration::from_millis(20),
+            swing: Duration::from_millis(20),
+        };
+        let mut given_fast = VecDeque::from([(now, 110_000)]);
+        assert!(!check_room(&mut given_fast, 110_000, &fared, now, kbps, Duration::from_millis(25)));
+        let mut given_quality = VecDeque::from([(now, 110_000)]);
+        assert!(check_room(&mut given_quality, 110_000, &fared, now, kbps, Duration::from_millis(400)));
+
+        // At 120 ms elapsed with 50 ms shortest + 40 ms swing (deadline 160 ms under Quality vs 105 ms under ResponseFirst)
+        let later = now + Duration::from_millis(120);
+        let queued = quic::Fared {
+            under_way: 40_000,
+            arrived: (later, 70_000),
+            shortest: Duration::from_millis(50),
+            swing: Duration::from_millis(20),
+            round_trip: Duration::from_millis(90),
+            ..fared
+        };
+        let mut g_resp = VecDeque::from([(now, 110_000)]);
+        assert!(!check_room(&mut g_resp, 110_000, &queued, later, kbps, Duration::from_millis(25)));
+        let mut g_qual = VecDeque::from([(now, 110_000)]);
+        assert!(check_room(&mut g_qual, 110_000, &queued, later, kbps, Duration::from_millis(400)));
     }
 }

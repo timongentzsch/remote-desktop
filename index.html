@@ -466,7 +466,7 @@ const send = (...message) => canSend() && socket.send(JSON.stringify(message));
 
 // ---- Video ----
 
-const context = canvas.getContext('2d', { alpha: false, desynchronized: true });  // skip compositor queueing where supported
+const context = canvas.getContext('2d', { alpha: false, desynchronized: true, colorSpace: 'srgb' });  // skip compositor queueing where supported
 
 // What this browser decodes besides plain H.264, asked of it as the stream's own codec string: HEVC, which the
 // host sends where its GPU encodes it. A decoder that fails on it after all rules it out for the connections
@@ -499,6 +499,7 @@ function hevcCodec(record) {
 const unpacker = (() => {
   const surface = new OffscreenCanvas(2, 2), gl = surface.getContext('webgl2', { antialias: false, depth: false });
   if (!gl) return null;
+  if ('drawingBufferColorSpace' in gl) gl.drawingBufferColorSpace = 'srgb';
   const compiled = (type, text) => {
     const shader = gl.createShader(type);
     gl.shaderSource(shader, text);
@@ -529,7 +530,7 @@ const unpacker = (() => {
       }
       const float neutral = 128.0 / 255.0;
       float y = texelFetch(luma, at, 0).r, u = uv.x - neutral, v = uv.y - neutral;
-      colour = vec4(y + 1.5748 * v, y - 0.1873 * u - 0.4681 * v, y + 1.8556 * u, 1.0);
+      colour = vec4(y + 1.5748 * v, y - 0.187324 * u - 0.468124 * v, y + 1.8556 * u, 1.0);
     }`));
   gl.linkProgram(program);
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
@@ -679,7 +680,12 @@ function videoPlayer(failed) {
           stacked = data[2] === 1;
           colourDetail = stacked ? 'full' : 'reduced';
           const avc = () => 'avc1.' + [...record.subarray(1, 4)].map(byte => byte.toString(16).padStart(2, '0')).join('');
-          decoder.configure({ codec: codec === HEVC ? hevcCodec(record) : avc(), description: record, optimizeForLatency: true });
+          decoder.configure({
+            codec: codec === HEVC ? hevcCodec(record) : avc(),
+            description: record,
+            optimizeForLatency: true,
+            colorSpace: { primaries: 'bt709', transfer: 'iec61966-2-1', matrix: 'bt709', fullRange: true },
+          });
         } else if (stream[at] === VIDEO) {
           const now = performance.now();
           // Delta frames depend on earlier frames. Restart at a fresh configuration after sustained
@@ -2291,10 +2297,17 @@ login.onsubmit = event => {
 };
 settings.onsubmit = event => event.preventDefault();
 // What the choice between response and quality means, in words, and where the menu stands and whether it stays.
+const PATIENCE_SAYS = {
+  25: 'Response first: lowest latency, 4:2:0 colour, shrinks size first (25 ms budget).',
+  50: 'Response: low latency, shrinks size under load, 4:4:4 when idle and fast (50 ms budget).',
+  100: 'Balanced: adapts resolution to 540p, sharpens idle text in 4:4:4 (100 ms budget).',
+  200: 'Quality: prefers dropping frame rate over resolution, keeps ≥720p and crisp text (200 ms budget).',
+  400: 'Quality first: keeps native resolution and full 4:4:4 colour, drops frame rate first (400 ms budget).',
+};
 function showChoices() {
   showDisplay();
   const chosen = settings.querySelector('[name=patience]:checked');
-  $('patience-says').textContent = `${chosen.ariaLabel}: video may run ${chosen.value} ms behind.`;
+  $('patience-says').textContent = PATIENCE_SAYS[chosen.value] ?? `${chosen.ariaLabel}: video may run ${chosen.value} ms behind.`;
   document.body.dataset.pin = settings.pin.value;
   document.body.classList.toggle('pinned', settings.shown.checked);
 }

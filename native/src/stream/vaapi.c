@@ -163,7 +163,7 @@ void vaapi_vui_colours(struct bits *sps)
     bits_put(sps, 1, 1); /* video_full_range_flag */
     bits_put(sps, 1, 1); /* colour_description_present_flag */
     bits_put(sps, BT709, 8);
-    bits_put(sps, BT709, 8);
+    bits_put(sps, SRGB_TRANSFER, 8);
     bits_put(sps, BT709, 8);
     bits_put(sps, 1, 1); /* chroma_loc_info_present_flag */
     bits_put_ue(sps, CHROMA_AT_CENTRE);
@@ -519,11 +519,21 @@ static int vaapi_take_gpu_picture(struct encoder *base)
     VARectangle picture = { 0, 0, (uint16_t)encoder->width, (uint16_t)encoder->height };
     VAProcPipelineParameterBuffer pipeline = {
         .surface = encoder->screen,
-        .surface_color_standard = VAProcColorStandardBT709,
+        .surface_color_standard = VAProcColorStandardExplicit,
         .output_region = &picture,
-        .output_color_standard = VAProcColorStandardBT709,
-        .input_color_properties.color_range = VA_SOURCE_RANGE_FULL,
-        .output_color_properties.color_range = VA_SOURCE_RANGE_FULL,
+        .output_color_standard = VAProcColorStandardExplicit,
+        .input_color_properties = {
+            .color_range = VA_SOURCE_RANGE_FULL,
+            .colour_primaries = BT709,
+            .transfer_characteristics = SRGB_TRANSFER,
+            .matrix_coefficients = 0,
+        },
+        .output_color_properties = {
+            .color_range = VA_SOURCE_RANGE_FULL,
+            .colour_primaries = BT709,
+            .transfer_characteristics = SRGB_TRANSFER,
+            .matrix_coefficients = BT709,
+        },
         .filter_flags = encoder->screen_width != encoder->width || encoder->screen_height != encoder->height
             ? VA_FILTER_SCALING_HQ : VA_FILTER_SCALING_DEFAULT,
     };

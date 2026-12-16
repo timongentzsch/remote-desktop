@@ -43,6 +43,7 @@ fn replay(udp: bool, rtt_ms: u64, video: u64, bottleneck: u64) {
             written,
             received: mark,
             round_trip: Some(Duration::from_millis(rtt_ms + queue_ms)),
+            swing: None,
             lost: udp.then_some(if (4000..5000).contains(&ms) { 0.025 } else { 0.0 }),
             lost_bytes: lost,
             frames: 1,

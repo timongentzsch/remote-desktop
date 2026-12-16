@@ -16,11 +16,17 @@ type Recast<'a> = &'a mut dyn FnMut(&Stream) -> Result<u32, String>;
 /// desktop, named for the error message, ends the cast.
 pub fn run(mut node: u32, mut stream: Stream, desktop: &str, mut retry: Option<Recast<'_>>) -> Result<(), String> {
     let size = stream.settings.virtual_window.map_or((0, 0), |window| window.pixels());
-    let fps = stream.settings.fps;
-    let open = |node| Screen::open(node, fps, size).ok_or("could not receive the screen from PipeWire");
-    let mut screen = open(node)?;
+    let mut opened_fps = stream.settings.fps;
+    let open = |node, fps| Screen::open(node, fps, size).ok_or("could not receive the screen from PipeWire");
+    let mut screen = open(node, opened_fps)?;
     let started = Instant::now();
     while stream.wanted() {
+        if stream.settings.fps != opened_fps
+            && let Ok(again) = open(node, stream.settings.fps)
+        {
+            opened_fps = stream.settings.fps;
+            screen = again;
+        }
         match screen.next(stream.patience()) {
             Ok(Some(picture)) => {
                 retry = None;
@@ -29,7 +35,8 @@ pub fn run(mut node: u32, mut stream: Stream, desktop: &str, mut retry: Option<R
             Ok(None) => {
                 if let Some(recast) = retry.take_if(|_| started.elapsed() >= FIRST_PICTURE && stream.wanted()) {
                     node = recast(&stream)?;
-                    screen = open(node)?;
+                    opened_fps = stream.settings.fps;
+                    screen = open(node, opened_fps)?;
                 }
             }
             Err(()) => return Err(format!("{desktop} ended the screen cast")),
@@ -41,8 +48,9 @@ pub fn run(mut node: u32, mut stream: Stream, desktop: &str, mut retry: Option<R
         }
         // Reconnect to the existing cast for one native picture even when there is no damage.
         if stream.refine()
-            && let Ok(again) = open(node)
+            && let Ok(again) = open(node, stream.settings.fps)
         {
+            opened_fps = stream.settings.fps;
             screen = again;
         }
     }

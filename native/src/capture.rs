@@ -103,6 +103,8 @@ pub struct Shared {
     pub kbps: AtomicU32,
     /// Set while that bitrate is still on its way up to what the link carries or the client wants.
     pub climbing: AtomicBool,
+    /// Set when the link is below the client's ceiling and has recently been constrained.
+    pub held_back: AtomicBool,
     /// For how long the client would rather have video fall behind than see the picture made coarser, in
     /// milliseconds.
     pub patience: AtomicU32,
