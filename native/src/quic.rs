@@ -287,15 +287,26 @@ pub struct Fared {
     pub swing: Duration,
 }
 
+/// Adapt the active silence limit so jittery relays do not flap UDP <-> TCP on RTT spikes.
+fn in_sight_silence(round_trip: Duration, swing: Duration) -> Duration {
+    (round_trip * 4 + swing * 2).clamp(SILENCE_IN_SIGHT, SILENCE)
+}
+
 impl Link {
     /// Whether the client, whose page is `in_sight` or not, can be reached this way right now.
     pub fn is_up(&self, in_sight: bool) -> bool {
+        let Some(counts) = self.counts.lock().unwrap().as_ref().cloned() else {
+            return false;
+        };
         let heard = Duration::from_micros(self.heard.load(Ordering::Relaxed));
-        let silence = if in_sight { SILENCE_IN_SIGHT } else { SILENCE };
-        self.counts.lock().unwrap().is_some()
-            && self.room() >= LEAST_ROOM
-            && !heard.is_zero()
-            && self.shared.started.elapsed() < heard + silence
+        let silence = if in_sight {
+            let round_trip = Duration::from_micros(counts.round_trip_micros.load(Ordering::Relaxed).into());
+            let swing = Duration::from_micros(counts.swing_micros.load(Ordering::Relaxed).into());
+            in_sight_silence(round_trip, swing)
+        } else {
+            SILENCE
+        };
+        self.room() >= LEAST_ROOM && !heard.is_zero() && self.shared.started.elapsed() < heard + silence
     }
 
     pub fn room(&self) -> usize {
@@ -697,5 +708,17 @@ fn serve(
             due = [due, next, client.quic.poll_timeout()].into_iter().flatten().min();
             there
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_sight_silence_adapts_to_rtt_and_jitter() {
+        assert_eq!(in_sight_silence(Duration::from_millis(10), Duration::from_millis(2)), SILENCE_IN_SIGHT);
+        assert_eq!(in_sight_silence(Duration::from_millis(120), Duration::from_millis(60)), Duration::from_millis(600));
+        assert_eq!(in_sight_silence(Duration::from_millis(400), Duration::from_millis(200)), SILENCE);
     }
 }

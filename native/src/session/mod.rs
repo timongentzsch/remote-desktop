@@ -506,11 +506,11 @@ fn send(
         congestion.review(now);
         let (coarse, held_up) = (shared.coarse.swap(0, Ordering::Relaxed), outbox.take_held_up());
         let ceiling = told.ceiling.load(Ordering::Relaxed);
-        let (sent, received, round_trip, lost_bytes) = match udp.as_mut().and_then(|udp| udp.measure(now)) {
-            Some((sent, fared)) => (sent, Some(fared.arrived), fared.round_trip, fared.lost),
+        let (sent, received, round_trip, swing, lost_bytes) = match udp.as_mut().and_then(|udp| udp.measure(now)) {
+            Some((sent, fared)) => (sent, Some(fared.arrived), fared.round_trip, Some(fared.swing), fared.lost),
             None => {
                 let round_trip = Duration::from_millis(told.round_trip.load(Ordering::Relaxed).into());
-                (written, *told.received.lock().unwrap(), round_trip, 0)
+                (written, *told.received.lock().unwrap(), round_trip, None, 0)
             }
         };
         let reading = Reading {
@@ -518,6 +518,7 @@ fn send(
             written: sent,
             received,
             round_trip: (!round_trip.is_zero()).then_some(round_trip),
+            swing,
             lost: udp.as_ref().map(|udp| udp.lately),
             lost_bytes,
             frames: left,
@@ -539,6 +540,7 @@ fn send(
         let video = kbps.saturating_sub(sound).max(kbps / MOSTLY_VIDEO);
         shared.kbps.store((video as f64 * share) as u32, Ordering::Relaxed);
         shared.climbing.store(verdict.climbing, Ordering::Relaxed);
+        shared.held_back.store(verdict.held_back, Ordering::Relaxed);
         if let Some(udp) = &mut udp {
             let (confirmed, need) = udp.feedback(now, round_trip, cut);
             shared.confirmed.store(confirmed.map_or(0, |frame| frame + 1), Ordering::Relaxed);

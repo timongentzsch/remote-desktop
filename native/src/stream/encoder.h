@@ -99,9 +99,11 @@ static inline int h264_kept_frames(int width, int height)
 /* The most parameter sets a codec has: HEVC's VPS, SPS and PPS. */
 #define MOST_PARAMETER_SETS 3
 
-/* How the picture's colours are told to the decoder, in H.264's codes: full range, BT.709 primaries, transfer
-   and matrix (as convert.rs makes them), and 4:2:0 chroma sited at each 2x2 block's centre. */
+/* How the picture's colours are told to the decoder, in H.264/HEVC VUI codes: full range, BT.709 primaries
+   and matrix (as convert.rs makes them), sRGB (IEC 61966-2-1) transfer characteristics, and 4:2:0 chroma sited
+   at each 2x2 block's centre. */
 #define BT709 1
+#define SRGB_TRANSFER 13
 #define CHROMA_AT_CENTRE 1
 
 /* How much work the software encoder can put into a frame: 0 is the least, EFFORTS - 1 the most. More makes a

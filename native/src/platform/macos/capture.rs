@@ -122,7 +122,7 @@ pub fn run(stream: &mut Stream) -> Result<(), String> {
                 break;
             }
         }
-        if stream.refine() {
+        if stream.refine() || stream.settings.fps as c_int != fps {
             break; // a new ScreenCaptureKit stream delivers the current desktop even when it is still
         }
     }

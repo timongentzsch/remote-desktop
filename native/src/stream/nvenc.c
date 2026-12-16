@@ -99,7 +99,8 @@ static void describe_colours(NV_ENC_CONFIG_H264_VUI_PARAMETERS *vui)
     vui->videoFormat = 5; /* unspecified */
     vui->videoFullRangeFlag = 1;
     vui->colourDescriptionPresentFlag = 1;
-    vui->colourPrimaries = vui->transferCharacteristics = vui->colourMatrix = BT709;
+    vui->colourPrimaries = vui->colourMatrix = BT709;
+    vui->transferCharacteristics = SRGB_TRANSFER;
     vui->chromaSampleLocationFlag = 1;
     vui->chromaSampleLocationTop = vui->chromaSampleLocationBot = CHROMA_AT_CENTRE;
 }

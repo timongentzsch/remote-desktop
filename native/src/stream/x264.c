@@ -58,7 +58,8 @@ struct encoder *software_open(const struct encoder_setup *setup)
     param.rc.f_vbv_buffer_init = 1.0f;
     set_rate(&param, setup->kbps, BUFFER_KBITS(setup->kbps, setup->buffer), setup->quality);
     param.vui.b_fullrange = 1;
-    param.vui.i_colorprim = param.vui.i_transfer = param.vui.i_colmatrix = BT709;
+    param.vui.i_colorprim = param.vui.i_colmatrix = BT709;
+    param.vui.i_transfer = SRGB_TRANSFER;
     param.vui.i_chroma_loc = CHROMA_AT_CENTRE; /* 4:2:0 chroma is the average of each 2x2 block */
     param.i_log_level = X264_LOG_WARNING;
     param.i_dpb_size = h264_kept_frames(setup->width, setup->height);
