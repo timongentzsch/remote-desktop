@@ -8,7 +8,7 @@ mod ext;
 mod wlr;
 
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_output::WlOutput;
@@ -72,8 +72,9 @@ fn capture(stream: Stream) -> Result<Stream, String> {
     };
     capture.request_frame(&queue);
     while capture.stream.wanted() {
-        let patience = capture.stream.patience();
-        compositor::turn(&mut events, &mut capture, None, patience)?;
+        capture.request_frame(&queue);
+        let limit = capture.wait_limit();
+        compositor::turn(&mut events, &mut capture, None, limit)?;
         if capture.stream.refine() {
             break; // each new capture session supplies the first frame without waiting for damage
         }
@@ -211,24 +212,35 @@ impl Capture {
         self.provide_again(queue);
     }
 
+    fn wait_limit(&self) -> Duration {
+        let mut limit = self.stream.patience();
+        let waiting_due = self.awake
+            && !self.frame_pending
+            && (self.pixels.is_some() || matches!(self.protocol, Protocol::Wlroots(_)));
+        if waiting_due {
+            limit = limit.min(self.due.saturating_duration_since(Instant::now()));
+        }
+        limit
+    }
+
     /// Asks for the next frame, unless one is on its way or the display is asleep.
     fn request_frame(&mut self, queue: &QueueHandle<Self>) {
         if !self.awake || self.frame_pending {
             return;
         }
-        // Hold the request back when the screen changes faster than the wanted frame rate.
-        let wait = || {
-            std::thread::sleep(self.due.saturating_duration_since(Instant::now()));
-            crate::capture::next_frame(self.due, Instant::now(), self.stream.frame_interval())
-        };
+        let now = Instant::now();
+        if now < self.due {
+            return;
+        }
+        let interval = self.stream.frame_interval();
         match (&mut self.protocol, &self.pixels) {
             (Protocol::Standard(_), None) => return, // wait for the compositor's buffer requirements
             (Protocol::Standard(session), Some(pixels)) => {
-                self.due = wait();
+                self.due = crate::capture::next_frame(self.due, now, interval);
                 session.request(pixels, queue);
             }
             (Protocol::Wlroots(screencopy), _) => {
-                self.due = wait();
+                self.due = crate::capture::next_frame(self.due, now, interval);
                 screencopy.request(queue);
             }
         }

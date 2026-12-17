@@ -17,6 +17,8 @@
 #define SURFACES (3 + MOST_KEPT)
 /* The quantiser parameter sets and pictures state before each slice adjusts it. */
 #define INITIAL_QP 26
+/* Sharpen chroma slightly in 4:2:0 to keep coloured text and UI borders crisp. */
+#define CHROMA_QP_OFFSET (-2)
 /* No IDR comes unasked: the driver is given one as long a period as it takes. */
 #define NO_PERIOD 0x7FFFFFFF
 
@@ -69,7 +71,7 @@ struct vaapi {
     int align_width, align_height;
     /* HEVC's coding blocks and tools (vaapi_hevc.c), in log2 of pixels. */
     struct hevc_blocks {
-        int log2_ctb, log2_min_cb, log2_min_tb, log2_max_tb, depth_inter, depth_intra, amp;
+        int log2_ctb, log2_min_cb, log2_min_tb, log2_max_tb, depth_inter, depth_intra, amp, transform_skip;
     } hevc;
     int kbps, buffer_kbits, quality;
     /* What the cap allows to be sent now, in bits: it fills by the cap's share of each frame up to the size of

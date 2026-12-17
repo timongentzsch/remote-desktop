@@ -10,7 +10,7 @@ use crate::quic::{self, Link};
 use crate::{rate, stream};
 
 /// Minimal parity floor on clean links; rely on zero-overhead paired repair first.
-const LEAST_LOSS: f64 = 0.002;
+const LEAST_LOSS: f64 = 0.0005;
 /// Raise parity gently on a confirmed gap without inflating measured loss.
 const BURST_STEP: f64 = 0.04;
 const BURST_LIMIT: f64 = 0.12;
@@ -210,7 +210,14 @@ impl<'a> Datagrams<'a> {
     }
 
     pub(super) fn sound(&mut self, message: Vec<u8>, kbps: u32, offer: u32, now: Instant) -> u64 {
-        let datagram = self.spoken.pack(message, self.link.room(), now < self.pair_until);
+        let copies = if now < self.pair_until {
+            3
+        } else if self.loss > 0.0 {
+            2
+        } else {
+            1
+        };
+        let datagram = self.spoken.pack(message, self.link.room(), copies);
         let bytes = datagram.len() as u64;
         self.written += bytes;
         self.link.send_sound(datagram, kbps, offer);
@@ -290,12 +297,12 @@ struct Audio {
 }
 
 impl Audio {
-    fn pack(&mut self, message: Vec<u8>, room: usize, burst: bool) -> Vec<u8> {
+    fn pack(&mut self, message: Vec<u8>, room: usize, copies: usize) -> Vec<u8> {
         let [older, last] = &self.previous;
         let packets = [&message, last, older];
         let mut size = 1 + size_of::<u32>();
         let mut count = 0;
-        for packet in packets.iter().take(if burst { packets.len() } else { 2 }) {
+        for packet in packets.iter().take(copies.clamp(1, packets.len())) {
             if packet.is_empty() {
                 break;
             }
@@ -377,12 +384,13 @@ mod tests {
     #[test]
     fn sound_protects_bursts_without_crowding_out_the_current_packet() {
         let mut audio = Audio::default();
-        let mut send = |byte, room, burst| audio.pack(vec![crate::ws::SOUND, byte], room, burst);
-        assert_eq!(send(10, 20, false), [8, 0, 0, 0, 0, 0, 1, 10]);
-        assert_eq!(send(11, 20, false)[5..], [0, 1, 10, 0, 1, 11]);
-        assert_eq!(send(12, 14, true)[5..], [0, 1, 10, 0, 1, 11, 0, 1, 12]);
-        assert_eq!(send(13, 13, true), [8, 0, 0, 0, 2, 0, 1, 12, 0, 1, 13]);
-        assert_eq!(send(14, 8, true), [8, 0, 0, 0, 4, 0, 1, 14]);
+        let mut send = |byte, room, copies| audio.pack(vec![crate::ws::SOUND, byte], room, copies);
+        assert_eq!(send(10, 20, 1), [8, 0, 0, 0, 0, 0, 1, 10]);
+        assert_eq!(send(11, 20, 1), [8, 0, 0, 0, 1, 0, 1, 11]);
+        assert_eq!(send(12, 20, 2)[5..], [0, 1, 11, 0, 1, 12]);
+        assert_eq!(send(13, 14, 3)[5..], [0, 1, 11, 0, 1, 12, 0, 1, 13]);
+        assert_eq!(send(14, 13, 3), [8, 0, 0, 0, 3, 0, 1, 13, 0, 1, 14]);
+        assert_eq!(send(15, 8, 3), [8, 0, 0, 0, 5, 0, 1, 15]);
     }
 
     #[test]
