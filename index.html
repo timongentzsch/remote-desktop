@@ -515,23 +515,25 @@ const unpacker = (() => {
     precision highp float;
     uniform sampler2D luma, chroma, redChroma;
     uniform bool planar;
+    uniform vec2 lumaRange, chromaRange;
     uniform ivec2 size;
     out vec4 colour;
     void main() {
       ivec2 at = ivec2(gl_FragCoord.x, float(size.y) - gl_FragCoord.y), block = at >> 1, half_size = size >> 1;
+      float y = texelFetch(luma, at, 0).r * lumaRange.x + lumaRange.y;
       vec2 uv;
       if ((at.x & 1) == (at.y & 1)) {
         ivec2 pos = ivec2(block.x, block.y + (at.x & 1) * half_size.y);
         uv = texelFetch(chroma, pos, 0).rg;
         if (planar) uv.y = texelFetch(redChroma, pos, 0).r;
+        uv = uv * chromaRange.x + chromaRange.y;
       } else {
         int column = block.x + (at.y & 1) * half_size.x;
         uv = vec2(texelFetch(luma, ivec2(column, size.y + block.y), 0).r,
                   texelFetch(luma, ivec2(column, size.y + half_size.y + block.y), 0).r);
+        uv = uv * lumaRange.x + (lumaRange.y - 128.0 / 255.0);
       }
-      const float neutral = 128.0 / 255.0;
-      float y = texelFetch(luma, at, 0).r, u = uv.x - neutral, v = uv.y - neutral;
-      colour = vec4(y + 1.5748 * v, y - 0.187324 * u - 0.468124 * v, y + 1.8556 * u, 1.0);
+      colour = vec4(y + 1.5748 * uv.y, y - 0.187324 * uv.x - 0.468124 * uv.y, y + 1.8556 * uv.x, 1.0);
     }`);
   const program = gl.createProgram();
   gl.attachShader(program, vertex);
@@ -542,6 +544,8 @@ const unpacker = (() => {
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
   gl.useProgram(program);
   const planar = gl.getUniformLocation(program, 'planar');
+  const lumaRangeLoc = gl.getUniformLocation(program, 'lumaRange');
+  const chromaRangeLoc = gl.getUniformLocation(program, 'chromaRange');
   const sizeLoc = gl.getUniformLocation(program, 'size');
   ['luma', 'chroma', 'redChroma'].forEach((name, unit) => {
     const texture = gl.createTexture();
@@ -553,9 +557,10 @@ const unpacker = (() => {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, null);
   });
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-  let planes = new Uint8Array(0), planeCount = 0, lastRowLength = -1;
+  let planes = new Uint8Array(0), planeCount = 0, lastRowLength = -1, lastLimited = -1;
   return async (frame, draw) => {
     const started = performance.now(), [width, height] = [frame.displayWidth, frame.displayHeight / 2];
+    const limited = frame.colorSpace?.fullRange === false ? 1 : 0;
     // Planes as the decoder holds them: NV12 (UV interleaved) or I420 (U and V separate).
     const size = frame.allocationSize();
     if (planes.length < size) planes = new Uint8Array(size);
@@ -568,12 +573,18 @@ const unpacker = (() => {
       gl.uniform2i(sizeLoc, width, height);
       gl.uniform1i(planar, planeCount === 3 ? 1 : 0);
     }
+    if (limited !== lastLimited) {
+      lastLimited = limited;
+      gl.uniform2f(lumaRangeLoc, limited ? 255 / 219 : 1, limited ? -16 / 219 : 0);
+      gl.uniform2f(chromaRangeLoc, limited ? 255 / 224 : 1, limited ? -128 / 224 : -128 / 255);
+    }
     for (let unit = 0; unit < layout.length; unit++) {
       const { offset, stride } = layout[unit], pair = unit === 1 && layout.length === 2;
-      const rowLength = pair ? stride / 2 : stride;
+      const w = unit ? width / 2 : width, h = unit ? height : 2 * height, format = pair ? gl.RG : gl.RED;
+      const packed = pair ? w * 2 : w;
+      const rowLength = stride === packed ? 0 : (pair ? stride / 2 : stride);
       gl.activeTexture(gl.TEXTURE0 + unit);
       if (rowLength !== lastRowLength) gl.pixelStorei(gl.UNPACK_ROW_LENGTH, lastRowLength = rowLength);
-      const w = unit ? width / 2 : width, h = unit ? height : 2 * height, format = pair ? gl.RG : gl.RED;
       if (resize) gl.texImage2D(gl.TEXTURE_2D, 0, pair ? gl.RG8 : gl.R8, w, h, 0, format, gl.UNSIGNED_BYTE, planes, offset);
       else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, format, gl.UNSIGNED_BYTE, planes, offset);
     }

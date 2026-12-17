@@ -224,6 +224,7 @@ pub struct Encoder {
     raw: *mut Raw,
     // Lazily allocated for CPU capture. A GPU picture needs no staging buffers.
     picture: Option<[Vec<u8>; 3]>,
+    uploaded: bool,
     ops: &'static Ops,
     pub width: usize,
     pub height: usize,
@@ -261,11 +262,23 @@ impl Encoder {
         let codec = if codec == Codec::Hevc as c_int { Codec::Hevc } else { Codec::H264 };
         let (width, height) = (setup.width as usize, setup.height as usize);
         let moving_quality = setup.quality as u32;
-        Some(Self { raw, picture: Some(Default::default()), ops, width, height, gpu, name, codec, moving_quality })
+        Some(Self {
+            raw,
+            picture: Some(Default::default()),
+            uploaded: false,
+            ops,
+            width,
+            height,
+            gpu,
+            name,
+            codec,
+            moving_quality,
+        })
     }
 
     /// Tightly packed Y, U and V, kept for refinements until the next capture.
     pub fn planes(&mut self) -> [&mut [u8]; 3] {
+        self.uploaded = false;
         let luma = self.width * self.height;
         let picture = self.picture.get_or_insert_default();
         for (plane, size) in picture.iter_mut().zip([luma, luma / 4, luma / 4]) {
@@ -326,6 +339,7 @@ impl Encoder {
         let taken = self.ops.take_gpu_picture.is_some_and(|take| unsafe { take(self.raw) } == 0);
         if taken {
             self.picture = None;
+            self.uploaded = false;
         }
         taken
     }
@@ -337,11 +351,15 @@ impl Encoder {
         let planes = match &mut self.picture {
             None => [ptr::null_mut(); 3],
             Some(picture) if picture[0].is_empty() => return None,
+            Some(_) if self.gpu && self.uploaded => [ptr::null_mut(); 3],
             Some(picture) => picture.each_mut().map(Vec::as_mut_ptr),
         };
         let request = Request { id: id as i64, kind: want as c_int, confirmed, planes };
         let (mut data, mut keyframe, mut flags) = (ptr::null_mut(), 0, 0);
         let size = unsafe { (self.ops.encode)(self.raw, &request, &mut data, &mut keyframe, &mut flags) };
+        if size > 0 && self.gpu {
+            self.uploaded = true;
+        }
         // The access unit stays valid until the next call into the encoder, which needs `&mut self`.
         (size > 0).then(|| Encoded::new(unsafe { slice::from_raw_parts(data, size as usize) }, keyframe != 0, flags))
     }
