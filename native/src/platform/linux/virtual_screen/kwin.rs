@@ -81,8 +81,7 @@ impl Output {
             kscreen(&[format!("output.{name}.addCustomMode.{width}.{height}.{}.full", fps * 1000)])?;
             kscreen(&settings)?;
         }
-        let size = window.size();
-        if !wait_for(APPEARING, || screen::list().iter().any(|s| s.name == *name && (s.width, s.height) == size)) {
+        if !super::wait_for_size(name, window.size()) {
             return Err(format!("KWin did not apply {width}x{height} to {name}"));
         }
         Ok(())

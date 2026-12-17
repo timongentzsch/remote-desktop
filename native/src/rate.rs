@@ -36,6 +36,8 @@ const JITTERY_SWING: Duration = Duration::from_millis(15);
 const OVERUSE_CONFIRM: Duration = Duration::from_millis(150);
 
 /// User preference along the Response-to-Quality slider (`patience` in milliseconds).
+pub const DEFAULT_PATIENCE: u32 = 100;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Priority {
     ResponseFirst,
@@ -45,16 +47,11 @@ pub enum Priority {
     QualityFirst,
 }
 
-/// How automatic 4:4:4 colour behaves under the chosen priority.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AutoChroma {
-    Off,
-    IdleOnly,
-    PreferFull,
-    AlwaysFull,
-}
-
 impl Priority {
+    /// `(queue_warning_ms, late_limit_ms, flight_slack_ms)` indexed by `Priority as usize`.
+    const THRESHOLDS: [(u64, u64, u64); 5] =
+        [(25, 150, 25), (35, 200, 45), (45, 250, 75), (80, 350, 140), (130, 500, 220)];
+
     pub fn from_patience(patience_ms: u32) -> Self {
         match patience_ms {
             0 => Self::Balanced,
@@ -71,13 +68,7 @@ impl Priority {
     }
 
     pub fn queue_warning(self) -> Duration {
-        Duration::from_millis(match self {
-            Self::ResponseFirst => 25,
-            Self::Response => 35,
-            Self::Balanced => 45,
-            Self::Quality => 80,
-            Self::QualityFirst => 130,
-        })
+        Duration::from_millis(Self::THRESHOLDS[self as usize].0)
     }
 
     pub fn queue_limit(self) -> Duration {
@@ -85,116 +76,11 @@ impl Priority {
     }
 
     pub fn late_limit(self) -> Duration {
-        Duration::from_millis(match self {
-            Self::ResponseFirst => 150,
-            Self::Response => 200,
-            Self::Balanced => 250,
-            Self::Quality => 350,
-            Self::QualityFirst => 500,
-        })
+        Duration::from_millis(Self::THRESHOLDS[self as usize].1)
     }
 
     pub fn flight_slack(self) -> Duration {
-        Duration::from_millis(match self {
-            Self::ResponseFirst => 25,
-            Self::Response => 45,
-            Self::Balanced => 75,
-            Self::Quality => 140,
-            Self::QualityFirst => 220,
-        })
-    }
-
-    pub fn qp_offset(self) -> i32 {
-        match self {
-            Self::ResponseFirst => 4,
-            Self::Response => 2,
-            Self::Balanced => 0,
-            Self::Quality => -2,
-            Self::QualityFirst => -4,
-        }
-    }
-
-    pub fn allow_auto_size(self) -> bool {
-        self != Self::QualityFirst
-    }
-
-    pub fn prefer_fps_drop(self) -> bool {
-        matches!(self, Self::Quality | Self::QualityFirst)
-    }
-
-    pub fn min_auto_fps(self) -> u32 {
-        match self {
-            Self::QualityFirst => 15,
-            Self::Quality => 30,
-            _ => 60,
-        }
-    }
-
-    pub fn min_auto_height(self, kbps: u32) -> Option<usize> {
-        match self {
-            Self::QualityFirst => None,
-            Self::Quality => Some(720),
-            Self::Balanced => Some(if kbps < 1000 { 360 } else { 540 }),
-            Self::Response | Self::ResponseFirst => Some(360),
-        }
-    }
-
-    pub fn auto_chroma_mode(self) -> AutoChroma {
-        match self {
-            Self::ResponseFirst => AutoChroma::Off,
-            Self::Response | Self::Balanced => AutoChroma::IdleOnly,
-            Self::Quality => AutoChroma::PreferFull,
-            Self::QualityFirst => AutoChroma::AlwaysFull,
-        }
-    }
-
-    pub fn chroma_min_kbps(self) -> u32 {
-        match self {
-            Self::ResponseFirst => u32::MAX,
-            Self::Response => 4000,
-            Self::Balanced => 2500,
-            Self::Quality | Self::QualityFirst => 0,
-        }
-    }
-
-    pub fn restore_native_after(self) -> Duration {
-        Duration::from_secs(match self {
-            Self::ResponseFirst => 10,
-            Self::Response => 8,
-            Self::Balanced => 5,
-            Self::Quality => 3,
-            Self::QualityFirst => 0,
-        })
-    }
-
-    pub fn restore_colour_after(self) -> Duration {
-        Duration::from_millis(match self {
-            Self::ResponseFirst => 0,
-            Self::Response => 8000,
-            Self::Balanced => 5000,
-            Self::Quality => 2500,
-            Self::QualityFirst => 0,
-        })
-    }
-
-    pub fn still_quality(self) -> u32 {
-        match self {
-            Self::ResponseFirst => 20,
-            Self::Response => 18,
-            Self::Balanced => 16,
-            Self::Quality => 14,
-            Self::QualityFirst => 12,
-        }
-    }
-
-    pub fn downscale_dwell(self) -> Duration {
-        match self {
-            Self::ResponseFirst => Duration::from_millis(3000),
-            Self::Response => Duration::from_millis(3500),
-            Self::Balanced => Duration::from_millis(4000),
-            Self::Quality => Duration::from_millis(6000),
-            Self::QualityFirst => Duration::MAX,
-        }
+        Duration::from_millis(Self::THRESHOLDS[self as usize].2)
     }
 }
 
@@ -391,6 +277,10 @@ fn rose(now: Option<Duration>, before: Option<Duration>, limit: Duration) -> boo
     matches!((now, before), (Some(now), Some(before)) if now > before + limit)
 }
 
+fn busy_for(written: f64, kbps: u32) -> bool {
+    written >= USED * kbps as f64
+}
+
 /// The rate in kbit/s at which bytes arrived between two marks, if they are far enough apart to tell.
 fn delivered((began, before): Mark, (ended, after): Mark) -> Option<f64> {
     let span = ended.checked_duration_since(began)?;
@@ -441,6 +331,44 @@ impl Controller {
         now.saturating_duration_since(at) >= STALE || written.saturating_sub(bytes) <= budget as u64
     }
 
+    fn update_rtt(&mut self, reading: &Reading) {
+        if reading.lost.is_some() {
+            self.srtt = reading.round_trip;
+            if let Some(swing) = reading.swing {
+                self.rtt_var = swing;
+            }
+            self.fastest.note(reading.now, reading.round_trip);
+            return;
+        }
+        if let Some(sample) = reading.round_trip {
+            let new_srtt = match self.srtt {
+                Some(prev) => (prev * 2 + sample) / 3,
+                None => sample,
+            };
+            if self.srtt.is_some() {
+                let late_cap = Priority::from_duration(reading.patience).late_limit() + MAX_JITTER_ALLOWANCE;
+                if self.fastest.get().is_none_or(|fastest| sample <= fastest + late_cap) {
+                    let diff = sample.abs_diff(new_srtt).min(MAX_JITTER_ALLOWANCE);
+                    self.rtt_var = (self.rtt_var * 3 + diff) / 4;
+                }
+            }
+            self.srtt = Some(new_srtt);
+        }
+        self.fastest.note(reading.now, self.srtt);
+    }
+
+    fn record_delivery(&mut self, reading: &Reading) {
+        if reading.lost.is_some()
+            && let Some(mark) = reading.received
+        {
+            let min_span = self.delivery_min_span(reading);
+            trim_history(&mut self.deliveries, mark.0, min_span);
+            if self.deliveries.back().is_none_or(|&(at, _)| mark.0.saturating_duration_since(at) >= DELIVERY_INTERVAL) {
+                self.deliveries.push_back((mark.0, (mark.1, reading.lost_bytes)));
+            }
+        }
+    }
+
     /// Takes the connection's state and decides. The writer calls this after everything it sends and at least
     /// a few times a second.
     pub fn step(&mut self, reading: &Reading) -> Verdict {
@@ -452,38 +380,8 @@ impl Controller {
         {
             self.kbps = self.kbps.min(DISTANT_START);
         }
-        if reading.lost.is_some() {
-            self.srtt = reading.round_trip;
-            if let Some(swing) = reading.swing {
-                self.rtt_var = swing;
-            }
-            self.fastest.note(reading.now, reading.round_trip);
-        } else {
-            if let Some(sample) = reading.round_trip {
-                let new_srtt = match self.srtt {
-                    Some(prev) => (prev * 2 + sample) / 3,
-                    None => sample,
-                };
-                if self.srtt.is_some() {
-                    let late_cap = Priority::from_duration(reading.patience).late_limit() + MAX_JITTER_ALLOWANCE;
-                    if self.fastest.get().is_none_or(|fastest| sample <= fastest + late_cap) {
-                        let diff = sample.abs_diff(new_srtt).min(MAX_JITTER_ALLOWANCE);
-                        self.rtt_var = (self.rtt_var * 3 + diff) / 4;
-                    }
-                }
-                self.srtt = Some(new_srtt);
-            }
-            self.fastest.note(reading.now, self.srtt);
-        }
-        if reading.lost.is_some()
-            && let Some(mark) = reading.received
-        {
-            let min_span = self.delivery_min_span(reading);
-            trim_history(&mut self.deliveries, mark.0, min_span);
-            if self.deliveries.back().is_none_or(|&(at, _)| mark.0.saturating_duration_since(at) >= DELIVERY_INTERVAL) {
-                self.deliveries.push_back((mark.0, (mark.1, reading.lost_bytes)));
-            }
-        }
+        self.update_rtt(reading);
+        self.record_delivery(reading);
         if !reading.held_up.is_zero() && self.window.held_up.is_zero() {
             // Frames begin to wait: what the link takes is told from here on, not from a still screen before.
             self.window = Window::from(reading);
@@ -665,11 +563,34 @@ impl Controller {
             }
             return;
         }
+        self.apply_cut(
+            reading, arrived, written, backed_up, collapse, contested, congested, dropping, jittery, settling,
+            shedding, lasted,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_cut(
+        &mut self,
+        reading: &Reading,
+        arrived: Option<f64>,
+        written: f64,
+        backed_up: bool,
+        collapse: bool,
+        contested: bool,
+        congested: bool,
+        dropping: bool,
+        jittery: bool,
+        settling: bool,
+        shedding: bool,
+        lasted: Duration,
+    ) {
+        let trying = self.raised.is_some_and(|at| reading.now.duration_since(at) < TRIAL);
         // TCP writes measure backpressure. UDP can stop writing while earlier packets drain.
         // Trust the first usable delivery sample, but halve at most on an ACK drought or
         // a second cut while the previous one is still settling.
         let trust_udp = reading.lost.is_some()
-            && (busy || backed_up || collapse)
+            && (busy_for(written, self.kbps) || backed_up || collapse)
             && (shedding || !(settling && self.limited))
             && (!jittery || shedding || lasted >= SHORTEST_WINDOW);
         let (link_rate, least) = match arrived {
@@ -704,7 +625,7 @@ impl Controller {
                 self.settled_at = reading.now + SETTLING;
             }
             // Only external congestion earns an early RTT-drop retry; a rejected raise must respect backoff.
-            self.congested_rtt = if blamed_on_raise { None } else { self.congested_rtt.max(observed_rtt) };
+            self.congested_rtt = if blamed_on_raise { None } else { self.congested_rtt.max(self.srtt) };
         }
         // Remember the last sustainable rate across cuts, except for a raise the link rejected.
         if !blamed_on_raise {
@@ -883,6 +804,10 @@ mod tests {
         Reading { received: Some((now, bytes)), lost: Some(0.0), ..reading(now) }
     }
 
+    fn bytes_for(rate_kbps: u32, span: Duration) -> u64 {
+        bytes_per_second(rate_kbps) * span.as_millis() as u64 / 1000
+    }
+
     fn measured(start: Instant) -> Controller {
         let mut c = Controller::new(start, HIGHEST, 0);
         c.step(&reading(start));
@@ -918,9 +843,7 @@ mod tests {
         assert!(room(&c, None));
         c.step(&reading(now));
         assert!(!room(&c, Some((now, 1))));
-        let allowed = written
-            * (ROUND_TRIP + REPORT + Priority::from_duration(PATIENCE).flight_slack()).as_millis() as u64
-            / 1000;
+        let allowed = bytes_for(START, ROUND_TRIP + REPORT + Priority::from_duration(PATIENCE).flight_slack());
         assert!(room(&c, Some((now, written - allowed))));
         assert!(!room(&c, Some((now, written - allowed - 1))));
         assert!(room(&c, Some((now, written))));
@@ -995,7 +918,7 @@ mod tests {
             c.raised = Some(start);
             c.before = recovering.then_some(HIGHEST);
             let at = start + age;
-            let written = bytes_per_second(START) * age.as_millis() as u64 / 1000 / if busy { 1 } else { 2 };
+            let written = bytes_for(START, age) / if busy { 1 } else { 2 };
             let result = c.step(&Reading {
                 written,
                 lost: udp_path.then_some(0.01),
@@ -1088,7 +1011,7 @@ mod tests {
     #[test]
     fn a_below_target_stream_can_overrun_a_smaller_uplink() {
         let start = Instant::now();
-        let sent = bytes_per_second(START / 2) * DELIVERY_SPAN.as_millis() as u64 / 1000;
+        let sent = bytes_for(START / 2, DELIVERY_SPAN);
         let warn = Priority::from_duration(PATIENCE).queue_warning();
         let limit = Priority::from_duration(PATIENCE).queue_limit();
         for (queue, delivered, expected) in [
@@ -1167,7 +1090,7 @@ mod tests {
             let blocked =
                 |now, bytes, held_up| Reading { frames: 0, held_up, round_trip: Some(rtt), ..udp(now, bytes) };
             c.step(&blocked(start, 0, TICK));
-            let delivered = bytes_per_second(1000) * SHORTEST_MEASURE.as_millis() as u64 / 1000;
+            let delivered = bytes_for(1000, SHORTEST_MEASURE);
             assert_eq!(c.step(&blocked(at, delivered, PATIENCE)).kbps, expected);
         }
     }
@@ -1342,10 +1265,6 @@ mod tests {
         }
     }
 
-    const fn seconds(seconds: u64) -> Duration {
-        Duration::from_secs(seconds)
-    }
-
     #[test]
     fn spare_capacity_does_not_suspend_picture_adaptation() {
         let now = Instant::now();
@@ -1394,7 +1313,7 @@ mod tests {
         let mut c = measured(start);
         c.raised = Some(start);
         let at = start + WINDOW;
-        let busy_bytes = bytes_per_second(START) * WINDOW.as_millis() as u64 / 1000;
+        let busy_bytes = bytes_for(START, WINDOW);
         let cut = c.step(&Reading {
             written: busy_bytes,
             round_trip: Some(ROUND_TRIP + QUEUE_LIMIT + TICK),
@@ -1421,8 +1340,8 @@ mod tests {
         let start = Instant::now();
         let mut c = measured(start);
         let at = start + SHORTEST_WINDOW;
-        let sparse_written = bytes_per_second(640) * SHORTEST_WINDOW.as_millis() as u64 / 1000;
-        let sparse_delivered = bytes_per_second(608) * SHORTEST_WINDOW.as_millis() as u64 / 1000;
+        let sparse_written = bytes_for(640, SHORTEST_WINDOW);
+        let sparse_delivered = bytes_for(608, SHORTEST_WINDOW);
         let sparse = c.step(&Reading {
             written: sparse_written,
             round_trip: Some(ROUND_TRIP + QUEUE_LIMIT + TICK),
@@ -1433,8 +1352,8 @@ mod tests {
         let start = Instant::now();
         let mut c = measured(start);
         c.step(&udp(start, 0));
-        let busy_written = bytes_per_second(START) * DELIVERY_SPAN.as_millis() as u64 / 1000;
-        let dip_delivered = bytes_per_second(START / 3) * DELIVERY_SPAN.as_millis() as u64 / 1000;
+        let busy_written = bytes_for(START, DELIVERY_SPAN);
+        let dip_delivered = bytes_for(START / 3, DELIVERY_SPAN);
         let dip = c.step(&Reading {
             written: busy_written,
             round_trip: Some(ROUND_TRIP + QUEUE_WARNING + TICK),
@@ -1469,23 +1388,23 @@ mod tests {
     #[test]
     fn a_fast_link_is_given_the_ceiling_within_seconds() {
         let mut session = Session::new(100_000);
-        session.run(seconds(6));
+        session.run(Duration::from_secs(6));
         assert_eq!(session.kbps, HIGHEST);
         assert!(!session.held_back);
         assert_eq!(session.cuts, 0);
         let spent = session.padding;
-        session.run(seconds(60));
+        session.run(Duration::from_secs(60));
         assert_eq!(session.padding, spent, "nothing is probed once the ceiling is reached");
     }
 
     #[test]
     fn a_slow_link_gets_a_little_less_than_it_carries_and_is_left_alone() {
         let mut session = Session::new(2000);
-        session.run(seconds(5));
+        session.run(Duration::from_secs(5));
         assert!((1400..=1900).contains(&session.kbps), "settled at {}", session.kbps);
         assert!(session.held_back);
         let (cuts, spent) = (session.cuts, session.padding);
-        session.run(seconds(600));
+        session.run(Duration::from_secs(600));
         assert!((1400..=1900).contains(&session.kbps), "stayed at {}", session.kbps);
         assert_eq!(session.cuts, cuts, "the rate does not see-saw");
         // Ten minutes at this rate are about 130 MB of video.
@@ -1495,26 +1414,26 @@ mod tests {
     #[test]
     fn the_rate_follows_the_link_down_and_up_again() {
         let mut session = Session::new(100_000);
-        session.run(seconds(8));
+        session.run(Duration::from_secs(8));
         session.capacity = 2000;
-        session.run(seconds(3));
+        session.run(Duration::from_secs(3));
         assert!((1000..=1900).contains(&session.kbps), "after the link slowed: {}", session.kbps);
-        session.run(seconds(20));
+        session.run(Duration::from_secs(20));
         session.capacity = 100_000;
-        session.run(seconds(30));
+        session.run(Duration::from_secs(30));
         assert_eq!(session.kbps, HIGHEST, "after the link recovered");
     }
 
     #[test]
     fn a_screen_that_needs_no_more_is_not_probed_for_more() {
         let mut session = Session::new(2000);
-        session.run(seconds(5));
+        session.run(Duration::from_secs(5));
         let (rate, spent) = (session.kbps, session.padding);
         (session.moving, session.capacity) = (false, 100_000);
-        session.run(seconds(120));
+        session.run(Duration::from_secs(120));
         assert_eq!((session.kbps, session.padding), (rate, spent), "a still screen is left alone");
         session.moving = true;
-        session.run(seconds(12));
+        session.run(Duration::from_secs(12));
         assert_eq!(session.kbps, HIGHEST, "and gets what the link carries once it moves");
     }
 
@@ -1535,11 +1454,11 @@ mod tests {
     fn a_link_that_queues_is_not_overrun() {
         let mut session = Session::new(3000);
         session.queues = true;
-        session.run(seconds(60));
+        session.run(Duration::from_secs(60));
         assert!((1500..=2900).contains(&session.kbps), "settled at {}", session.kbps);
-        assert!(session.worst_delay < seconds(1), "queued for {:?}", session.worst_delay);
+        assert!(session.worst_delay < Duration::from_secs(1), "queued for {:?}", session.worst_delay);
         session.capacity = 100_000;
-        session.run(seconds(70));
+        session.run(Duration::from_secs(70));
         assert_eq!(session.kbps, HIGHEST);
     }
 
@@ -1556,7 +1475,8 @@ mod tests {
     #[test]
     fn a_link_that_drops_what_it_does_not_carry_is_held_to_what_arrives() {
         // 4000 kbit/s are sent, half of it gets lost, and nothing is held up or late.
-        let (start, mut controller) = (Instant::now(), Controller::new(Instant::now(), HIGHEST, 0));
+        let start = Instant::now();
+        let mut controller = Controller::new(start, HIGHEST, 0);
         let mut kbps = 0;
         for tick in 1..=600u64 {
             let (now, written) = (start + TICK * tick as u32, tick * 2500);
@@ -1588,7 +1508,7 @@ mod tests {
     fn a_long_round_trip_is_not_lag() {
         let mut session = Session::new(100_000);
         session.round_trip = Duration::from_millis(600);
-        session.run(seconds(20));
+        session.run(Duration::from_secs(20));
         assert_eq!(session.kbps, HIGHEST);
     }
 
@@ -1596,10 +1516,10 @@ mod tests {
     fn the_ceiling_is_kept_and_followed() {
         let mut session = Session::new(100_000);
         session.ceiling = 2000;
-        session.run(seconds(3));
+        session.run(Duration::from_secs(3));
         assert_eq!(session.kbps, 2000);
         session.ceiling = 10_000;
-        session.run(seconds(6));
+        session.run(Duration::from_secs(6));
         assert_eq!(session.kbps, 10_000);
         session.ceiling = 1000;
         session.run(TICK);
@@ -1624,12 +1544,12 @@ mod tests {
     /// motion behind it. Says the rate before and two seconds after.
     fn after_a_large_frame(milliseconds: u64) -> (u32, u32) {
         let mut session = Session::new(10_000);
-        session.run(seconds(40));
+        session.run(Duration::from_secs(40));
         let settled = session.kbps;
         session.moving = false;
         session.run(Duration::from_millis(600));
         (session.made, session.moving) = (Some(bytes_per_second(session.kbps) * milliseconds / 1000), true);
-        session.run(seconds(2));
+        session.run(Duration::from_secs(2));
         (settled, session.kbps)
     }
 
@@ -1646,13 +1566,13 @@ mod tests {
     #[test]
     fn a_link_that_lagged_for_a_moment_is_soon_given_its_rate_back() {
         let mut session = Session::new(25_000);
-        session.run(seconds(40));
+        session.run(Duration::from_secs(40));
         let settled = session.kbps;
         session.capacity = 3000;
-        session.run(seconds(2));
+        session.run(Duration::from_secs(2));
         assert!(session.kbps < 3000, "followed the link down to {}", session.kbps);
         session.capacity = 25_000;
-        session.run(seconds(6));
+        session.run(Duration::from_secs(6));
         assert!(session.kbps * 10 >= settled * 9, "{} of {settled} after six seconds", session.kbps);
     }
 
@@ -1709,18 +1629,13 @@ mod tests {
         for pair in priorities.windows(2) {
             assert!(pair[0].queue_warning() < pair[1].queue_warning());
             assert!(pair[0].flight_slack() < pair[1].flight_slack());
-            assert!(pair[0].qp_offset() > pair[1].qp_offset());
         }
         assert_eq!(Priority::from_patience(0), Priority::Balanced);
-        assert!(!Priority::QualityFirst.allow_auto_size());
-        assert!(Priority::Quality.prefer_fps_drop());
-        assert_eq!(Priority::ResponseFirst.auto_chroma_mode(), AutoChroma::Off);
-        assert_eq!(Priority::QualityFirst.auto_chroma_mode(), AutoChroma::AlwaysFull);
 
         let now = Instant::now();
         let mut c = Controller::new(now, HIGHEST, 0);
         c.step(&reading(now));
-        let unacked = bytes_per_second(START) * 140 / 1000; // 140 ms in flight (20 ms RTT + 50 ms report + 70 ms excess)
+        let unacked = bytes_for(START, Duration::from_millis(140)); // 20 ms RTT + 50 ms report + 70 ms excess
         assert!(!c.tcp_room(now, unacked, Some((now, 0)), Duration::from_millis(25)));
         assert!(c.tcp_room(now, unacked, Some((now, 0)), Duration::from_millis(400)));
     }
@@ -1744,7 +1659,5 @@ mod tests {
         let mut jittery = Controller::new(start, HIGHEST, 0);
         jittery.step(&Reading { written: busy, coarse: 1, swing: Some(JITTERY_SWING), ..udp(at, busy) });
         assert_eq!(jittery.probe.unwrap().kbps, (START as f64 * FLAKY_STEP) as u32);
-
-        assert_eq!([25, 50, 100, 200, 400].map(|p| Priority::from_patience(p).still_quality()), [20, 18, 16, 14, 12]);
     }
 }

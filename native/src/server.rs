@@ -264,11 +264,96 @@ fn read_head(mut connection: &Connection) -> io::Result<String> {
     String::from_utf8(head).map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
-fn header<'a>(request: &'a str, wanted: &str) -> Option<&'a str> {
-    request.lines().skip(1).find_map(|line| {
+fn headers<'a>(request: &'a str, wanted: &str) -> impl Iterator<Item = &'a str> {
+    request.lines().skip(1).filter_map(move |line| {
         let (name, value) = line.split_once(':')?;
         name.trim().eq_ignore_ascii_case(wanted).then(|| value.trim())
     })
+}
+
+fn header<'a>(request: &'a str, wanted: &str) -> Option<&'a str> {
+    headers(request, wanted).next()
+}
+
+fn handle_mcp(
+    connection: &Arc<Connection>,
+    host: &Arc<Host>,
+    request: &str,
+    path: &str,
+    owner: Option<String>,
+) -> io::Result<Option<String>> {
+    let header = |name| header(request, name);
+    // Agents are native HTTP clients. Reject requests from browser pages, including cross-site POSTs.
+    if header("origin").is_some() {
+        connection.write(&empty_response("403 Forbidden"))?;
+        return Ok(None);
+    }
+    let access = host.agent.lock().unwrap().clone();
+    let Some(access) = access.filter(|a| a.allows(owner.as_deref())) else {
+        connection.write(&empty_response("403 Forbidden"))?;
+        return Ok(None);
+    };
+    if !request.starts_with("POST ") {
+        connection.write(&empty_response("405 Method Not Allowed"))?;
+        return Ok(None);
+    }
+    if !header("content-type")
+        .is_some_and(|t| t.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("application/json"))
+    {
+        connection.write(&empty_response("415 Unsupported Media Type"))?;
+        return Ok(None);
+    }
+    // A persistent connection must have one unambiguous body boundary.
+    let mut lengths = headers(request, "content-length");
+    let Some(length) = lengths.next().and_then(|s| s.parse::<usize>().ok()).filter(|n| {
+        *n <= session::mcp::MAX_REQUEST && lengths.next().is_none() && header("transfer-encoding").is_none()
+    }) else {
+        connection.write(&empty_response("400 Bad Request"))?;
+        return Ok(None);
+    };
+    let mut body = vec![0; length];
+    (&**connection).read_exact(&mut body)?;
+    if path == session::mcp::LIVE {
+        if !serde_json::from_slice::<serde_json::Value>(&body).is_ok_and(|value| value == serde_json::json!({})) {
+            connection.write(&empty_response("400 Bad Request"))?;
+            return Ok(None);
+        }
+        access.stream(host, connection)?;
+        return Ok(None);
+    }
+    let keep = request.lines().next().is_some_and(|s| s.ends_with(" HTTP/1.1"))
+        && header("connection").is_none_or(|s| s.eq_ignore_ascii_case("keep-alive"));
+    let message = session::mcp::reply(host, &access, &body);
+    let status = if message.is_some() { "200 OK" } else { "202 Accepted" };
+    connection.write(&response(status, "application/json", "no-store", &message.unwrap_or_default(), keep))?;
+    if keep { Ok(Some(read_head(connection)?)) } else { Ok(None) }
+}
+
+fn serve_page(host: &Host, path: &str, device: Option<String>) -> Vec<u8> {
+    match served(path) {
+        Some((content_type, mut body)) => {
+            if path == "/" {
+                // The page hides its password field when none is needed, and says before the login which version
+                // runs and whether a newer one is out.
+                let agent = if device.is_some() && host.files.load(std::sync::atomic::Ordering::Relaxed) {
+                    format!("data-mcp=\"{}\" ", session::mcp::PATH)
+                } else {
+                    String::new()
+                };
+                let needless = device.is_some() || (host.password.is_empty() && !host.tailnet_only);
+                let open = if needless { "class=\"open\" " } else { "" };
+                let newer = host.newer.lock().unwrap().clone().map_or(String::new(), |(version, automatic)| {
+                    format!("data-newer=\"{version}\" data-automatic=\"{automatic}\" ")
+                });
+                let version = format!("data-version=\"{}\" ", crate::VERSION);
+                body = String::from_utf8_lossy(&body)
+                    .replacen("<html ", &format!("<html {open}{agent}{version}{newer}"), 1)
+                    .into_bytes();
+            }
+            ok(content_type, if content_type == FONT { FONT_KEEPING } else { "no-cache" }, &body)
+        }
+        None => empty_response("404 Not Found"),
+    }
 }
 
 fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
@@ -285,50 +370,8 @@ fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
         if !matches!(path, session::mcp::PATH | session::mcp::LIVE) {
             break path;
         }
-        let header = |name| header(&request, name);
-        // Agents are native HTTP clients. Reject requests from browser pages, including cross-site POSTs.
-        if header("origin").is_some() {
-            return connection.write(&empty_response("403 Forbidden"));
-        }
-        let access = host.agent.lock().unwrap().clone();
-        let Some(access) = access.filter(|a| a.allows(owner().as_deref())) else {
-            return connection.write(&empty_response("403 Forbidden"));
-        };
-        if !request.starts_with("POST ") {
-            return connection.write(&empty_response("405 Method Not Allowed"));
-        }
-        if !header("content-type")
-            .is_some_and(|t| t.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("application/json"))
-        {
-            return connection.write(&empty_response("415 Unsupported Media Type"));
-        }
-        // A persistent connection must have one unambiguous body boundary.
-        let mut lengths = request.lines().filter_map(|line| {
-            let (name, n) = line.split_once(':')?;
-            name.trim().eq_ignore_ascii_case("content-length").then(|| n.trim())
-        });
-        let Some(length) = lengths.next().and_then(|s| s.parse::<usize>().ok()).filter(|n| {
-            *n <= session::mcp::MAX_REQUEST && lengths.next().is_none() && header("transfer-encoding").is_none()
-        }) else {
-            return connection.write(&empty_response("400 Bad Request"));
-        };
-        let mut body = vec![0; length];
-        (&*connection).read_exact(&mut body)?;
-        if path == session::mcp::LIVE {
-            if !serde_json::from_slice::<serde_json::Value>(&body).is_ok_and(|value| value == serde_json::json!({})) {
-                return connection.write(&empty_response("400 Bad Request"));
-            }
-            return access.stream(host, &connection);
-        }
-        let keep = request.lines().next().is_some_and(|s| s.ends_with(" HTTP/1.1"))
-            && header("connection").is_none_or(|s| s.eq_ignore_ascii_case("keep-alive"));
-        let message = session::mcp::reply(host, &access, &body);
-        let status = if message.is_some() { "200 OK" } else { "202 Accepted" };
-        connection.write(&response(status, "application/json", "no-store", &message.unwrap_or_default(), keep))?;
-        if !keep {
-            return Ok(());
-        }
-        request = read_head(&connection)?;
+        let Some(next) = handle_mcp(&connection, host, &request, path, owner())? else { return Ok(()) };
+        request = next;
     };
     let header = |name| header(&request, name);
     if let (true, Some(key)) = (path == "/ws", header("sec-websocket-key")) {
@@ -348,32 +391,7 @@ fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
     if path == STATUS_PATH && from_here {
         return connection.write(&ok("application/json", "no-cache", status(host).to_string().as_bytes()));
     }
-    let response = match served(path) {
-        Some((content_type, mut body)) => {
-            if path == "/" {
-                // The page hides its password field when none is needed, and says before the login which version
-                // runs and whether a newer one is out.
-                let device = owner();
-                let agent = if device.is_some() && host.files.load(std::sync::atomic::Ordering::Relaxed) {
-                    format!("data-mcp=\"{}\" ", session::mcp::PATH)
-                } else {
-                    String::new()
-                };
-                let needless = device.is_some() || (host.password.is_empty() && !host.tailnet_only);
-                let open = if needless { "class=\"open\" " } else { "" };
-                let newer = host.newer.lock().unwrap().clone().map_or(String::new(), |(version, automatic)| {
-                    format!("data-newer=\"{version}\" data-automatic=\"{automatic}\" ")
-                });
-                let version = format!("data-version=\"{}\" ", crate::VERSION);
-                body = String::from_utf8_lossy(&body)
-                    .replacen("<html ", &format!("<html {open}{agent}{version}{newer}"), 1)
-                    .into_bytes();
-            }
-            ok(content_type, if content_type == FONT { FONT_KEEPING } else { "no-cache" }, &body)
-        }
-        None => empty_response("404 Not Found"),
-    };
-    connection.write(&response)
+    connection.write(&serve_page(host, path, owner()))
 }
 
 /// What `remote-desktop` asks the running host: its version, for how long it has run, how many are connected,

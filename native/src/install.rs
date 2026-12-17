@@ -142,6 +142,11 @@ pub fn check_tcp_port(port: u16, installed_owns_it: impl FnOnce() -> bool) -> Re
     Ok(())
 }
 
+/// Locates the running executable or exits with an error message.
+pub fn current_exe() -> std::path::PathBuf {
+    std::env::current_exe().unwrap_or_else(|error| fail(&format!("cannot locate this program: {error}")))
+}
+
 /// curl, which each of the systems has. A host without a console must not have one opened for it.
 pub fn curl() -> Command {
     let mut curl = Command::new("curl");

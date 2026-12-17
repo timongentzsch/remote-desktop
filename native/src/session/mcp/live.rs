@@ -1,9 +1,12 @@
 //! Native clients can consume the host's video alongside ordinary MCP calls.
 //! The video response has no input channel. It belongs to one explicit browser grant.
-use super::{Access, Connection, Host, Login, Shared, snapshot};
-use crate::capture::{Output, Settings};
+use super::{Access, Connection, Host, snapshot};
+use crate::capture::{Output, Settings, Shared};
 use crate::server::empty_response;
-use crate::{platform, session::login::CURSOR_PAINTED};
+use crate::{
+    platform,
+    session::login::{CURSOR_PAINTED, Login},
+};
 use serde_json::{Value, json};
 use std::io::{self, Read};
 use std::sync::{Arc, atomic::Ordering};

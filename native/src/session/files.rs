@@ -16,9 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::outbox::Outbox;
-use crate::ws;
-
-use crate::ws::PIECE;
+use crate::ws::{self, PIECE};
 
 /// A file under way from the client: where it goes, how large it said it is, and how much has come.
 struct Arriving {
@@ -118,10 +116,12 @@ pub fn plain_name(name: &str) -> String {
             && stem.len() == 4
             && ["COM", "LPT"].contains(&&stem[..3])
             && stem.as_bytes()[3].is_ascii_digit());
-    match () {
-        _ if cleaned.is_empty() => "file".into(),
-        _ if reserved => format!("_{cleaned}"),
-        _ => cleaned,
+    if cleaned.is_empty() {
+        "file".into()
+    } else if reserved {
+        format!("_{cleaned}")
+    } else {
+        cleaned
     }
 }
 

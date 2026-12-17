@@ -16,12 +16,15 @@ pub fn button(code: u16) -> bool {
 
 /// evdev's codes of Shift and of the keys that make a shortcut of what is typed with them: Ctrl, Alt and Super,
 /// left and right.
+pub const CTRL: u16 = 29;
 pub const SHIFT: u16 = 42;
+pub const ALT: u16 = 56;
 pub const ALT_GR: u16 = 100;
+pub const META: u16 = 125;
 #[cfg(not(target_os = "macos"))]
 pub fn modifier(held: &std::sync::atomic::AtomicU8, code: u16, down: bool) {
     use std::sync::atomic::Ordering::Relaxed;
-    const KEYS: [u16; 6] = [29, 97, 56, ALT_GR, 125, 126];
+    const KEYS: [u16; 6] = [CTRL, 97, ALT, ALT_GR, META, 126];
     if let Some(index) = KEYS.iter().position(|&key| key == code) {
         if down {
             held.fetch_or(1 << index, Relaxed);

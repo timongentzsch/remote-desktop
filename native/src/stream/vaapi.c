@@ -220,8 +220,11 @@ static int upload(struct vaapi *encoder, const struct encode_request *request)
         return -1;
     int mapped_ok = va.vaMapBuffer(display, image.buf, (void **)&mapped) == VA_STATUS_SUCCESS;
     if (mapped_ok) {
-        for (int row = 0; row < encoder->height; row++)
-            memcpy(mapped + image.offsets[0] + (size_t)row * image.pitches[0], request->planes[0] + (size_t)row * encoder->width, encoder->width);
+        if ((int)image.pitches[0] == encoder->width)
+            memcpy(mapped + image.offsets[0], request->planes[0], (size_t)encoder->width * encoder->height);
+        else
+            for (int row = 0; row < encoder->height; row++)
+                memcpy(mapped + image.offsets[0] + (size_t)row * image.pitches[0], request->planes[0] + (size_t)row * encoder->width, encoder->width);
         int half = encoder->width / 2;
         for (int row = 0; row < encoder->height / 2; row++) {
             uint8_t *restrict to = mapped + image.offsets[1] + (size_t)row * image.pitches[1];
@@ -287,17 +290,18 @@ static int encode_at(struct vaapi *encoder, int idr, int current, int qp)
         goto done;
     }
     /* A NAL unit may span multiple segments. */
-    uint8_t *joined = NULL;
     int length = 0;
-    for (VACodedBufferSegment *part = segment; part; part = part->next) {
-        uint8_t *grown = realloc(joined, length + part->size);
-        if (!grown) {
-            length = -1;
-            break;
-        }
-        joined = grown;
-        memcpy(joined + length, part->buf, part->size);
+    for (VACodedBufferSegment *part = segment; part; part = part->next)
         length += part->size;
+    uint8_t *joined = length > 0 ? malloc((size_t)length) : NULL;
+    if (joined) {
+        int at = 0;
+        for (VACodedBufferSegment *part = segment; part; part = part->next) {
+            memcpy(joined + at, part->buf, part->size);
+            at += part->size;
+        }
+    } else {
+        length = -1;
     }
     va.vaUnmapBuffer(display, encoder->coded);
     if (length >= 0)

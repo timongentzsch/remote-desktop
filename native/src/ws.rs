@@ -62,7 +62,8 @@ pub fn json(message: &Value) -> Vec<u8> {
 
 /// `bytes` cut into binary messages for the client, each a piece beginning with `tag`.
 pub fn pieces(tag: u8, bytes: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
-    bytes.chunks(PIECE).map(move |chunk| frame(BINARY, &[&[tag], chunk].concat()))
+    let prefix = [tag];
+    bytes.chunks(PIECE).map(move |chunk| frame_parts(BINARY, &[&prefix, chunk]))
 }
 
 /// The browser counts payload bytes, excluding the unmasked server frame header.
@@ -75,23 +76,44 @@ pub fn payload_len(frame: &[u8]) -> u64 {
     }) as u64
 }
 
+/// Encodes an unmasked WebSocket server frame header for `opcode` and payload `len`.
+pub fn header(opcode: u8, len: usize) -> ([u8; 10], usize) {
+    let mut head = [0u8; 10];
+    head[0] = 0x80 | opcode;
+    let size = match len {
+        0..126 => {
+            head[1] = len as u8;
+            2
+        }
+        126..65536 => {
+            head[1] = 126;
+            head[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+            4
+        }
+        _ => {
+            head[1] = 127;
+            head[2..10].copy_from_slice(&(len as u64).to_be_bytes());
+            10
+        }
+    };
+    (head, size)
+}
+
+/// Builds a WebSocket frame from concatenated `parts` with a single allocation.
+pub fn frame_parts(opcode: u8, parts: &[&[u8]]) -> Vec<u8> {
+    let len: usize = parts.iter().map(|part| part.len()).sum();
+    let (head, size) = header(opcode, len);
+    let mut frame = Vec::with_capacity(size + len);
+    frame.extend_from_slice(&head[..size]);
+    for part in parts {
+        frame.extend_from_slice(part);
+    }
+    frame
+}
+
 /// One message for the client, as the bytes to send.
 pub fn frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(payload.len() + 10);
-    frame.push(0x80 | opcode);
-    match payload.len() {
-        length @ 0..126 => frame.push(length as u8),
-        length @ 126..65536 => {
-            frame.push(126);
-            frame.extend((length as u16).to_be_bytes());
-        }
-        length => {
-            frame.push(127);
-            frame.extend((length as u64).to_be_bytes());
-        }
-    }
-    frame.extend(payload);
-    frame
+    frame_parts(opcode, &[payload])
 }
 
 #[cfg(test)]

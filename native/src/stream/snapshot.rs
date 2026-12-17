@@ -75,13 +75,8 @@ impl Request {
             let top = r.y * height / size.1;
             let right = ((r.x + r.width) * width).div_ceil(size.0);
             let bottom = ((r.y + r.height) * height).div_ceil(size.1);
-            // Pack the crop first so neither the scaler nor the JPEG encoder
-            // needs to read across the selected rectangle's right edge.
-            let mut crop = Vec::with_capacity((bottom - top) * (right - left) * 4);
-            for row in top..bottom {
-                crop.extend_from_slice(&pixels[row * stride + left * 4..row * stride + right * 4]);
-            }
-            return self.encode(&crop, (right - left) * 4, right - left, bottom - top, red_first);
+            let start = top * stride + left * 4;
+            return self.encode(&pixels[start..], stride, right - left, bottom - top, red_first);
         }
         self.encode(pixels, stride, width, height, red_first)
     }
@@ -95,7 +90,13 @@ impl Request {
         } else if stride == width * 4 {
             Cow::Borrowed(pixels)
         } else {
-            Cow::Owned(pixels.chunks(stride).take(height).flat_map(|row| &row[..width * 4]).copied().collect())
+            let row_bytes = width * 4;
+            let mut packed = Vec::with_capacity(height * row_bytes);
+            for row in 0..height {
+                let start = row * stride;
+                packed.extend_from_slice(&pixels[start..start + row_bytes]);
+            }
+            Cow::Owned(packed)
         };
         let mut jpeg = Vec::new();
         let colour = if red_first { ColorType::Rgba } else { ColorType::Bgra };

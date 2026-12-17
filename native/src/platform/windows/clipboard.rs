@@ -71,7 +71,7 @@ fn read(window: HWND, png: u32) -> Option<Clip> {
     let bytes = bytes?;
     match format {
         TEXT => {
-            let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|&pair| u16::from_le_bytes(pair)).collect();
+            let units = utf16_units(&bytes);
             let end = units.iter().position(|&unit| unit == 0)?;
             Some(String::from_utf16_lossy(&units[..end])).filter(|text| text.len() <= TEXT_LIMIT).map(Clip::Text)
         }
@@ -115,12 +115,16 @@ fn put(window: HWND, [png, effect]: [u32; 2], clip: &Clip) {
     let _ = unsafe { CloseClipboard() };
 }
 
+fn utf16_units(bytes: &[u8]) -> Vec<u16> {
+    bytes.as_chunks::<2>().0.iter().map(|&pair| u16::from_le_bytes(pair)).collect()
+}
+
 /// The paths of files as CF_HDROP holds them: after its header, each in UTF-16 ending with a zero, and a zero
 /// after the last. Those in the system's own code page, which no current program writes, are passed over.
 fn dropped_files(bytes: &[u8]) -> Option<Vec<PathBuf>> {
     let word = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
     let (start, wide) = (word(0)? as usize, word(16)? != 0);
-    let units: Vec<u16> = bytes.get(start..)?.as_chunks::<2>().0.iter().map(|&pair| u16::from_le_bytes(pair)).collect();
+    let units = utf16_units(bytes.get(start..)?);
     let paths: Vec<PathBuf> = units
         .split(|&unit| unit == 0)
         .take_while(|path| !path.is_empty())

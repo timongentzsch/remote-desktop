@@ -17,7 +17,7 @@ const FRAME_RATES: [u32; 4] = [60, 120, 30, 15];
 /// The bitrate a client may ask for at most, in kbit/s.
 const CEILING_LIMIT: i64 = 50000;
 /// The patience the panel's middle stands for, and the ends of its range, in milliseconds.
-const PATIENCE: i64 = 100;
+const PATIENCE: i64 = rate::DEFAULT_PATIENCE as i64;
 const PATIENCES: (i64, i64) = (25, 400);
 /// The panel's values: the pointer painted into the picture, sound, colour detail, size.
 pub(super) const CURSOR_PAINTED: &str = "yes";

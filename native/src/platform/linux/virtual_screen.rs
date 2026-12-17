@@ -101,6 +101,10 @@ pub fn restore_leftover() {
     }
 }
 
+fn wait_for_size(name: &str, size: (i32, i32)) -> bool {
+    wait_for(APPEARING, || screen::list().iter().any(|s| s.name == name && (s.width, s.height) == size))
+}
+
 /// Waits until the desktop lists the screen `name` as its only one, at the top left, and of `size` where given:
 /// the session places the pointer by the screens listed once the screen is made.
 fn shown_alone(name: &str, size: Option<(i32, i32)>) -> Result<(), String> {

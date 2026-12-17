@@ -20,10 +20,9 @@ const BLOCK: usize = 64;
 /// lost by chance. At 60 frames a second that is a frame every few minutes, which costs a moment's standstill.
 const GOES_MISSING: f64 = 1e-4;
 
-/// Products in the field of 256 elements that x^8 + x^4 + x^3 + x^2 + 1 defines, each element's inverse,
-/// and 4-bit nibble tables for SIMD shuffle multiplication.
+/// Products' inverses and 4-bit nibble tables in GF(2^8) defined by x^8 + x^4 + x^3 + x^2 + 1.
 const ELEMENTS: usize = u8::MAX as usize + 1;
-type Field = ([[u8; ELEMENTS]; ELEMENTS], [u8; ELEMENTS], [[u8; 16]; ELEMENTS], [[u8; 16]; ELEMENTS]);
+type Field = ([u8; ELEMENTS], [[u8; 16]; ELEMENTS], [[u8; 16]; ELEMENTS]);
 static FIELD: Field = field();
 
 const fn field() -> Field {
@@ -51,18 +50,17 @@ const fn field() -> Field {
         }
         a += 1;
     }
-    (products, inverses, low, high)
+    (inverses, low, high)
 }
 
 /// What shard `shard` of a block is multiplied by in its spare `spare`.
 fn factor(spare: usize, shard: usize) -> u8 {
-    FIELD.1[shard ^ (ELEMENTS - 1 - spare)]
+    FIELD.0[shard ^ (ELEMENTS - 1 - spare)]
 }
 
-fn add_scalar(to: &mut [u8], from: &[u8], factor: u8) {
-    let products = &FIELD.0[factor as usize];
+fn add_scalar(to: &mut [u8], from: &[u8], low: &[u8; 16], high: &[u8; 16]) {
     for (to, &from) in to.iter_mut().zip(from) {
-        *to ^= products[from as usize];
+        *to ^= low[(from & 0x0F) as usize] ^ high[(from >> 4) as usize];
     }
 }
 
@@ -127,8 +125,25 @@ unsafe fn add_avx2(to: &mut [u8], from: &[u8], low: &[u8; 16], high: &[u8; 16]) 
     i
 }
 
-/// Adds `factor` times `from` to `to`.
-fn add(to: &mut [u8], from: &[u8], factor: u8) {
+type SimdAdd = unsafe fn(&mut [u8], &[u8], &[u8; 16], &[u8; 16]) -> usize;
+
+fn simd_add() -> Option<SimdAdd> {
+    #[cfg(target_arch = "aarch64")]
+    return Some(add_neon);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return Some(add_avx2);
+        }
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            return Some(add_ssse3);
+        }
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+fn add_with(to: &mut [u8], from: &[u8], factor: u8, simd: Option<SimdAdd>) {
     if factor == 0 {
         return;
     }
@@ -138,22 +153,14 @@ fn add(to: &mut [u8], from: &[u8], factor: u8) {
         }
         return;
     }
-    let (low, high) = (&FIELD.2[factor as usize], &FIELD.3[factor as usize]);
-    #[allow(unused_mut)]
-    let mut done = 0;
-    #[cfg(target_arch = "aarch64")]
-    if std::arch::is_aarch64_feature_detected!("neon") {
-        done = unsafe { add_neon(to, from, low, high) };
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx2") {
-            done = unsafe { add_avx2(to, from, low, high) };
-        } else if std::arch::is_x86_feature_detected!("ssse3") {
-            done = unsafe { add_ssse3(to, from, low, high) };
-        }
-    }
-    add_scalar(&mut to[done..], &from[done..], factor);
+    let (low, high) = (&FIELD.1[factor as usize], &FIELD.2[factor as usize]);
+    let done = simd.map_or(0, |f| unsafe { f(to, from, low, high) });
+    add_scalar(&mut to[done..], &from[done..], low, high);
+}
+
+/// Adds `factor` times `from` to `to`.
+fn add(to: &mut [u8], from: &[u8], factor: u8) {
+    add_with(to, from, factor, simd_add());
 }
 
 /// Count losses before the k-th successful delivery. Each term adds the chance of needing exactly
@@ -172,6 +179,15 @@ fn spares_needed(k: usize, loss: f64) -> usize {
     BLOCK
 }
 
+fn new_datagram(head: &[u8; HEAD], payload: &[u8], length: usize) -> Vec<u8> {
+    // Leave room for a transport prefix when needed.
+    let mut datagram = Vec::with_capacity(1 + HEAD + length);
+    datagram.extend_from_slice(head);
+    datagram.extend_from_slice(payload);
+    datagram.resize(HEAD + length, 0);
+    datagram
+}
+
 /// The datagrams that carry piece `number` where a datagram has `room` bytes, with the spares it takes on a
 /// link that loses the share `loss` of them, and at least the share `least` of its shards in spares.
 pub fn cut(number: u32, piece: &[u8], room: usize, loss: f64, least: f64) -> Vec<Vec<u8>> {
@@ -179,30 +195,37 @@ pub fn cut(number: u32, piece: &[u8], room: usize, loss: f64, least: f64) -> Vec
     let count = piece.len().div_ceil(room - HEAD).max(1);
     let length = piece.len().div_ceil(count).max(1);
     let blocks = count.div_ceil(BLOCK);
-    let mut datagrams = Vec::with_capacity(count);
-    let mut before = 0;
+    let max_k = count.div_ceil(blocks);
+    let max_m = spares_needed(max_k, loss).max((max_k as f64 * least) as usize);
+    let mut datagrams = Vec::with_capacity(count + blocks * max_m);
+    let (mut before, number_bytes, len_bytes) = (0, number.to_be_bytes(), (piece.len() as u32).to_be_bytes());
+    let simd = simd_add();
     for block in 0..blocks {
         let k = count / blocks + usize::from(block < count % blocks);
         let m = spares_needed(k, loss).max((k as f64 * least) as usize);
-        let data = piece.get(before * length..).unwrap_or_default().chunks(length).take(k);
-        for index in 0..k + m {
-            // Leave room for the WebTransport session byte when QUIC takes ownership.
-            let mut datagram = Vec::with_capacity(1 + HEAD + length);
-            datagram.push(ws::VIDEO);
-            datagram.extend(number.to_be_bytes());
-            datagram.extend(&(piece.len() as u32).to_be_bytes()[1..]);
-            datagram.extend((before as u16).to_be_bytes());
-            datagram.extend([k as u8, m as u8, index as u8]);
-            if index < k {
-                datagram.extend_from_slice(data.clone().nth(index).unwrap_or_default());
+        let mut head = [0u8; HEAD];
+        head[0] = ws::VIDEO;
+        head[1..5].copy_from_slice(&number_bytes);
+        head[5..8].copy_from_slice(&len_bytes[1..]);
+        head[8..10].copy_from_slice(&(before as u16).to_be_bytes());
+        head[10] = k as u8;
+        head[11] = m as u8;
+        let mut shards = piece.get(before * length..).unwrap_or_default().chunks(length);
+        for index in 0..k {
+            head[12] = index as u8;
+            datagrams.push(new_datagram(&head, shards.next().unwrap_or_default(), length));
+        }
+        let spares_at = datagrams.len();
+        for spare in 0..m {
+            head[12] = (k + spare) as u8;
+            datagrams.push(new_datagram(&head, &[], length));
+        }
+        let data = &piece.get(before * length..).unwrap_or_default()
+            [..((k * length).min(piece.len().saturating_sub(before * length)))];
+        for (i, shard) in data.chunks(length).enumerate() {
+            for spare in 0..m {
+                add_with(&mut datagrams[spares_at + spare][HEAD..], shard, factor(spare, i), simd);
             }
-            datagram.resize(HEAD + length, 0);
-            if index >= k {
-                for (i, shard) in data.clone().enumerate() {
-                    add(&mut datagram[HEAD..], shard, factor(index - k, i));
-                }
-            }
-            datagrams.push(datagram);
         }
         before += k;
     }
@@ -247,6 +270,10 @@ pub fn pair(previous: &mut Vec<u8>, packets: &mut [Vec<u8>]) {
 mod tests {
     use super::*;
 
+    fn gf_mul(a: u8, b: u8) -> u8 {
+        FIELD.1[a as usize][(b & 0x0F) as usize] ^ FIELD.2[a as usize][(b >> 4) as usize]
+    }
+
     /// What the client does: puts a piece together again from the datagrams that arrived, if they suffice.
     fn join(datagrams: &[&Vec<u8>]) -> Option<Vec<u8>> {
         let first = datagrams.first()?;
@@ -279,11 +306,11 @@ mod tests {
             for col in 0..k {
                 let pivot = rows[col..].iter().position(|row| row[col] != 0)?;
                 rows.swap(col, col + pivot);
-                let scale = &FIELD.0[FIELD.1[rows[col][col] as usize] as usize];
+                let inv = FIELD.0[rows[col][col] as usize];
                 let (above, rest) = rows.split_at_mut(col);
                 let (pivot, below) = rest.split_first_mut()?;
                 for byte in &mut *pivot {
-                    *byte = scale[*byte as usize];
+                    *byte = gf_mul(inv, *byte);
                 }
                 for row in above.iter_mut().chain(below).filter(|row| row[col] != 0) {
                     let by = row[col];
@@ -345,7 +372,9 @@ mod tests {
                 let mut got = initial.clone();
                 let mut expected = initial.clone();
                 add(&mut got, &from, factor);
-                add_scalar(&mut expected, &from, factor);
+                if factor != 0 {
+                    add_scalar(&mut expected, &from, &FIELD.1[factor as usize], &FIELD.2[factor as usize]);
+                }
                 assert_eq!(got, expected, "mismatch at len={len}, factor={factor}");
             }
         }
@@ -353,9 +382,9 @@ mod tests {
 
     #[test]
     fn the_field_multiplies_and_inverts() {
-        assert_eq!(FIELD.0[2][0x80], 0x1D, "2 * x^7 wraps around by the polynomial");
+        assert_eq!(gf_mul(2, 0x80), 0x1D, "2 * x^7 wraps around by the polynomial");
         for element in 1..=255u8 {
-            assert_eq!(FIELD.0[element as usize][FIELD.1[element as usize] as usize], 1);
+            assert_eq!(gf_mul(element, FIELD.0[element as usize]), 1);
         }
     }
 

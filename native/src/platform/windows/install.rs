@@ -9,13 +9,12 @@ use std::process::Command;
 use windows::Win32::Foundation::{HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation};
 use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 
-use crate::install::{check_tcp_port, run, run_quietly};
+use crate::install::{check_tcp_port, current_exe, run, run_quietly};
+use crate::server::{TAILNET_V4, TAILNET_V6};
 use crate::{NAME, fail};
 
 pub const BINARY: &str = r"%LOCALAPPDATA%\Programs\remote-desktop\remote-desktop.exe";
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-/// Tailscale's addresses, which a host with a certificate from Tailscale answers alone.
-const TAILNET: &str = "100.64.0.0/10,fd7a:115c:a1e0::/48";
 /// How the host is started: on its own, with no console window.
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -92,7 +91,7 @@ fn listens_on(program: &Path, port: u16) -> bool {
 
 /// Copies this binary into place, starts it at every logon from now on, opens the firewall for it and starts it.
 pub fn start() {
-    let this = std::env::current_exe().unwrap_or_else(|error| fail(&format!("cannot locate this program: {error}")));
+    let this = current_exe();
     let binary = binary();
     end_running(&binary);
     if this != binary {
@@ -139,9 +138,10 @@ fn end_running(program: &Path) {
 
 /// Lets the tailnet reach the program, over TCP and UDP alike: the one rule for it, made anew.
 fn open_firewall() {
+    let tailnet = format!("{}/{},{}/{}", TAILNET_V4.0, TAILNET_V4.1, TAILNET_V6.0, TAILNET_V6.1);
     let rule = format!(
         "netsh advfirewall firewall delete rule name={NAME} & netsh advfirewall firewall add rule name={NAME} \
-         dir=in action=allow enable=yes profile=any program=\"{}\" remoteip={TAILNET}",
+         dir=in action=allow enable=yes profile=any program=\"{}\" remoteip={tailnet}",
         binary().display()
     );
     if !as_administrator(&rule) {
