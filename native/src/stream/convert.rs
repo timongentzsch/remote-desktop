@@ -16,6 +16,9 @@ use std::sync::Arc;
 use pic_scale::{ImageSize, ImageStore, ImageStoreMut, Resampling, ResamplingFunction, Scaler};
 use yuv::{BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix};
 
+/// Rows converted per strip when stacking 4:4:4 colour so the temporary U/V buffers fit in L2 cache.
+const STACK_STRIP_ROWS: usize = 64;
+
 /// Fills the encoder's planes from `pixels` of `width` x `height` (rows of `stride` bytes, four bytes per pixel in
 /// B, G, R, x order, or in R, G, B, x where `red_first`). With `stacked`, a buffer to work in, the encoder's
 /// planes are of twice the height and get the picture with full colour detail packed in (see above).
@@ -24,65 +27,147 @@ pub fn bgrx_to_yuv(
     stride: usize,
     (width, height): (usize, usize),
     planes: [&mut [u8]; 3],
-    mut stacked: Option<&mut Vec<u8>>,
+    stacked: Option<&mut Vec<u8>>,
     red_first: bool,
 ) {
     let [y, u, v] = planes;
-    // Stacked, the brightness goes straight to the top half; the colour, at full size, first to `colour`.
-    let (convert, u_plane, v_plane, chroma_stride) = match stacked.as_deref_mut() {
-        Some(colour) => {
-            colour.resize(2 * width * height, 0);
-            let (full_u, full_v) = colour.split_at_mut(width * height);
-            let convert = if red_first { yuv::rgba_to_yuv444 } else { yuv::bgra_to_yuv444 };
-            (convert, full_u, full_v, width)
-        }
-        None => {
-            let convert = if red_first { yuv::rgba_to_yuv420 } else { yuv::bgra_to_yuv420 };
-            (convert, &mut *u, &mut *v, width / 2)
-        }
-    };
-    let mut image = YuvPlanarImageMut {
-        y_plane: BufferStoreMut::Borrowed(y),
-        y_stride: width as u32,
-        u_plane: BufferStoreMut::Borrowed(u_plane),
-        u_stride: chroma_stride as u32,
-        v_plane: BufferStoreMut::Borrowed(v_plane),
-        v_stride: chroma_stride as u32,
-        width: width as u32,
-        height: height as u32,
-    };
-    convert(&mut image, pixels, stride as u32, YuvRange::Full, YuvStandardMatrix::Bt709, YuvConversionMode::Balanced)
+    let Some(colour) = stacked else {
+        let convert = if red_first { yuv::rgba_to_yuv420 } else { yuv::bgra_to_yuv420 };
+        let mut image = YuvPlanarImageMut {
+            y_plane: BufferStoreMut::Borrowed(y),
+            y_stride: width as u32,
+            u_plane: BufferStoreMut::Borrowed(u),
+            u_stride: (width / 2) as u32,
+            v_plane: BufferStoreMut::Borrowed(v),
+            v_stride: (width / 2) as u32,
+            width: width as u32,
+            height: height as u32,
+        };
+        convert(
+            &mut image,
+            pixels,
+            stride as u32,
+            YuvRange::Full,
+            YuvStandardMatrix::Bt709,
+            YuvConversionMode::Balanced,
+        )
         .expect("the planes were allocated for this picture size");
-    if let Some(colour) = stacked {
-        stack(colour, (width, height), [y, u, v]);
+        return;
+    };
+    let convert = if red_first { yuv::rgba_to_yuv444 } else { yuv::bgra_to_yuv444 };
+    let (half_width, half_height) = (width / 2, height / 2);
+    let (y_top, y_bottom) = y.split_at_mut(height * width);
+    let (y_u, y_v) = y_bottom.split_at_mut(half_height * width);
+    let (u_top, u_bot) = u.split_at_mut(half_height * half_width);
+    let (v_top, v_bot) = v.split_at_mut(half_height * half_width);
+    let strip_cap = height.min(STACK_STRIP_ROWS);
+    colour.resize(2 * width * strip_cap, 0);
+    for row0 in (0..height).step_by(STACK_STRIP_ROWS) {
+        let rows = (height - row0).min(STACK_STRIP_ROWS);
+        let strip_len = width * rows;
+        let (strip_u, strip_v) = colour[..2 * strip_len].split_at_mut(strip_len);
+        let mut image = YuvPlanarImageMut {
+            y_plane: BufferStoreMut::Borrowed(&mut y_top[row0 * width..][..strip_len]),
+            y_stride: width as u32,
+            u_plane: BufferStoreMut::Borrowed(strip_u),
+            u_stride: width as u32,
+            v_plane: BufferStoreMut::Borrowed(strip_v),
+            v_stride: width as u32,
+            width: width as u32,
+            height: rows as u32,
+        };
+        convert(
+            &mut image,
+            &pixels[row0 * stride..],
+            stride as u32,
+            YuvRange::Full,
+            YuvStandardMatrix::Bt709,
+            YuvConversionMode::Balanced,
+        )
+        .expect("the planes were allocated for this picture size");
+        let pair0 = row0 / 2;
+        for (src, y_plane, dst_top, dst_bot) in [
+            (
+                strip_u as &[u8],
+                &mut y_u[pair0 * width..],
+                &mut u_top[pair0 * half_width..],
+                &mut u_bot[pair0 * half_width..],
+            ),
+            (
+                strip_v as &[u8],
+                &mut y_v[pair0 * width..],
+                &mut v_top[pair0 * half_width..],
+                &mut v_bot[pair0 * half_width..],
+            ),
+        ] {
+            for row in 0..rows / 2 {
+                let (even_row, odd_row) = (&src[2 * row * width..][..width], &src[(2 * row + 1) * width..][..width]);
+                let (y_left, y_right) = y_plane[row * width..][..width].split_at_mut(half_width);
+                deinterleave(even_row, &mut dst_top[row * half_width..][..half_width], y_left);
+                deinterleave(odd_row, y_right, &mut dst_bot[row * half_width..][..half_width]);
+            }
+        }
     }
 }
 
-fn deinterleave(src: &[u8], evens: &mut [u8], odds: &mut [u8]) {
+fn deinterleave_scalar(src: &[u8], evens: &mut [u8], odds: &mut [u8]) {
     for (&[even, odd], (dst_even, dst_odd)) in src.as_chunks::<2>().0.iter().zip(evens.iter_mut().zip(odds)) {
         *dst_even = even;
         *dst_odd = odd;
     }
 }
 
-/// Packs full-size colour planes (`colour` holds U, then V, `width` x `height` each) into a 4:2:0 picture of
-/// twice the height whose top half's brightness is in place already.
-fn stack(colour: &[u8], (width, height): (usize, usize), [y, u, v]: [&mut [u8]; 3]) {
-    let (full_u, full_v) = colour.split_at(width * height);
-    let (half_width, half_height) = (width / 2, height / 2);
-    let (_, y_bottom) = y.split_at_mut(height * width);
-    let (y_u, y_v) = y_bottom.split_at_mut(half_height * width);
-    let (u_top, u_bot) = u.split_at_mut(half_height * half_width);
-    let (v_top, v_bot) = v.split_at_mut(half_height * half_width);
-
-    for (src, y_plane, (dst_top, dst_bot)) in [(full_u, y_u, (u_top, u_bot)), (full_v, y_v, (v_top, v_bot))] {
-        for row in 0..half_height {
-            let (even_row, odd_row) = (&src[2 * row * width..][..width], &src[(2 * row + 1) * width..][..width]);
-            let (y_left, y_right) = y_plane[row * width..][..width].split_at_mut(half_width);
-            deinterleave(even_row, &mut dst_top[row * half_width..][..half_width], y_left);
-            deinterleave(odd_row, y_right, &mut dst_bot[row * half_width..][..half_width]);
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn deinterleave_ssse3(src: &[u8], evens: &mut [u8], odds: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m128i, _mm_loadu_si128, _mm_setr_epi8, _mm_shuffle_epi8, _mm_storeu_si128, _mm_unpackhi_epi64,
+        _mm_unpacklo_epi64,
+    };
+    let n = evens.len().min(odds.len()).min(src.len() / 2);
+    let chunks = n / 16;
+    unsafe {
+        let mask = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+        for i in 0..chunks {
+            let p = src.as_ptr().add(i * 32).cast::<__m128i>();
+            let a = _mm_shuffle_epi8(_mm_loadu_si128(p), mask);
+            let b = _mm_shuffle_epi8(_mm_loadu_si128(p.add(1)), mask);
+            _mm_storeu_si128(evens.as_mut_ptr().add(i * 16).cast(), _mm_unpacklo_epi64(a, b));
+            _mm_storeu_si128(odds.as_mut_ptr().add(i * 16).cast(), _mm_unpackhi_epi64(a, b));
         }
     }
+    deinterleave_scalar(&src[chunks * 32..], &mut evens[chunks * 16..], &mut odds[chunks * 16..]);
+}
+
+#[cfg(target_arch = "aarch64")]
+fn deinterleave_neon(src: &[u8], evens: &mut [u8], odds: &mut [u8]) {
+    use std::arch::aarch64::{vld2q_u8, vst1q_u8};
+    let n = evens.len().min(odds.len()).min(src.len() / 2);
+    let chunks = n / 16;
+    for i in 0..chunks {
+        unsafe {
+            let pair = vld2q_u8(src.as_ptr().add(i * 32));
+            vst1q_u8(evens.as_mut_ptr().add(i * 16), pair.0);
+            vst1q_u8(odds.as_mut_ptr().add(i * 16), pair.1);
+        }
+    }
+    deinterleave_scalar(&src[chunks * 32..], &mut evens[chunks * 16..], &mut odds[chunks * 16..]);
+}
+
+fn deinterleave(src: &[u8], evens: &mut [u8], odds: &mut [u8]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        deinterleave_neon(src, evens, odds);
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("ssse3") {
+        // SAFETY: `ssse3` feature checked at runtime above.
+        unsafe { deinterleave_ssse3(src, evens, odds) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    deinterleave_scalar(src, evens, odds);
 }
 
 /// A BGRx pixel's size: blue, green, red and a byte that is ignored.
@@ -213,6 +298,49 @@ mod tests {
         let (full_u, full_v) = unstack(&y, &u, &v, (width, height));
         assert_eq!((&full_u[..], &full_v[..]), (expected_u, expected_v));
         assert!(expected_u.windows(2).any(|pair| pair[0] != pair[1]), "the colours differ from pixel to pixel");
+    }
+
+    #[test]
+    fn multi_strip_stacked_colour_matches_direct_yuv444_across_simd_and_tail() {
+        let (width, height) = (70, 130); // > 2 strips of STACK_STRIP_ROWS and non-multiple of 16 pairs
+        let pixels: Vec<u8> =
+            (0..width * height).flat_map(|i| [(i * 29) as u8, (i * 13) as u8, (i * 71) as u8, 255]).collect();
+        let (mut expected_y, mut expected_u, mut expected_v) =
+            (vec![0; width * height], vec![0; width * height], vec![0; width * height]);
+        let mut expected_img = YuvPlanarImageMut {
+            y_plane: BufferStoreMut::Borrowed(&mut expected_y),
+            y_stride: width as u32,
+            u_plane: BufferStoreMut::Borrowed(&mut expected_u),
+            u_stride: width as u32,
+            v_plane: BufferStoreMut::Borrowed(&mut expected_v),
+            v_stride: width as u32,
+            width: width as u32,
+            height: height as u32,
+        };
+        yuv::bgra_to_yuv444(
+            &mut expected_img,
+            &pixels,
+            (width * BYTES_PER_PIXEL) as u32,
+            YuvRange::Full,
+            YuvStandardMatrix::Bt709,
+            YuvConversionMode::Balanced,
+        )
+        .unwrap();
+
+        let (mut y, mut u, mut v) =
+            (vec![0; width * 2 * height], vec![0; width / 2 * height], vec![0; width / 2 * height]);
+        let mut colour = Vec::new();
+        bgrx_to_yuv(
+            &pixels,
+            width * BYTES_PER_PIXEL,
+            (width, height),
+            [&mut y[..], &mut u[..], &mut v[..]],
+            Some(&mut colour),
+            false,
+        );
+        assert_eq!(&y[..width * height], &expected_y[..]);
+        let (got_u, got_v) = unstack(&y, &u, &v, (width, height));
+        assert_eq!((got_u, got_v), (expected_u, expected_v));
     }
 
     #[test]

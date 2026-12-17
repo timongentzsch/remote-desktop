@@ -225,14 +225,21 @@ static int upload(struct vaapi *encoder, const struct encode_request *request)
         else
             for (int row = 0; row < encoder->height; row++)
                 memcpy(mapped + image.offsets[0] + (size_t)row * image.pitches[0], request->planes[0] + (size_t)row * encoder->width, encoder->width);
-        int half = encoder->width / 2;
-        for (int row = 0; row < encoder->height / 2; row++) {
+        int half = encoder->width / 2, chroma_rows = encoder->height / 2;
+        uint8_t chunk[256];
+        int rows = (int)image.pitches[1] == encoder->width ? 1 : chroma_rows;
+        int span = rows == 1 ? half * chroma_rows : half;
+        for (int row = 0; row < rows; row++) {
             uint8_t *restrict to = mapped + image.offsets[1] + (size_t)row * image.pitches[1];
             const uint8_t *restrict u = request->planes[1] + (size_t)row * half;
             const uint8_t *restrict v = request->planes[2] + (size_t)row * half;
-            for (int x = 0; x < half; x++) {
-                to[2 * x] = u[x];
-                to[2 * x + 1] = v[x];
+            for (int off = 0; off < span; off += 128) {
+                int n = span - off < 128 ? span - off : 128;
+                for (int x = 0; x < n; x++) {
+                    chunk[2 * x] = u[off + x];
+                    chunk[2 * x + 1] = v[off + x];
+                }
+                memcpy(to + 2 * (size_t)off, chunk, (size_t)n * 2);
             }
         }
         va.vaUnmapBuffer(display, image.buf);

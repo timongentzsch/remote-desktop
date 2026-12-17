@@ -23,6 +23,7 @@ struct nvenc {
     NV_ENC_CONFIG config;
     NV_ENC_INPUT_PTR input;
     NV_ENC_OUTPUT_PTR output;
+    uint32_t input_pitch;
     int width, height;
     /* The id of the last keyframe, before which nothing is kept, and of the last frame, -1 before the first;
        and how many of the last frames are kept. */
@@ -321,31 +322,34 @@ static int nvenc_encode(struct encoder *base, const struct encode_request *reque
     for (int64_t lost = request->confirmed + 1; recover && lost <= encoder->last; lost++)
         recover = api.nvEncInvalidateRefFrames && api.nvEncInvalidateRefFrames(encoder->session, (uint64_t)lost) == NV_ENC_SUCCESS;
 
-    NV_ENC_LOCK_INPUT_BUFFER input = { .version = NV_ENC_LOCK_INPUT_BUFFER_VER, .inputBuffer = encoder->input };
-    if (api.nvEncLockInputBuffer(encoder->session, &input) != NV_ENC_SUCCESS)
-        goto done;
-    /* The driver's buffer holds the planes one after another; its rows are `pitch` apart for the first plane and
-       half that for the colour planes. */
-    uint8_t *to = input.bufferDataPtr;
-    for (int plane = 0; plane < 3; plane++) {
-        int divisor = plane == 0 ? 1 : 2;
-        int width = encoder->width / divisor, height = encoder->height / divisor, pitch = (int)input.pitch / divisor;
-        if (pitch == width) {
-            size_t plane_bytes = (size_t)width * height;
-            memcpy(to, request->planes[plane], plane_bytes);
-            to += plane_bytes;
-        } else {
-            for (int row = 0; row < height; row++, to += pitch)
-                memcpy(to, request->planes[plane] + (size_t)row * width, width);
+    if (request->planes[0]) {
+        NV_ENC_LOCK_INPUT_BUFFER input = { .version = NV_ENC_LOCK_INPUT_BUFFER_VER, .inputBuffer = encoder->input };
+        if (api.nvEncLockInputBuffer(encoder->session, &input) != NV_ENC_SUCCESS)
+            goto done;
+        encoder->input_pitch = input.pitch;
+        /* The driver's buffer holds the planes one after another; its rows are `pitch` apart for the first plane and
+           half that for the colour planes. */
+        uint8_t *to = input.bufferDataPtr;
+        for (int plane = 0; plane < 3; plane++) {
+            int divisor = plane == 0 ? 1 : 2;
+            int width = encoder->width / divisor, height = encoder->height / divisor, pitch = (int)input.pitch / divisor;
+            if (pitch == width) {
+                size_t plane_bytes = (size_t)width * height;
+                memcpy(to, request->planes[plane], plane_bytes);
+                to += plane_bytes;
+            } else {
+                for (int row = 0; row < height; row++, to += pitch)
+                    memcpy(to, request->planes[plane] + (size_t)row * width, width);
+            }
         }
+        api.nvEncUnlockInputBuffer(encoder->session, encoder->input);
     }
-    api.nvEncUnlockInputBuffer(encoder->session, encoder->input);
 
     NV_ENC_PIC_PARAMS picture = {
         .version = NV_ENC_PIC_PARAMS_VER,
         .inputWidth = encoder->width,
         .inputHeight = encoder->height,
-        .inputPitch = input.pitch,
+        .inputPitch = encoder->input_pitch,
         .inputBuffer = encoder->input,
         .outputBitstream = encoder->output,
         .bufferFmt = NV_ENC_BUFFER_FORMAT_IYUV,
