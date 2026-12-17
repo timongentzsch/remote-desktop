@@ -74,13 +74,13 @@ static void write_pps(struct vaapi *encoder)
     bits_put(&pps, 0, 2); /* weighted_bipred_idc */
     bits_put_se(&pps, INITIAL_QP - 26);
     bits_put_se(&pps, 0); /* pic_init_qs_minus26 */
-    bits_put_se(&pps, 0); /* chroma_qp_index_offset */
+    bits_put_se(&pps, CHROMA_QP_OFFSET); /* chroma_qp_index_offset */
     bits_put(&pps, 1, 1); /* deblocking_filter_control_present_flag */
     bits_put(&pps, 0, 1); /* constrained_intra_pred_flag */
     bits_put(&pps, 0, 1); /* redundant_pic_cnt_present_flag */
     bits_put(&pps, 0, 1); /* transform_8x8_mode_flag */
     bits_put(&pps, 0, 1); /* pic_scaling_matrix_present_flag */
-    bits_put_se(&pps, 0); /* second_chroma_qp_index_offset */
+    bits_put_se(&pps, CHROMA_QP_OFFSET); /* second_chroma_qp_index_offset */
     bits_trailing(&pps);
     vaapi_header(encoder, NAL_PPS, &pps);
 }
@@ -177,6 +177,8 @@ static int add_frame(struct vaapi *encoder, int idr, int current, int qp, VABuff
         .coded_buf = encoder->coded,
         .frame_num = number,
         .pic_init_qp = INITIAL_QP,
+        .chroma_qp_index_offset = CHROMA_QP_OFFSET,
+        .second_chroma_qp_index_offset = CHROMA_QP_OFFSET,
         .pic_fields.bits = {
             .idr_pic_flag = idr,
             .reference_pic_flag = 1,

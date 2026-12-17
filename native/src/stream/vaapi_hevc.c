@@ -47,7 +47,7 @@ static int largest(int a, int b, int c)
 static void configure(struct vaapi *encoder)
 {
     struct hevc_blocks *hevc = &encoder->hevc;
-    *hevc = (struct hevc_blocks){ LOG2_CTB, LOG2_MIN_CB, LOG2_MIN_TB, LOG2_MAX_TB, TRANSFORM_DEPTH, TRANSFORM_DEPTH, 1 };
+    *hevc = (struct hevc_blocks){ LOG2_CTB, LOG2_MIN_CB, LOG2_MIN_TB, LOG2_MAX_TB, TRANSFORM_DEPTH, TRANSFORM_DEPTH, 1, 0 };
     VAConfigAttribValEncHEVCBlockSizes sizes = { .value = vaapi_attribute(encoder, VAConfigAttribEncHEVCBlockSizes) };
     if (sizes.value != VA_ATTRIB_NOT_SUPPORTED) {
         hevc->log2_ctb = sizes.bits.log2_max_coding_tree_block_size_minus3 + 3;
@@ -58,8 +58,10 @@ static void configure(struct vaapi *encoder)
         hevc->depth_intra = sizes.bits.max_max_transform_hierarchy_depth_intra;
     }
     VAConfigAttribValEncHEVCFeatures features = { .value = vaapi_attribute(encoder, VAConfigAttribEncHEVCFeatures) };
-    if (features.value != VA_ATTRIB_NOT_SUPPORTED)
+    if (features.value != VA_ATTRIB_NOT_SUPPORTED) {
         hevc->amp = features.bits.amp != VA_FEATURE_NOT_SUPPORTED;
+        hevc->transform_skip = features.bits.transform_skip != VA_FEATURE_NOT_SUPPORTED;
+    }
     encoder->coded_width = round_up(encoder->width, largest(LEAST_ALIGNMENT, 1 << hevc->log2_min_cb, encoder->align_width));
     encoder->coded_height = round_up(encoder->height, largest(LEAST_ALIGNMENT, 1 << hevc->log2_min_cb, encoder->align_height));
     encoder->block = 1 << hevc->log2_ctb;
@@ -185,10 +187,10 @@ static void write_pps(struct vaapi *encoder)
     bits_put_ue(&pps, 0); /* num_ref_idx_l1_default_active_minus1 */
     bits_put_se(&pps, INITIAL_QP - 26);
     bits_put(&pps, 0, 1); /* constrained_intra_pred_flag */
-    bits_put(&pps, 0, 1); /* transform_skip_enabled_flag */
+    bits_put(&pps, encoder->hevc.transform_skip, 1); /* transform_skip_enabled_flag */
     bits_put(&pps, 0, 1); /* cu_qp_delta_enabled_flag */
-    bits_put_se(&pps, 0); /* pps_cb_qp_offset */
-    bits_put_se(&pps, 0); /* pps_cr_qp_offset */
+    bits_put_se(&pps, CHROMA_QP_OFFSET); /* pps_cb_qp_offset */
+    bits_put_se(&pps, CHROMA_QP_OFFSET); /* pps_cr_qp_offset */
     bits_put(&pps, 0, 1); /* pps_slice_chroma_qp_offsets_present_flag */
     bits_put(&pps, 0, 1); /* weighted_pred_flag */
     bits_put(&pps, 0, 1); /* weighted_bipred_flag */
@@ -284,11 +286,14 @@ static int add_frame(struct vaapi *encoder, int idr, int current, int qp, VABuff
         .coded_buf = encoder->coded,
         .collocated_ref_pic_index = NO_COLLOCATED,
         .pic_init_qp = INITIAL_QP,
+        .pps_cb_qp_offset = CHROMA_QP_OFFSET,
+        .pps_cr_qp_offset = CHROMA_QP_OFFSET,
         .nal_unit_type = idr ? NAL_IDR_W_RADL : NAL_TRAIL_R,
         .pic_fields.bits = {
             .idr_pic_flag = idr,
             .coding_type = idr ? CODING_I : CODING_P,
             .reference_pic_flag = 1,
+            .transform_skip_enabled_flag = encoder->hevc.transform_skip,
             .pps_loop_filter_across_slices_enabled_flag = 1,
         },
     };

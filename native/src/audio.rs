@@ -2,8 +2,8 @@
 //! records it is the platform's (see `platform::record_sound`); silence is not sent.
 
 use unsafe_libopus::{
-    OPUS_APPLICATION_RESTRICTED_LOWDELAY, OPUS_OK, OPUS_SET_BITRATE_REQUEST, OpusEncoder, opus_encode,
-    opus_encoder_create, opus_encoder_ctl, opus_encoder_destroy,
+    OPUS_APPLICATION_RESTRICTED_LOWDELAY, OPUS_OK, OPUS_SET_BITRATE_REQUEST, OPUS_SET_DTX_REQUEST, OpusEncoder,
+    opus_encode, opus_encoder_create, opus_encoder_ctl, opus_encoder_destroy,
 };
 
 /// The sound as it is recorded: samples a second, and channels, interleaved as 16-bit integers. The client
@@ -15,6 +15,8 @@ pub const FRAME_SAMPLES: usize = RATE as usize / 50;
 #[cfg(target_os = "linux")]
 pub const FRAME_BYTES: usize = FRAME_SAMPLES * CHANNELS * 2;
 const BITRATE: i32 = 96_000;
+/// Ignore ±2 LSB mixer/dither floor noise (~-84 dBFS) rather than streaming silent frames continuously.
+const SILENCE_FLOOR: u16 = 2;
 /// The most an encoded packet of sound may take, in bytes, as Opus recommends.
 const LARGEST_PACKET: usize = 4000;
 
@@ -43,7 +45,7 @@ impl Sound {
         while self.samples.len() - offset >= frame_len {
             let frame = &self.samples[offset..offset + frame_len];
             offset += frame_len;
-            if frame.iter().any(|&sample| sample != 0) {
+            if frame.iter().any(|&sample| sample.unsigned_abs() > SILENCE_FLOOR) {
                 match self.encoder.encode(frame, &mut self.encoded) {
                     Ok(size) => (self.packet)(&self.encoded[..size]),
                     Err(error) => {
@@ -70,7 +72,10 @@ impl Encoder {
         if raw.is_null() || error != OPUS_OK {
             return Err(format!("cannot create the audio encoder (Opus error {error})"));
         }
-        unsafe { opus_encoder_ctl!(raw, OPUS_SET_BITRATE_REQUEST, BITRATE) };
+        unsafe {
+            opus_encoder_ctl!(raw, OPUS_SET_BITRATE_REQUEST, BITRATE);
+            opus_encoder_ctl!(raw, OPUS_SET_DTX_REQUEST, 1i32);
+        }
         Ok(Self(raw))
     }
 
@@ -111,5 +116,28 @@ mod tests {
         }
         // About 96 kbit/s at most; a pure tone needs less.
         assert!((500..=13_000).contains(&total), "one second took {total} bytes");
+    }
+
+    #[test]
+    fn silence_floor_ignores_low_level_dither_noise() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let send = |samples: Vec<i16>| {
+            let packets = Arc::new(AtomicUsize::new(0));
+            let mut sound = Sound::new(Box::new({
+                let packets = packets.clone();
+                move |_| {
+                    packets.fetch_add(1, Ordering::Relaxed);
+                }
+            }))
+            .unwrap();
+            sound.take(samples).unwrap();
+            packets.load(Ordering::Relaxed)
+        };
+        let len = FRAME_SAMPLES * CHANNELS;
+        let noise: Vec<i16> = (0..len).map(|i| [2, -2, 1, -1, 0][i % 5]).collect();
+        assert_eq!(send(noise), 0);
+        assert_eq!(send(vec![1000i16; len]), 1);
     }
 }

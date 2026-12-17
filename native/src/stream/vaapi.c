@@ -26,8 +26,8 @@
 #define RENDER_FIRST 128
 #define RENDER_NODES 8
 #define ENTRYPOINT VAEntrypointEncSlice
-/* Balanced H.264 motion estimation spends fewer bits on moving windows.
-   Keep the fast path for HEVC and workloads above the tested 60 Hz phone budget. */
+/* Balanced motion estimation spends fewer bits on moving windows.
+   Keep the fast path above the tested 60 Hz 1920x1280 budget (4K, 120 fps, stacked 4:4:4). */
 #define BALANCED_PIXELS_PER_SECOND (1920LL * 1280 * 60)
 #define BALANCED 4
 #define FASTEST 7
@@ -195,8 +195,7 @@ int vaapi_add_packed(struct vaapi *encoder, unsigned kind, const uint8_t *nal, i
    sequence, as ffmpeg's encoders give them too. */
 static int add_idr(struct vaapi *encoder, VABufferID *buffers, int *count)
 {
-    int balanced = encoder->codec->codec == CODEC_H264
-        && (int64_t)encoder->width * encoder->height * encoder->base.fps <= BALANCED_PIXELS_PER_SECOND;
+    int balanced = (int64_t)encoder->width * encoder->height * encoder->base.fps <= BALANCED_PIXELS_PER_SECOND;
     VAEncMiscParameterBufferQualityLevel speed = { .quality_level = balanced ? BALANCED : FASTEST };
     uint8_t joined[MOST_PARAMETER_SETS * BITS_ROOM * 2];
     int size = 0;

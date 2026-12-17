@@ -651,8 +651,9 @@ function videoPlayer(failed) {
         // A slower source has already left a refresh free. Don't add another
         // wait unless packets caught up or the sender is running at the cap.
         const budget = interval + Math.max(jitterFloor, jitter);
+        const lowLatency = Number(settings.patience?.value) > 0 && Number(settings.patience?.value) <= 35;
         const spaced = arrived - lastDraw >= interval && (frame.timestamp - lastStamp) / 1000 > budget;
-        if (!stacked && !dragging() && !spaced && arrived - lastDraw < 2 * interval) {
+        if (!stacked && !lowLatency && !dragging() && !spaced && arrived - lastDraw < 2 * interval) {
           await new Promise(requestAnimationFrame);
         }
         while (pending.length) {
