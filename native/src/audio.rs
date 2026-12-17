@@ -38,15 +38,23 @@ impl Sound {
     pub fn take(&mut self, samples: impl IntoIterator<Item = i16>) -> Result<(), String> {
         self.samples.extend(samples);
         let frame_len = FRAME_SAMPLES * CHANNELS;
-        while self.samples.len() >= frame_len {
-            let frame = &self.samples[..frame_len];
+        let mut offset = 0;
+        let mut result = Ok(());
+        while self.samples.len() - offset >= frame_len {
+            let frame = &self.samples[offset..offset + frame_len];
+            offset += frame_len;
             if frame.iter().any(|&sample| sample != 0) {
-                let size = self.encoder.encode(frame, &mut self.encoded)?;
-                (self.packet)(&self.encoded[..size]);
+                match self.encoder.encode(frame, &mut self.encoded) {
+                    Ok(size) => (self.packet)(&self.encoded[..size]),
+                    Err(error) => {
+                        result = Err(error);
+                        break;
+                    }
+                }
             }
-            self.samples.drain(..frame_len);
         }
-        Ok(())
+        self.samples.drain(..offset);
+        result
     }
 }
 

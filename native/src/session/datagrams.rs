@@ -150,7 +150,7 @@ impl<'a> Datagrams<'a> {
         }
     }
 
-    pub(super) fn send(&mut self, datagrams: Vec<Vec<u8>>, kbps: u32, offer: u32) -> usize {
+    pub(super) fn send(&mut self, datagrams: impl IntoIterator<Item = Vec<u8>>, kbps: u32, offer: u32) -> usize {
         let bytes = self.link.send(datagrams, kbps, offer);
         self.written += bytes as u64;
         bytes
@@ -158,7 +158,15 @@ impl<'a> Datagrams<'a> {
 
     /// Substitute parity for probe padding. Exclude it from the normal repair budget.
     /// Prefix recovery frames with the piece number of their reference.
-    pub(super) fn piece(&mut self, mut piece: Vec<u8>, frame: Option<Frame>, kbps: u32, offer: u32, surplus: f64) {
+    pub(super) fn piece(
+        &mut self,
+        mut piece: Vec<u8>,
+        frame: Option<Frame>,
+        kbps: u32,
+        offer: u32,
+        surplus: f64,
+        now: Instant,
+    ) {
         // UDP starts at a configuration, skipping the file header. Deliver each decoder
         // reset with its keyframe so a lost picture cannot acknowledge an empty reset.
         let Some(Frame { id, after }) = frame else {
@@ -166,19 +174,22 @@ impl<'a> Datagrams<'a> {
             return;
         };
         let standalone = self.configuration.is_some() || after.is_some();
-        let prefix = if let Some(after) = after {
+        if let Some(after) = after {
             self.carried.forget_after(after);
-            self.carried.piece(after).map(stream::resume)
-        } else {
-            self.configuration.take()
-        };
-        if let Some(mut prefix) = prefix {
-            prefix.extend_from_slice(&piece);
-            piece = prefix;
+            if let Some(at) = self.carried.piece(after) {
+                let prefix = stream::resume(at);
+                let mut joined = Vec::with_capacity(prefix.len() + piece.len());
+                joined.extend_from_slice(&prefix);
+                joined.extend_from_slice(&piece);
+                piece = joined;
+            }
+        } else if let Some(mut config) = self.configuration.take() {
+            config.extend_from_slice(&piece);
+            piece = config;
         }
         self.carried.note(self.pieces, id);
         let mut datagrams = fec::cut(self.pieces, &piece, self.link.room(), self.loss.max(LEAST_LOSS), surplus);
-        if !standalone && Instant::now() < self.pair_until {
+        if !standalone && now < self.pair_until {
             fec::pair(&mut self.previous, &mut datagrams);
         } else {
             self.previous.clear();
@@ -188,9 +199,9 @@ impl<'a> Datagrams<'a> {
         }
         let took = self.send(datagrams, kbps, offer);
         if standalone {
-            self.since = Instant::now() + repair_delay(took, kbps);
+            self.since = now + repair_delay(took, kbps);
         } else if !self.behind() {
-            self.since = Instant::now();
+            self.since = now;
         }
         if surplus == 0.0 {
             (self.plain, self.cut) = (KEPT * self.plain + piece.len() as f64, KEPT * self.cut + took as f64);
@@ -198,8 +209,8 @@ impl<'a> Datagrams<'a> {
         self.pieces += 1;
     }
 
-    pub(super) fn sound(&mut self, message: Vec<u8>, kbps: u32, offer: u32) -> u64 {
-        let datagram = self.spoken.pack(message, self.link.room(), Instant::now() < self.pair_until);
+    pub(super) fn sound(&mut self, message: Vec<u8>, kbps: u32, offer: u32, now: Instant) -> u64 {
+        let datagram = self.spoken.pack(message, self.link.room(), now < self.pair_until);
         let bytes = datagram.len() as u64;
         self.written += bytes;
         self.link.send_sound(datagram, kbps, offer);

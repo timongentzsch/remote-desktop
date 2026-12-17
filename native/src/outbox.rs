@@ -31,7 +31,8 @@ pub enum Room {
 #[derive(Default)]
 pub struct Outbox {
     pending: Mutex<Pending>,
-    changed: Condvar,
+    readable: Condvar,
+    writable: Condvar,
 }
 
 #[derive(Default)]
@@ -72,13 +73,15 @@ impl Outbox {
         let mut pending = self.pending.lock().unwrap();
         if pending.video.is_some() && !pending.closed {
             pending.waiting_since = Some(ready);
-            pending = self.changed.wait_while(pending, |pending| pending.video.is_some() && !pending.closed).unwrap();
+            pending = self.writable.wait_while(pending, |pending| pending.video.is_some() && !pending.closed).unwrap();
             let waited = pending.waiting_since.take().map_or(Duration::ZERO, |since| since.elapsed());
             pending.held_up += waited;
         }
         pending.video = Some((piece, ready, frame));
-        self.changed.notify_all();
-        !pending.closed
+        let open = !pending.closed;
+        drop(pending);
+        self.readable.notify_one();
+        open
     }
 
     /// Queues a packet of sound, dropping the oldest when more than a fifth of a second is waiting.
@@ -88,12 +91,13 @@ impl Outbox {
             pending.audio.pop_front();
         }
         pending.audio.push_back(packet);
-        self.changed.notify_all();
+        drop(pending);
+        self.readable.notify_one();
     }
 
     pub fn push_control(&self, message: Vec<u8>) {
         self.pending.lock().unwrap().control.push_back(message);
-        self.changed.notify_all();
+        self.readable.notify_one();
     }
 
     pub fn push_json(&self, message: &Value) {
@@ -108,7 +112,9 @@ impl Outbox {
         pending.control.push_back(header);
         pending.bulk.retain(|(queued, _)| *queued != kind);
         pending.bulk.extend(pieces.into_iter().map(|piece| (kind, piece)));
-        self.changed.notify_all();
+        drop(pending);
+        self.readable.notify_one();
+        self.writable.notify_all();
     }
 
     /// Queues the next message of a transfer of `kind` that is read as it goes, its headers included, so that
@@ -125,15 +131,17 @@ impl Outbox {
                     .sum::<usize>()
                     >= BULK_BACKLOG
         };
-        let mut pending = self.changed.wait_while(pending, waiting).unwrap();
+        let mut pending = self.writable.wait_while(pending, waiting).unwrap();
         pending.bulk.push_back((kind, message));
-        self.changed.notify_all();
-        !pending.closed
+        let open = !pending.closed;
+        drop(pending);
+        self.readable.notify_one();
+        open
     }
 
     pub fn drop_transfer(&self, kind: u8) {
         self.pending.lock().unwrap().bulk.retain(|(queued, _)| *queued != kind);
-        self.changed.notify_all();
+        self.writable.notify_all();
     }
 
     /// Wait up to `patience` for a message that can leave on its transport.
@@ -147,9 +155,10 @@ impl Outbox {
                 && (pending.bulk.is_empty() || !bulk)
                 && !pending.closed
         };
-        let (mut pending, _) = self.changed.wait_timeout_while(self.pending.lock().unwrap(), patience, idle).unwrap();
-        let pending = &mut *pending;
+        let (mut guard, _) = self.readable.wait_timeout_while(self.pending.lock().unwrap(), patience, idle).unwrap();
+        let pending = &mut *guard;
         // What a session has yet to say as it closes, such as why it does, still goes out.
+        let mut woke_writer = false;
         let next = if let Some(message) = pending.control.pop_front() {
             Next::Send(message)
         } else if pending.closed {
@@ -161,14 +170,19 @@ impl Outbox {
             && let Some((_, piece)) = pending.bulk.pop_front()
         {
             pending.bulk_last = true;
+            woke_writer = true;
             Next::Send(piece)
         } else if let Some((piece, ready, frame)) = pending.video.take_if(|_| video) {
             pending.bulk_last = false;
+            woke_writer = true;
             Next::Video(piece, ready, frame)
         } else {
             return Next::Nothing;
         };
-        self.changed.notify_all();
+        drop(guard);
+        if woke_writer {
+            self.writable.notify_all();
+        }
         next
     }
 
@@ -186,7 +200,8 @@ impl Outbox {
 
     pub fn close(&self) {
         self.pending.lock().unwrap().closed = true;
-        self.changed.notify_all();
+        self.readable.notify_all();
+        self.writable.notify_all();
     }
 }
 

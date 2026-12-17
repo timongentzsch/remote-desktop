@@ -45,17 +45,24 @@ impl Connection {
         let _ = self.socket.set_read_timeout(Some(patience));
     }
 
-    /// Encrypts and sends `bytes`. Only one thread may write at a time; an empty slice just sends pending replies.
-    pub fn write(&self, bytes: &[u8]) -> io::Result<()> {
-        let mut wire = Vec::with_capacity(bytes.len() + 256);
+    /// Encrypts and sends `slices`. Only one thread may write at a time; an empty slice just sends pending replies.
+    pub fn write_slices(&self, slices: &[&[u8]]) -> io::Result<()> {
+        let total: usize = slices.iter().map(|slice| slice.len()).sum();
+        let mut wire = Vec::with_capacity(total + 256);
         {
             let mut tls = self.tls.lock().unwrap();
-            tls.writer().write_all(bytes)?;
+            for slice in slices {
+                tls.writer().write_all(slice)?;
+            }
             while tls.wants_write() {
                 tls.write_tls(&mut wire)?;
             }
         }
         (&self.socket).write_all(&wire)
+    }
+
+    pub fn write(&self, bytes: &[u8]) -> io::Result<()> {
+        self.write_slices(&[bytes])
     }
 
     /// Whether a TLS-level reply is waiting for the writer; asking clears the flag.

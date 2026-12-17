@@ -9,9 +9,15 @@
 
 int nal_start_code(const uint8_t *bytes, int size, int from)
 {
-    for (int at = from; at + 3 <= size; at++)
-        if (bytes[at] == 0 && bytes[at + 1] == 0 && bytes[at + 2] == 1)
-            return at;
+    for (int at = from + 2; at < size; ) {
+        const uint8_t *one = memchr(bytes + at, 1, (size_t)(size - at));
+        if (!one)
+            return size;
+        int pos = (int)(one - bytes);
+        if (bytes[pos - 2] == 0 && bytes[pos - 1] == 0)
+            return pos - 2;
+        at = pos + 3;
+    }
     return size;
 }
 

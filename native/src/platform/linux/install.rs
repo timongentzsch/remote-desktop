@@ -272,7 +272,7 @@ fn stop_host() {
 /// Copies this binary into place, grants access to uinput (both through sudo) and starts the host: as a
 /// service of the user's systemd, or without one now and through the desktop's autostart at each login.
 pub fn start() {
-    let this = std::env::current_exe().unwrap_or_else(|error| fail(&format!("cannot locate this program: {error}")));
+    let this = crate::install::current_exe();
     if this != std::path::Path::new(BINARY) {
         run("sudo", &["install", "-Dm755", &this.to_string_lossy(), BINARY]);
     }

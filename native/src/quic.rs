@@ -244,16 +244,47 @@ fn configuration(counters: &Arc<Counters>) -> Result<(Arc<ServerConfig>, [u8; 32
 struct Shared {
     fingerprint: Mutex<[u8; 32]>,
     links: Mutex<Vec<Arc<Link>>>,
+    links_dirty: AtomicBool,
     /// Woken when a link has something for the thread.
     waker: Waker,
     started: Instant,
+}
+
+#[derive(Default)]
+struct Waiting {
+    sound: VecDeque<Vec<u8>>,
+    video: VecDeque<Vec<u8>>,
+    sound_bytes: usize,
+    video_bytes: usize,
+}
+
+impl Waiting {
+    fn is_empty(&self) -> bool {
+        self.sound.is_empty() && self.video.is_empty()
+    }
+
+    fn total_bytes(&self) -> u64 {
+        (self.sound_bytes + self.video_bytes) as u64
+    }
+
+    fn pop_front(&mut self) -> Option<Vec<u8>> {
+        if let Some(packet) = self.sound.pop_front() {
+            self.sound_bytes -= packet.len();
+            Some(packet)
+        } else if let Some(packet) = self.video.pop_front() {
+            self.video_bytes -= packet.len();
+            Some(packet)
+        } else {
+            None
+        }
+    }
 }
 
 /// The way from one session to its client, once the client has opened it.
 pub struct Link {
     pub token: [u8; TOKEN],
     shared: Arc<Shared>,
-    waiting: Mutex<VecDeque<Vec<u8>>>,
+    waiting: Mutex<Waiting>,
     /// How many bytes are waiting there.
     queued: AtomicU64,
     /// The session's bitrate in kbit/s, and the active probe offer if higher.
@@ -294,11 +325,11 @@ fn in_sight_silence(round_trip: Duration, swing: Duration) -> Duration {
 
 impl Link {
     /// Whether the client, whose page is `in_sight` or not, can be reached this way right now.
-    pub fn is_up(&self, in_sight: bool) -> bool {
-        let Some(counts) = self.counts.lock().unwrap().as_ref().cloned() else {
+    pub fn is_up(&self, in_sight: bool, now: Instant) -> bool {
+        let guard = self.counts.lock().unwrap();
+        let Some(counts) = guard.as_ref() else {
             return false;
         };
-        let heard = Duration::from_micros(self.heard.load(Ordering::Relaxed));
         let silence = if in_sight {
             let round_trip = Duration::from_micros(counts.round_trip_micros.load(Ordering::Relaxed).into());
             let swing = Duration::from_micros(counts.swing_micros.load(Ordering::Relaxed).into());
@@ -306,7 +337,11 @@ impl Link {
         } else {
             SILENCE
         };
-        self.room() >= LEAST_ROOM && !heard.is_zero() && self.shared.started.elapsed() < heard + silence
+        drop(guard);
+        let heard = Duration::from_micros(self.heard.load(Ordering::Relaxed));
+        self.room() >= LEAST_ROOM
+            && !heard.is_zero()
+            && now.saturating_duration_since(self.shared.started) < heard + silence
     }
 
     pub fn room(&self) -> usize {
@@ -321,14 +356,16 @@ impl Link {
         let mut bytes = 0;
         for datagram in datagrams {
             bytes += datagram.len();
-            waiting.push_back(datagram);
+            waiting.video.push_back(datagram);
         }
-        // What the pace does not get out in time is not worth sending any more: the oldest goes.
-        let mut size = self.queued.load(Ordering::Relaxed) as usize + bytes;
-        while size > WAITING {
-            size -= waiting.pop_front().map_or(0, |datagram| datagram.len());
+        waiting.video_bytes += bytes;
+        // What the pace does not get out in time is not worth sending any more: the oldest video goes.
+        while waiting.sound_bytes + waiting.video_bytes > WAITING
+            && let Some(old) = waiting.video.pop_front()
+        {
+            waiting.video_bytes -= old.len();
         }
-        self.queued.store(size as u64, Ordering::Relaxed);
+        self.queued.store(waiting.total_bytes(), Ordering::Relaxed);
         drop(waiting);
         self.shared.waker.wake();
         bytes
@@ -358,8 +395,9 @@ impl Link {
     /// Drop stale video and probe padding, preserving prioritized audio.
     pub fn discard_video(&self) {
         let mut waiting = self.waiting.lock().unwrap();
-        waiting.retain(|packet| packet.first() == Some(&crate::ws::SOUND));
-        self.queued.store(waiting.iter().map(|packet| packet.len() as u64).sum(), Ordering::Relaxed);
+        waiting.video.clear();
+        waiting.video_bytes = 0;
+        self.queued.store(waiting.total_bytes(), Ordering::Relaxed);
     }
 
     /// Prioritize sound over video without reversing a burst of audio packets.
@@ -367,9 +405,9 @@ impl Link {
         self.kbps.store(kbps, Ordering::Relaxed);
         self.offer.store(offer, Ordering::Relaxed);
         let mut waiting = self.waiting.lock().unwrap();
-        self.queued.fetch_add(datagram.len() as u64, Ordering::Relaxed);
-        let at = waiting.partition_point(|packet| packet.first() == Some(&crate::ws::SOUND));
-        waiting.insert(at, datagram);
+        waiting.sound_bytes += datagram.len();
+        waiting.sound.push_back(datagram);
+        self.queued.store(waiting.total_bytes(), Ordering::Relaxed);
         drop(waiting);
         self.shared.waker.wake();
     }
@@ -396,6 +434,7 @@ impl Link {
     pub fn close(&self) {
         *self.moved.lock().unwrap() = None;
         self.over.store(true, Ordering::Relaxed);
+        self.shared.links_dirty.store(true, Ordering::Relaxed);
         self.shared.waker.wake();
     }
 }
@@ -434,6 +473,7 @@ impl Endpoint {
         let shared = Arc::new(Shared {
             fingerprint: fingerprint.into(),
             links: Vec::new().into(),
+            links_dirty: AtomicBool::new(false),
             waker: Waker::new()?,
             started,
         });
@@ -459,7 +499,7 @@ impl Endpoint {
         let link = Arc::new(Link {
             token,
             shared: self.shared.clone(),
-            waiting: VecDeque::new().into(),
+            waiting: Waiting::default().into(),
             queued: 0.into(),
             kbps: 0.into(),
             offer: 0.into(),
@@ -527,8 +567,8 @@ impl Client {
 
     /// Hands the connection as many of the link's waiting datagrams as the pace allows. Says when the next is
     /// due, if any are left.
-    fn pass_on(&mut self, now: Instant) -> Option<Instant> {
-        if self.quic.is_closed() || !self.has_its_link() {
+    fn pass_on(&mut self, owns_link: bool, now: Instant) -> Option<Instant> {
+        if self.quic.is_closed() || !owns_link {
             return None; // what waits is for the connection that has the link
         }
         let link = self.link.as_ref()?;
@@ -647,7 +687,9 @@ fn serve(
             }
             renewed = Instant::now();
         }
-        shared.links.lock().unwrap().retain(|link| !link.over.load(Ordering::Relaxed));
+        if shared.links_dirty.swap(false, Ordering::Relaxed) {
+            shared.links.lock().unwrap().retain(|link| !link.over.load(Ordering::Relaxed));
+        }
         due = None;
         clients.retain(|&handle, client| {
             if client.quic.poll_timeout().is_some_and(|due| due <= now) {
@@ -676,31 +718,36 @@ fn serve(
             }
             // A link that another connection took over, or whose session is over, has no use for this one, and
             // a connection that shows no token has none at all.
-            let stale =
-                client.link.as_ref().is_some_and(|link| !client.has_its_link() || link.over.load(Ordering::Relaxed));
+            let owns_link = client.has_its_link();
+            let stale = client.link.as_ref().is_some_and(|link| !owns_link || link.over.load(Ordering::Relaxed));
             let stranger = client.link.is_none() && now.duration_since(client.since) > STRANGER;
             if (stale || stranger) && !client.quic.is_closed() {
                 client.quic.close(now, VarInt::from_u32(0), Bytes::new());
             }
-            let next = client.pass_on(now);
             let mut there = true;
-            while let Some(event) = client.quic.poll_endpoint_events() {
-                there &= !event.is_drained();
-                if let Some(event) = endpoint.handle_event(handle, event) {
-                    client.quic.handle_event(event);
-                }
-            }
-            loop {
-                out.clear();
-                match client.quic.poll_transmit(now, 1, &mut out) {
-                    Some(packet) => {
-                        let _ = socket.send_to(&out[..packet.size], packet.destination);
+            let next = loop {
+                let next = client.pass_on(owns_link, now);
+                while let Some(event) = client.quic.poll_endpoint_events() {
+                    there &= !event.is_drained();
+                    if let Some(event) = endpoint.handle_event(handle, event) {
+                        client.quic.handle_event(event);
                     }
-                    None => break,
                 }
-            }
+                loop {
+                    out.clear();
+                    match client.quic.poll_transmit(now, 1, &mut out) {
+                        Some(packet) => {
+                            let _ = socket.send_to(&out[..packet.size], packet.destination);
+                        }
+                        None => break,
+                    }
+                }
+                if next != Some(now) {
+                    break next;
+                }
+            };
             if !there
-                && client.has_its_link()
+                && owns_link
                 && let Some(link) = &client.link
             {
                 *link.counts.lock().unwrap() = None;

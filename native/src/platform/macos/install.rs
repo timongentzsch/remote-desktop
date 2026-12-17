@@ -92,7 +92,7 @@ fn listens_on(pid: u32, port: u16) -> bool {
 /// Copies this binary into place (through sudo), unless it is the one there, and starts the host as the user's
 /// LaunchAgent.
 pub fn start() {
-    let this = std::env::current_exe().unwrap_or_else(|error| fail(&format!("cannot locate this program: {error}")));
+    let this = crate::install::current_exe();
     if this != std::path::Path::new(BINARY) {
         run("sudo", &["mkdir", "-p", "/usr/local/bin"]);
         run("sudo", &["install", "-m755", &this.to_string_lossy(), BINARY]);

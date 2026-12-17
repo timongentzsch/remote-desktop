@@ -329,9 +329,15 @@ static int nvenc_encode(struct encoder *base, const struct encode_request *reque
     uint8_t *to = input.bufferDataPtr;
     for (int plane = 0; plane < 3; plane++) {
         int divisor = plane == 0 ? 1 : 2;
-        int width = encoder->width / divisor, pitch = input.pitch / divisor;
-        for (int row = 0; row < encoder->height / divisor; row++, to += pitch)
-            memcpy(to, request->planes[plane] + (size_t)row * width, width);
+        int width = encoder->width / divisor, height = encoder->height / divisor, pitch = (int)input.pitch / divisor;
+        if (pitch == width) {
+            size_t plane_bytes = (size_t)width * height;
+            memcpy(to, request->planes[plane], plane_bytes);
+            to += plane_bytes;
+        } else {
+            for (int row = 0; row < height; row++, to += pitch)
+                memcpy(to, request->planes[plane] + (size_t)row * width, width);
+        }
     }
     api.nvEncUnlockInputBuffer(encoder->session, encoder->input);
 

@@ -58,6 +58,13 @@ pub fn bgrx_to_yuv(
     }
 }
 
+fn deinterleave(src: &[u8], evens: &mut [u8], odds: &mut [u8]) {
+    for (&[even, odd], (dst_even, dst_odd)) in src.as_chunks::<2>().0.iter().zip(evens.iter_mut().zip(odds)) {
+        *dst_even = even;
+        *dst_odd = odd;
+    }
+}
+
 /// Packs full-size colour planes (`colour` holds U, then V, `width` x `height` each) into a 4:2:0 picture of
 /// twice the height whose top half's brightness is in place already.
 fn stack(colour: &[u8], (width, height): (usize, usize), [y, u, v]: [&mut [u8]; 3]) {
@@ -68,39 +75,12 @@ fn stack(colour: &[u8], (width, height): (usize, usize), [y, u, v]: [&mut [u8]; 
     let (u_top, u_bot) = u.split_at_mut(half_height * half_width);
     let (v_top, v_bot) = v.split_at_mut(half_height * half_width);
 
-    for row in 0..half_height {
-        let (u_even, u_odd) = (&full_u[2 * row * width..][..width], &full_u[(2 * row + 1) * width..][..width]);
-        let (v_even, v_odd) = (&full_v[2 * row * width..][..width], &full_v[(2 * row + 1) * width..][..width]);
-        let u_dst_top = &mut u_top[row * half_width..][..half_width];
-        let u_dst_bot = &mut u_bot[row * half_width..][..half_width];
-        let v_dst_top = &mut v_top[row * half_width..][..half_width];
-        let v_dst_bot = &mut v_bot[row * half_width..][..half_width];
-        let (yu_left, yu_right) = y_u[row * width..][..width].split_at_mut(half_width);
-        let (yv_left, yv_right) = y_v[row * width..][..width].split_at_mut(half_width);
-
-        for (((ue, uo), (ve, vo)), ((((ut, ub), (vt, vb)), (yul, yur)), (yvl, yvr))) in u_even
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(u_odd.as_chunks::<2>().0)
-            .zip(v_even.as_chunks::<2>().0.iter().zip(v_odd.as_chunks::<2>().0))
-            .zip(
-                u_dst_top
-                    .iter_mut()
-                    .zip(u_dst_bot.iter_mut())
-                    .zip(v_dst_top.iter_mut().zip(v_dst_bot.iter_mut()))
-                    .zip(yu_left.iter_mut().zip(yu_right.iter_mut()))
-                    .zip(yv_left.iter_mut().zip(yv_right.iter_mut())),
-            )
-        {
-            *ut = ue[0];
-            *vt = ve[0];
-            *ub = uo[1];
-            *vb = vo[1];
-            *yul = ue[1];
-            *yur = uo[0];
-            *yvl = ve[1];
-            *yvr = vo[0];
+    for (src, y_plane, (dst_top, dst_bot)) in [(full_u, y_u, (u_top, u_bot)), (full_v, y_v, (v_top, v_bot))] {
+        for row in 0..half_height {
+            let (even_row, odd_row) = (&src[2 * row * width..][..width], &src[(2 * row + 1) * width..][..width]);
+            let (y_left, y_right) = y_plane[row * width..][..width].split_at_mut(half_width);
+            deinterleave(even_row, &mut dst_top[row * half_width..][..half_width], y_left);
+            deinterleave(odd_row, y_right, &mut dst_bot[row * half_width..][..half_width]);
         }
     }
 }

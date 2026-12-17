@@ -186,11 +186,12 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
                         Output::Video(piece, frame) => outbox.push_video(piece, frame),
                         // A message of its own kind: the shape's size and the place of its tip, then its pixels.
                         Output::Pointer(shape) => {
-                            let numbers = [shape.width, shape.height, shape.hot.0, shape.hot.1];
-                            let head = numbers.iter().flat_map(|number| number.to_be_bytes());
-                            let message: Vec<u8> =
-                                [ws::POINTER].into_iter().chain(head).chain(shape.pixels.iter().copied()).collect();
-                            outbox.push_control(ws::frame(ws::BINARY, &message));
+                            let mut head = [ws::POINTER, 0, 0, 0, 0, 0, 0, 0, 0];
+                            head[1..3].copy_from_slice(&shape.width.to_be_bytes());
+                            head[3..5].copy_from_slice(&shape.height.to_be_bytes());
+                            head[5..7].copy_from_slice(&shape.hot.0.to_be_bytes());
+                            head[7..9].copy_from_slice(&shape.hot.1.to_be_bytes());
+                            outbox.push_control(ws::frame_parts(ws::BINARY, &[&head, &shape.pixels]));
                             true
                         }
                     }
@@ -253,6 +254,9 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
     let moved = Arc::new({
         let (host, shared, last) = (host.clone(), shared.clone(), AtomicU32::new(0));
         move |count: u32, x: i32, y: i32| {
+            if count <= last.load(Ordering::Relaxed) {
+                return;
+            }
             // Keep the sequence check and injection together across the TCP and UDP receivers.
             let screens = host.screens.current.lock().unwrap();
             if last.fetch_max(count, Ordering::Relaxed) < count {
@@ -428,6 +432,10 @@ fn send(
     input: &Input,
 ) -> std::io::Result<()> {
     let write = |frame: &[u8]| connection.write(frame).map(|()| ws::payload_len(frame));
+    let write_binary = |payload: &[u8]| -> std::io::Result<u64> {
+        let (head, size) = ws::header(ws::BINARY, payload.len());
+        connection.write_slices(&[&head[..size], payload]).map(|()| payload.len() as u64)
+    };
     #[cfg(target_os = "linux")]
     let mut congestion = connection.congestion();
     let ceiling = told.ceiling.load(Ordering::Relaxed);
@@ -446,15 +454,16 @@ fn send(
         outbox.push_json(&json!(["problems", problems]));
     }
     loop {
+        let before = Instant::now();
         // On either way the video begins anew: what the other carried last may never have arrived. A page in
         // sight says how much arrived in each ping, a hidden one does not.
         let report = *told.received.lock().unwrap();
-        let in_sight = report.is_some_and(|(at, _)| at.elapsed() < IN_SIGHT);
-        let up = datagrams.as_ref().is_some_and(|datagrams| datagrams.link.is_up(in_sight));
+        let in_sight = report.is_some_and(|(at, _)| before.saturating_duration_since(at) < IN_SIGHT);
+        let up = datagrams.as_ref().is_some_and(|datagrams| datagrams.link.is_up(in_sight, before));
         let switched = up != by_udp;
         if let Some(path) = datagrams.as_mut().filter(|_| switched) {
             by_udp = up;
-            path.begin(Instant::now());
+            path.begin(before);
             if !up {
                 written += write(&ws::json(&json!(["path", path.pieces])))?;
             }
@@ -464,8 +473,8 @@ fn send(
         let mut udp = datagrams.as_mut().filter(|_| by_udp);
         let patient = Duration::from_millis(shared.patience.load(Ordering::Relaxed).into());
         let room = match &mut udp {
-            Some(udp) => udp.has_room(Instant::now(), offer, patient),
-            None => controller.tcp_room(Instant::now(), written, report, patient),
+            Some(udp) => udp.has_room(before, offer, patient),
+            None => controller.tcp_room(before, written, report, patient),
         };
         let available = if room {
             Room::All
@@ -475,33 +484,31 @@ fn send(
         };
         let mut left = 0; // frames that leave in this round
         // What goes over the connection: all but what the link takes.
-        let message = match (outbox.next(patience, available), &mut udp) {
+        let next = outbox.next(patience, available);
+        let now = Instant::now();
+        match (next, &mut udp) {
             (Next::Closed, _) => break,
-            (Next::Nothing, _) => None,
-            (Next::Video(piece, ready, frame), udp) => {
-                (left, sending) = (1, sending + ready.elapsed());
-                if let Some(udp) = udp {
-                    udp.piece(piece, frame, kbps, offer, surplus);
-                    None
-                } else {
-                    Some(ws::frame(ws::BINARY, &piece))
-                }
+            (Next::Nothing, _) => {}
+            (Next::Video(piece, ready, frame), Some(udp)) => {
+                (left, sending) = (1, sending + now.saturating_duration_since(ready));
+                udp.piece(piece, frame, kbps, offer, surplus, now);
+            }
+            (Next::Video(piece, ready, _), None) => {
+                (left, sending) = (1, sending + now.saturating_duration_since(ready));
+                written += write_binary(&piece)?;
             }
             (Next::Sound(packet), Some(udp)) => {
-                spoken += udp.sound(packet, kbps, offer);
-                None
+                spoken += udp.sound(packet, kbps, offer, now);
             }
             (Next::Sound(packet), None) => {
                 spoken += packet.len() as u64;
-                Some(ws::frame(ws::BINARY, &packet))
+                written += write_binary(&packet)?;
             }
-            (Next::Send(message), _) => Some(message),
-        };
-        if let Some(message) = message {
-            written += write(&message)?;
+            (Next::Send(message), _) => {
+                written += write(&message)?;
+            }
         }
         frames += left;
-        let now = Instant::now();
         #[cfg(target_os = "linux")]
         congestion.review(now);
         let (coarse, held_up) = (shared.coarse.swap(0, Ordering::Relaxed), outbox.take_held_up());
@@ -561,7 +568,7 @@ fn send(
         } else {
             LOOK
         };
-        let elapsed = reported.elapsed();
+        let elapsed = now.saturating_duration_since(reported);
         if elapsed >= REPORT {
             sound = rate::kbps(spoken, elapsed) as u32;
             spoken = 0;
@@ -572,12 +579,12 @@ fn send(
             let tenths = |milliseconds: f64| (milliseconds * 10.0).round() / 10.0;
             outbox.push_json(&json!(["stats", tenths(encode), tenths(send), verdict.kbps, verdict.held_back]));
             // A permission can be given or taken while the session runs: the client is told when it changes.
-            let now = input.problems();
-            if now != problems {
-                problems = now;
+            let current_problems = input.problems();
+            if current_problems != problems {
+                problems = current_problems;
                 outbox.push_json(&json!(["problems", problems]));
             }
-            (reported, frames, sending) = (Instant::now(), 0, Duration::ZERO);
+            (reported, frames, sending) = (now, 0, Duration::ZERO);
         }
         // Padding waits for room as video does, or it would keep the link full and the video out.
         if verdict.padding > 0 && room {
@@ -585,9 +592,9 @@ fn send(
             match &mut udp {
                 Some(udp) => {
                     let size = udp.link.room();
-                    udp.send((0..due.div_ceil(size)).map(|_| padding(size)).collect(), kbps, offer);
+                    udp.send((0..due.div_ceil(size)).map(|_| padding(size)), kbps, offer);
                 }
-                None => written += write(&ws::frame(ws::BINARY, &padding(due)))?,
+                None => written += write_binary(&padding(due))?,
             }
             patience = Duration::ZERO; // more may be due, but what the outbox holds by now goes first
         }
@@ -606,8 +613,28 @@ fn tell_scale(outbox: &Outbox, screen: &VirtualScreen) {
 /// the link look faster than video will find it.
 fn padding(length: usize) -> Vec<u8> {
     use ring::rand::SecureRandom;
-    let mut message = vec![ws::PADDING; length.max(1)];
-    let _ = ring::rand::SystemRandom::new().fill(&mut message[1..]);
+    thread_local! {
+        static SEED: std::cell::Cell<u64> = std::cell::Cell::new({
+            let mut bytes = [0u8; 8];
+            let _ = ring::rand::SystemRandom::new().fill(&mut bytes);
+            u64::from_ne_bytes(bytes)
+        });
+    }
+    let total = length.max(1);
+    let mut message = Vec::with_capacity(total + 1); // leave 1 byte capacity for QUIC SESSION prefix
+    message.resize(total, ws::PADDING);
+    let mut state = SEED.with(|seed| {
+        let next = seed.get().wrapping_add(0x9E37_79B9_7F4A_7C15);
+        seed.set(next);
+        next
+    });
+    for chunk in message[1..].chunks_mut(8) {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let bytes = (z ^ (z >> 31)).to_ne_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
+    }
     message
 }
 

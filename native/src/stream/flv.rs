@@ -34,14 +34,10 @@ pub enum Packet {
 
 /// The tag in front of a frame that refers to none after piece `after` (see session/datagrams.rs): a client
 /// that lost pieces after that one goes on from here if it has it.
-pub fn resume(after: u32) -> Vec<u8> {
-    let size = 4u32;
-    let mut tag = vec![DATA];
-    tag.extend(&size.to_be_bytes()[1..]);
-    tag.extend([0; 7]); // no time, no stream
-    tag.extend(after.to_be_bytes());
-    tag.extend((size + TAG_HEAD).to_be_bytes());
-    tag
+pub fn resume(after: u32) -> [u8; 19] {
+    let [a0, a1, a2, a3] = after.to_be_bytes();
+    let [s0, s1, s2, s3] = (4u32 + TAG_HEAD).to_be_bytes();
+    [DATA, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, a0, a1, a2, a3, s0, s1, s2, s3]
 }
 
 pub fn configuration(encoder: &mut Encoder, stacked: bool, started: std::time::Instant) -> Vec<u8> {
@@ -62,15 +58,31 @@ pub fn tag(packet: Packet, codec: Codec, time: u32, payload: &[u8]) -> Vec<u8> {
     let kind = kind | if codec == Codec::Hevc { HEVC } else { AVC };
     let size = payload.len() as u32 + VIDEO_HEAD;
     let time = time.to_be_bytes();
-    let mut tag = Vec::with_capacity(payload.len() + (TAG_HEAD + VIDEO_HEAD + 4) as usize);
-    tag.push(VIDEO);
-    tag.extend(&size.to_be_bytes()[1..]);
-    tag.extend([time[1], time[2], time[3], time[0]]);
-    // Only touch clients opt into using the otherwise zero stream ID for the low 24 bits of the move count.
-    tag.extend(&movement.to_be_bytes()[1..]);
-    tag.extend([kind, packet_type, stacked as u8, 0, 0]); // frames are shown as they come, with no composition offset
-    tag.extend(payload);
-    tag.extend((size + TAG_HEAD).to_be_bytes());
+    let mov = movement.to_be_bytes();
+    let size_bytes = size.to_be_bytes();
+    let head = [
+        VIDEO,
+        size_bytes[1],
+        size_bytes[2],
+        size_bytes[3],
+        time[1],
+        time[2],
+        time[3],
+        time[0],
+        // Only touch clients opt into using the otherwise zero stream ID for the low 24 bits of the move count.
+        mov[1],
+        mov[2],
+        mov[3],
+        kind,
+        packet_type,
+        stacked as u8,
+        0,
+        0, // frames are shown as they come, with no composition offset
+    ];
+    let mut tag = Vec::with_capacity(head.len() + payload.len() + 4);
+    tag.extend_from_slice(&head);
+    tag.extend_from_slice(payload);
+    tag.extend_from_slice(&(size + TAG_HEAD).to_be_bytes());
     tag
 }
 

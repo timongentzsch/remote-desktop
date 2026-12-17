@@ -2,8 +2,6 @@
 //! the permission so the user can revoke every tool without changing the agent config.
 mod actions;
 mod live;
-use super::Login;
-use crate::capture::Shared;
 use crate::screen::Screen;
 use crate::server::Host;
 use crate::stream::snapshot::{self, CHANGED};

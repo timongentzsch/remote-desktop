@@ -4,8 +4,8 @@
 
 use std::sync::Mutex;
 
-use super::{APPEARING, shown_alone};
-use crate::platform::linux::{Note, hyprland, wait_for};
+use super::shown_alone;
+use crate::platform::linux::{Note, hyprland};
 use crate::screen::{self, Window};
 
 /// The output's name, which the capture finds it by.
@@ -58,11 +58,7 @@ impl Output {
         set(Vec::new())?;
         // The compositor makes the output at a size of its own and gives it the one asked for a moment later;
         // a capture that began before would start over at the new size.
-        let size = window.size();
-        let appeared = wait_for(APPEARING, || {
-            screen::list().iter().any(|screen| screen.name == NAME && (screen.width, screen.height) == size)
-        });
-        if !appeared {
+        if !super::wait_for_size(NAME, window.size()) {
             return Err("the virtual screen did not appear".into());
         }
         set(screen::list().into_iter().map(|screen| screen.name).filter(|name| name != NAME).collect())?;

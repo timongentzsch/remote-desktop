@@ -442,7 +442,9 @@ const SAVED = ['bitrate', 'patience', 'fps', 'size', 'chroma', 'cursor', 'sound'
 const PADDING = 0, POINTER = 7, SOUND = 8, VIDEO = 9, CLIPBOARD = 10, FILE = 11;
 const FLV_SIGNATURE = 0x46, FLV_HEADER = 13, TAG_HEAD = 11, TAG_TAIL = 4, VIDEO_HEAD = 5;
 const MASK24 = 0xFFFFFF;
+const read16 = (bytes, at) => bytes[at] << 8 | bytes[at + 1];
 const read24 = (bytes, at) => bytes[at] << 16 | bytes[at + 1] << 8 | bytes[at + 2];
+const read32 = (bytes, at) => (bytes[at] << 24 | bytes[at + 1] << 16 | bytes[at + 2] << 8 | bytes[at + 3]) >>> 0;
 // A video tag's codec, in its first byte's low four bits: H.264, or HEVC (stream/flv.rs).
 const AVC = 7, HEVC = 12;
 // Sound as audio.rs encodes it, and the range pointer positions are told in (screen.rs's POINTER_RANGE).
@@ -481,7 +483,7 @@ let decodesHevc = (async () => (await VideoDecoder.isConfigSupported({ codec: HE
 // flags in reverse bit order, the tier and level, and the constraint flags without the zero bytes at their end.
 function hevcCodec(record) {
   const space = ['', 'A', 'B', 'C'][record[1] >> 6], tier = record[1] & 0x20 ? 'H' : 'L', profile = record[1] & 0x1F;
-  const compatibility = (record[2] << 24 | record[3] << 16 | record[4] << 8 | record[5]) >>> 0;
+  const compatibility = read32(record, 2);
   let reversed = 0;
   for (let bit = 0; bit < 32; bit++) reversed = (reversed << 1 | (compatibility >>> bit & 1)) >>> 0;
   const constraints = [...record.subarray(6, 12)];
@@ -497,7 +499,7 @@ function hevcCodec(record) {
 // blended once it is drawn, so the planes are read as they are and put together again on the GPU, into a
 // canvas that the picture is then drawn from. Takes `frame` (closing it) and draws it; says how long that took.
 const unpacker = (() => {
-  const surface = new OffscreenCanvas(2, 2), gl = surface.getContext('webgl2', { antialias: false, depth: false });
+  const surface = new OffscreenCanvas(2, 2), gl = surface.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false });
   if (!gl) return null;
   if ('drawingBufferColorSpace' in gl) gl.drawingBufferColorSpace = 'srgb';
   const compiled = (type, text) => {
@@ -506,18 +508,17 @@ const unpacker = (() => {
     gl.compileShader(shader);
     return shader;
   };
-  const program = gl.createProgram();
-  gl.attachShader(program, compiled(gl.VERTEX_SHADER, `#version 300 es
-    void main() { gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0, 0, 1); }`));
+  const vertex = compiled(gl.VERTEX_SHADER, `#version 300 es
+    void main() { gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0, 0, 1); }`);
   // BT.709, full range, as the host converts (convert.rs). Rows count from the top, the canvas's from the bottom.
-  gl.attachShader(program, compiled(gl.FRAGMENT_SHADER, `#version 300 es
+  const fragment = compiled(gl.FRAGMENT_SHADER, `#version 300 es
     precision highp float;
     uniform sampler2D luma, chroma, redChroma;
     uniform bool planar;
     uniform ivec2 size;
     out vec4 colour;
     void main() {
-      ivec2 at = ivec2(gl_FragCoord.x, float(size.y) - gl_FragCoord.y), block = at / 2, half_size = size / 2;
+      ivec2 at = ivec2(gl_FragCoord.x, float(size.y) - gl_FragCoord.y), block = at >> 1, half_size = size >> 1;
       vec2 uv;
       if ((at.x & 1) == (at.y & 1)) {
         ivec2 pos = ivec2(block.x, block.y + (at.x & 1) * half_size.y);
@@ -531,8 +532,13 @@ const unpacker = (() => {
       const float neutral = 128.0 / 255.0;
       float y = texelFetch(luma, at, 0).r, u = uv.x - neutral, v = uv.y - neutral;
       colour = vec4(y + 1.5748 * v, y - 0.187324 * u - 0.468124 * v, y + 1.8556 * u, 1.0);
-    }`));
+    }`);
+  const program = gl.createProgram();
+  gl.attachShader(program, vertex);
+  gl.attachShader(program, fragment);
   gl.linkProgram(program);
+  gl.deleteShader(vertex);
+  gl.deleteShader(fragment);
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
   gl.useProgram(program);
   const planar = gl.getUniformLocation(program, 'planar');
@@ -547,7 +553,7 @@ const unpacker = (() => {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, null);
   });
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-  let planes = new Uint8Array(0), planeCount = 0;
+  let planes = new Uint8Array(0), planeCount = 0, lastRowLength = -1;
   return async (frame, draw) => {
     const started = performance.now(), [width, height] = [frame.displayWidth, frame.displayHeight / 2];
     // Planes as the decoder holds them: NV12 (UV interleaved) or I420 (U and V separate).
@@ -560,16 +566,17 @@ const unpacker = (() => {
       [surface.width, surface.height] = [width, height];
       gl.viewport(0, 0, width, height);
       gl.uniform2i(sizeLoc, width, height);
+      gl.uniform1i(planar, planeCount === 3 ? 1 : 0);
     }
-    gl.uniform1i(planar, layout.length === 3);
-    layout.forEach(({ offset, stride }, unit) => {
-      const pair = unit === 1 && layout.length === 2;
+    for (let unit = 0; unit < layout.length; unit++) {
+      const { offset, stride } = layout[unit], pair = unit === 1 && layout.length === 2;
+      const rowLength = pair ? stride / 2 : stride;
       gl.activeTexture(gl.TEXTURE0 + unit);
-      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, pair ? stride / 2 : stride);
+      if (rowLength !== lastRowLength) gl.pixelStorei(gl.UNPACK_ROW_LENGTH, lastRowLength = rowLength);
       const w = unit ? width / 2 : width, h = unit ? height : 2 * height, format = pair ? gl.RG : gl.RED;
       if (resize) gl.texImage2D(gl.TEXTURE_2D, 0, pair ? gl.RG8 : gl.R8, w, h, 0, format, gl.UNSIGNED_BYTE, planes, offset);
       else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, format, gl.UNSIGNED_BYTE, planes, offset);
-    });
+    }
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     draw(surface, width, height);
     return performance.now() - started;
@@ -753,42 +760,51 @@ const products = Array.from({ length: FIELD_SIZE }, (_, a) => {
 const inverses = products.map(row => row.indexOf(1));
 const factor = (spare, shard) => inverses[shard ^ (FIELD_SIZE - 1 - spare)];
 function add(to, from, by) {
+  const len = to.length, tail = len & ~3;
   if (by === 1) {
-    for (let i = 0; i < to.length; i++) to[i] ^= from[i];
+    for (let i = 0; i < tail; i += 4) {
+      to[i] ^= from[i]; to[i + 1] ^= from[i + 1]; to[i + 2] ^= from[i + 2]; to[i + 3] ^= from[i + 3];
+    }
+    for (let i = tail; i < len; i++) to[i] ^= from[i];
     return;
   }
   const table = products[by];
-  for (let i = 0; i < to.length; i++) to[i] ^= table[from[i]];
+  for (let i = 0; i < tail; i += 4) {
+    to[i] ^= table[from[i]]; to[i + 1] ^= table[from[i + 1]]; to[i + 2] ^= table[from[i + 2]]; to[i + 3] ^= table[from[i + 3]];
+  }
+  for (let i = tail; i < len; i++) to[i] ^= table[from[i]];
 }
 
-// Fills in the shards missing among a block's first k, given at least k of all its datagrams. Each spare, less
-// what the shards that are there add to it, is a sum of the missing ones: as many equations as unknowns, solved
-// by elimination.
-function rebuild(shards, k) {
-  if (shards.length === k) return;  // all k arrivals were originals
-  const missing = [], spares = [];
-  for (let index = 0; index < k; index++) if (!shards[index]) missing.push(index);
-  for (let index = k; index < shards.length; index++) if (shards[index]) spares.push(index - k);
-  const sums = spares.map(spare => {
-    const sum = shards[k + spare];
-    for (let index = 0; index < k; index++) if (shards[index]) add(sum, shards[index], factor(spare, index));
-    return sum;
+// Fills in the shards missing among a block's first k from the received spares. Each spare, less what the
+// originals that are there add to it, is a sum of the missing ones: solved by elimination.
+function rebuild(data, offset, size, k, seen, spares) {
+  const missing = [];
+  for (let i = 0; i < k; i++) if (!seen[i]) missing.push(i);
+  const used = spares.length > missing.length ? spares.slice(0, missing.length) : spares;
+  const sums = used.map(({ index, bytes }) => {
+    const spare = index - k;
+    for (let i = 0; i < k; i++) {
+      if (seen[i]) add(bytes, data.subarray(offset + i * size, offset + (i + 1) * size), factor(spare, i));
+    }
+    return bytes;
   });
-  const factors = spares.map(spare => Uint8Array.from(missing, index => factor(spare, index)));
+  const factors = used.map(({ index }) => Uint8Array.from(missing, i => factor(index - k, i)));
   for (let column = 0; column < missing.length; column++) {
     // Every square submatrix of this Cauchy matrix is invertible, including each leading minor.
-    const scale = products[inverses[factors[column][column]]];
-    for (const row of [factors[column], sums[column]]) {
-      for (let i = 0; i < row.length; i++) row[i] = scale[row[i]];
+    const pivot = factors[column][column], fcol = factors[column], scol = sums[column];
+    if (pivot !== 1) {
+      const scale = products[inverses[pivot]];
+      for (let i = column; i < fcol.length; i++) fcol[i] = scale[fcol[i]];
+      for (let i = 0; i < scol.length; i++) scol[i] = scale[scol[i]];
     }
     for (let row = 0; row < missing.length; row++) {
       const by = factors[row][column];
       if (row === column || !by) continue;
-      add(factors[row], factors[column], by);
-      add(sums[row], sums[column], by);
+      add(factors[row], fcol, by);
+      add(sums[row], scol, by);
     }
   }
-  missing.forEach((index, at) => shards[index] = sums[at]);
+  for (let i = 0; i < missing.length; i++) data.set(sums[i], offset + missing[i] * size);
 }
 
 // Whether a piece of the stream says how to decode what follows, which is where a decoder can begin.
@@ -796,7 +812,7 @@ const begins = piece => piece[0] === VIDEO && piece[TAG_HEAD + 1] === 0;
 // The piece after which a frame goes on that leaves out the frames since, in the data tag before it
 // (stream/flv.rs); null for any other piece.
 const DATA = 18;
-const after = piece => piece[0] === DATA ? new DataView(piece.buffer, piece.byteOffset).getUint32(TAG_HEAD) : null;
+const after = piece => piece[0] === DATA ? read32(piece, TAG_HEAD) : null;
 
 // Deliver in order. After a gap resume only at a configuration or a reference we still have.
 // Allow more reordering on paths where later pieces routinely overtake earlier ones.
@@ -849,13 +865,23 @@ function pieceJoiner(use, ask) {
   }
   function supply(piece, base, k, index, bytes) {
     let block = piece.blocks.get(base);
-    if (!block) piece.blocks.set(base, block = { shards: [], have: 0 });
-    if (!block.shards || block.shards[index]) return;
-    block.shards[index] = bytes;
+    if (!block) piece.blocks.set(base, block = { have: 0, seen: new Uint8Array(k), spares: null });
+    if (!block.seen) return;
+    if (index < k) {
+      if (block.seen[index]) return;
+      block.seen[index] = 1;
+      piece.data.set(bytes, (base + index) * piece.size);
+    } else {
+      block.spares ??= [];
+      if (block.spares.some(spare => spare.index === index)) return;
+      block.spares.push({ index, bytes });
+    }
     if (++block.have < k) return;
-    rebuild(block.shards, k);
-    for (let i = 0; i < k; i++) piece.data.set(block.shards[i], (base + i) * piece.size);
-    block.shards = null;
+    if (block.spares) {
+      rebuild(piece.data, base * piece.size, piece.size, k, block.seen, block.spares);
+      block.spares = null;
+    }
+    block.seen = null;
     piece.shards += k;
     if (piece.shards * piece.size >= piece.length) piece.bytes = piece.data.subarray(0, piece.length);
   }
@@ -880,8 +906,7 @@ function pieceJoiner(use, ask) {
   }
   return {
     take(datagram) {
-      const view = new DataView(datagram.buffer, datagram.byteOffset);
-      const number = view.getUint32(1), length = read24(datagram, 5), base = view.getUint16(8);
+      const number = read32(datagram, 1), length = read24(datagram, 5), base = read16(datagram, 8);
       const k = datagram[10], index = datagram[12], size = datagram.length - HEAD;
       const expected = due ?? from;
       if (number < expected) return;
@@ -965,19 +990,26 @@ function datagramPath(port, fingerprint, token, take, failed) {
   })();
   // What goes to the host (quic.rs) begins with the token, which says who this is, and a byte for what follows;
   // `fill` writes the rest.
-  const write = (kind, fill) => {
+  const write = (kind, first, second) => {
     if (!writer || closed) return;
     const message = new Uint8Array(DATAGRAM_LENGTH);
     message.set(identity);
     message[TOKEN_LENGTH] = kind;
-    fill(new DataView(message.buffer, TOKEN_LENGTH + 1));
+    message[TOKEN_LENGTH + 1] = first >>> 24;
+    message[TOKEN_LENGTH + 2] = first >>> 16;
+    message[TOKEN_LENGTH + 3] = first >>> 8;
+    message[TOKEN_LENGTH + 4] = first;
+    message[TOKEN_LENGTH + 5] = second >>> 24;
+    message[TOKEN_LENGTH + 6] = second >>> 16;
+    message[TOKEN_LENGTH + 7] = second >>> 8;
+    message[TOKEN_LENGTH + 8] = second;
     writer.write(message).catch(() => {});
   };
   return {
     // How the video fares: the last piece used and the first missing.
-    say: (used, missing) => write(STATUS_KIND, view => { view.setUint32(0, used); view.setUint32(4, missing); }),
+    say: (used, missing) => write(STATUS_KIND, used, missing),
     // Where the pointer goes: the count of this move, then x and y.
-    move: (count, x, y) => write(moveKind, view => { view.setUint32(0, count); view.setUint16(4, x); view.setUint16(6, y); }),
+    move: (count, x, y) => write(moveKind, count, x << 16 | (y & 0xFFFF)),
     close() {
       closed = true;
       clearTimeout(timer);
@@ -1017,14 +1049,13 @@ function soundPlayer() {
   }, { signal: session.signal });
   const decoder = new AudioDecoder({
     output(data) {
-      if (speaker.state !== 'running') return data.close();
+      const now = speaker.currentTime;
+      if (speaker.state !== 'running' || playAt > now + MAX_AHEAD) return data.close();
       const buffer = speaker.createBuffer(data.numberOfChannels, data.numberOfFrames, data.sampleRate);
       for (let channel = 0; channel < data.numberOfChannels; channel++) {
         data.copyTo(buffer.getChannelData(channel), { planeIndex: channel, format: 'f32-planar' });
       }
       data.close();
-      const now = speaker.currentTime;
-      if (playAt > now + MAX_AHEAD) return;
       if (!output) {
         output = speaker.createGain();
         output.connect(speaker.destination);
@@ -1055,17 +1086,21 @@ function soundPlayer() {
 
 // The pill slides in while the pointer is at its place on the window's edge (or on the pill itself), and for
 // PEEK ms after connecting so that it is known to be there.
-const EDGE = 16, PEEK = 3000;
+const EDGE = 16, PEEK = 3000, pill = $('pill');
 let atEdge = false, peeking = 0;
 const showPill = () => document.body.classList.toggle('pill-shown', atEdge || !!peeking);
-addEventListener('pointermove', event => {
-  if (event.buttons) return;  // a drag in the remote picture is not a request for the pill
-  const box = $('pill').getBoundingClientRect();  // beyond the window's edge while hidden
-  const near = document.body.dataset.pin.startsWith('top') ? event.clientY < Math.max(box.bottom, 0) + EDGE : event.clientY > Math.min(box.top, innerHeight) - EDGE;
-  atEdge = event.clientX > box.left - EDGE && event.clientX < box.right + EDGE && near;
-  showPill();
-});
-document.documentElement.addEventListener('pointerleave', () => showPill(atEdge = false));
+if (!TOUCH) {
+  addEventListener('pointermove', event => {
+    if (!connected() || event.buttons) return;  // a drag in the remote picture is not a request for the pill
+    const isTop = document.body.dataset.pin.startsWith('top');
+    if (!atEdge && (isTop ? event.clientY > 80 : event.clientY < innerHeight - 80)) return;
+    const box = pill.getBoundingClientRect();  // beyond the window's edge while hidden
+    const near = isTop ? event.clientY < Math.max(box.bottom, 0) + EDGE : event.clientY > Math.min(box.top, innerHeight) - EDGE;
+    const next = event.clientX > box.left - EDGE && event.clientX < box.right + EDGE && near;
+    if (next !== atEdge) { atEdge = next; showPill(); }
+  });
+  document.documentElement.addEventListener('pointerleave', () => atEdge && showPill(atEdge = false));
+}
 
 function showPanel(open) {
   settings.hidden = !open;
@@ -1121,25 +1156,32 @@ function showNewer(version, automatic) {
 // the video's bitrate as `received` of what the host `allowed`, in kbit/s, and whether the link is what holds
 // it there. Below SLOW_RATE that shows in the picture, and is said.
 const SLOW_RATE = 3000;
+const statOut = {
+  fps: $('now-fps'), delay: $('now-delay'), bitrate: $('now-bitrate'),
+  picture: $('now-picture'), notice: $('notice'), pillText: $('pill-text'),
+  bars: Object.fromEntries(['encode', 'send', 'network', 'decode'].map(name => [
+    name, { bar: settings.querySelector(`.bar .${name}`), out: settings.querySelector(`output.${name}`) },
+  ])),
+};
 let colourDetail = 'full';  // as the stream's latest decoder configuration says
 function showStatistics(frames, parts, received, allowed, heldBack, way) {
-  const delay = Math.round(Object.values(parts).reduce((sum, part) => sum + part));
+  const delay = Math.round(parts.encode + parts.send + parts.network + parts.decode);
   const slow = heldBack && allowed < SLOW_RATE;
   const mbps = kbps => (kbps / 1000).toFixed(1) + ' Mbit/s';
   const rate = mbps(received), limit = mbps(allowed);
   document.body.classList.toggle('slow', slow);
-  $('now-fps').textContent = `${frames} fps`;
-  $('now-delay').textContent = `${delay} ms`;
-  $('now-bitrate').textContent = rate;
+  statOut.fps.textContent = `${frames} fps`;
+  statOut.delay.textContent = `${delay} ms`;
+  statOut.bitrate.textContent = rate;
   const [width, height, ratio] = clientWindow ?? [];
   const requested = clientWindow &&
     (Math.abs(sourceSize.width - width * ratio) > 1 || Math.abs(sourceSize.height - height * ratio) > 1)
     ? ` (browser requested ${Math.round(width * ratio)} × ${Math.round(height * ratio)})` : '';
   const percent = Math.round(ratio * 100);
   const scale = Number.isFinite(windowsScale) ? `, Windows scale ${windowsScale}%${windowsScale !== percent ? ` (${percent}% requested)` : ''}` : '';
-  $('now-picture').textContent =
+  statOut.picture.textContent =
     `${canvas.width} × ${canvas.height}${requested}${scale}, ${colourDetail} colour detail, ${way}, up to ${limit}`;
-  $('notice').textContent = `This connection carries about ${limit}. Moving pictures are softened so the session stays responsive.`;
+  statOut.notice.textContent = `This connection carries about ${limit}. Moving pictures are softened so the session stays responsive.`;
   // A phone's pill is short enough to leave the trackpad's buttons beside it free; in the trackpad's column it
   // says only what the menu below it does not: no way, a state without its numbers, a transfer alone.
   const side = document.body.classList.contains('side');
@@ -1148,11 +1190,12 @@ function showStatistics(frames, parts, received, allowed, heldBack, way) {
   if (viewOnly && (side || TOUCH)) numbers.length = side ? 0 : 1;
   const shown = slow ? ['Slow link', !side && limit] : side && transferring ? [transferring] :
     [viewOnly && 'View only', ...numbers, transferring];
-  $('pill-text').textContent = shown.filter(Boolean).join(' / ');
+  statOut.pillText.textContent = shown.filter(Boolean).join(' / ');
   showTransfer();
-  for (const [name, value] of Object.entries(parts)) {
-    settings.querySelector(`.bar .${name}`).style.setProperty('--weight', Math.max(value, 0.5));
-    settings.querySelector(`output.${name}`).textContent = value.toFixed(value < 10 ? 1 : 0);
+  for (const name of ['encode', 'send', 'network', 'decode']) {
+    const value = parts[name], el = statOut.bars[name];
+    el.bar.style.setProperty('--weight', Math.max(value, 0.5));
+    el.out.textContent = value.toFixed(value < 10 ? 1 : 0);
   }
 }
 
@@ -1166,7 +1209,8 @@ const PNG = 'image/png', IMAGE_LIMIT = 16 << 20;
 let clipboard = '';   // the text last passed, or the hash of the image
 let unwritten = null; // an image from the host the browser would not write without focus, written on the next
 let incoming = null;  // an image from the host whose pieces are coming: its size and the pieces so far
-const hash = async blob => [...new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()))].join();
+const hashBytes = async buffer => [...new Uint8Array(await crypto.subtle.digest('SHA-256', buffer))].join();
+const hash = async blob => hashBytes(await blob.arrayBuffer());
 async function offerClipboard() {
   const way = socket;
   try {
@@ -1179,13 +1223,14 @@ async function offerClipboard() {
       way.send(message);
       clipboard = text;
     } else if (item.types.includes(PNG)) {
-      const image = await item.getType(PNG), seen = await hash(image);
-      if (image.size > IMAGE_LIMIT || seen === clipboard) return;
-      const bytes = new Uint8Array(await image.arrayBuffer());
-      if (!canSend(way)) return;
+      const image = await item.getType(PNG);
+      if (image.size > IMAGE_LIMIT) return;
+      const buffer = await image.arrayBuffer(), seen = await hashBytes(buffer);
+      if (seen === clipboard || !canSend(way)) return;
+      const bytes = new Uint8Array(buffer);
       clipboard = seen;
       send('clipboard', { type: PNG, size: bytes.length });
-      for (let at = 0; at < bytes.length; at += LONGEST_MESSAGE) socket.send(tagged(CLIPBOARD, bytes.subarray(at, at + LONGEST_MESSAGE)));
+      for (let at = 0; at < bytes.length; at += LONGEST_MESSAGE) way.send(tagged(CLIPBOARD, bytes.subarray(at, at + LONGEST_MESSAGE)));
     }
   } catch {}  // not permitted, or the window is not focused
 }
@@ -1221,8 +1266,9 @@ const sizeText = bytes => bytes < 1e6 ? `${Math.max(1, Math.round(bytes / 1e3))}
 const plural = (count, one) => `${count} ${one}${count === 1 ? '' : 's'}`;
 const pause = ms => new Promise(done => setTimeout(done, ms));
 const hostName = location.hostname.split('.')[0];
-// A piece of an image or a file for the host: its kind, then its bytes.
-const tagged = (kind, bytes) => { const piece = new Uint8Array(1 + bytes.length); piece[0] = kind; piece.set(bytes, 1); return piece; };
+// A piece of an image or a file for the host: its kind, then its bytes (reuses one buffer across ws.send).
+const uploadChunk = new Uint8Array(1 + LONGEST_MESSAGE);
+const tagged = (kind, bytes) => { uploadChunk[0] = kind; uploadChunk.set(bytes, 1); return uploadChunk.subarray(0, 1 + bytes.length); };
 // A transfer begins: whatever went wrong with the one before is no longer said.
 function beginTransfer(down, files) {
   transfer = { down, files, index: 0, done: 0, total: files.reduce((sum, file) => sum + file.size, 0), started: performance.now() };
@@ -1408,8 +1454,9 @@ const pictureScale = (width, height, source = canvas) => Math.min(width / source
 // The host decides who draws the pointer. A temporarily hidden shape never changes that decision.
 const pointer = (() => {
   const MIN_SIDE = 20, MAX_SIDE = 64, MAX_BITMAP = 128, HEADER = 9;
-  const point = $('point'), info = $('pointer-info'), sprite = document.createElement('canvas');
-  const image = document.createElement('canvas');
+  const point = $('point'), info = $('pointer-info');
+  const sprite = document.createElement('canvas'), spriteCtx = sprite.getContext('2d');
+  const image = document.createElement('canvas'), imageCtx = image.getContext('2d');
   let streamed, shape, hidden, shared;
   function describe(global = shared) {
     shared = global;
@@ -1435,7 +1482,7 @@ const pointer = (() => {
     if (!shape.url || sprite.width !== w || sprite.height !== h) {
       sprite.width = w;
       sprite.height = h;
-      sprite.getContext('2d').drawImage(image, 0, 0, w, h);
+      spriteCtx.drawImage(image, 0, 0, w, h);
       shape.url = sprite.toDataURL();
     }
     canvas.style.setProperty('--pointer', `image-set(url(${shape.url}) ${density}x) ${tip.join(' ')}, default`);
@@ -1452,14 +1499,15 @@ const pointer = (() => {
   }
   function update(data) {
     if (streamed || data.byteLength < HEADER) return;
-    const view = new DataView(data), [width, height, x, y] = [1, 3, 5, 7].map(at => view.getUint16(at));
+    const head = new Uint8Array(data, 0, HEADER);
+    const width = read16(head, 1), height = read16(head, 3), x = read16(head, 5), y = read16(head, 7);
     if (data.byteLength !== HEADER + width * height * 4) return;
     hidden = !width || !height;
     document.body.classList.toggle('no-local-pointer', hidden);
     if (hidden) return;
     if (image.width !== width) image.width = width;
     if (image.height !== height) image.height = height;
-    image.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(data, HEADER), width, height), 0, 0);
+    imageCtx.putImageData(new ImageData(new Uint8ClampedArray(data, HEADER), width, height), 0, 0);
     const hotX = Math.min(x, width - 1), hotY = Math.min(y, height - 1);
     if (TOUCH) {
       // Anchor the bitmap at its hotspot so zooming never moves the click target.
@@ -1506,6 +1554,7 @@ function place() {
   pointer.resize();
 }
 // No layout reads on the motion path. Move the picture and pointer together, clamping at the edges.
+const pointEl = $('point');
 function pan(position = shownAt) {
   shownAt = position;
   const { width, height, top, scale, w, h } = viewport;
@@ -1514,7 +1563,7 @@ function pan(position = shownAt) {
   const x = begin(width, w, px), y = top + begin(height, h, py);
   canvas.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
   // Pointer dimensions are in host pixels, even when the video is downsampled.
-  $('point').style.transform = `translate(${x + px}px, ${y + py}px) scale(${w / sourceSize.width}, ${h / sourceSize.height})`;
+  pointEl.style.transform = `translate(${x + px}px, ${y + py}px) scale(${w / sourceSize.width}, ${h / sourceSize.height})`;
 }
 addEventListener('resize', place);
 visualViewport.addEventListener('resize', place);
@@ -1621,7 +1670,7 @@ function connect(retrying = false) {
       pointer.resize();
       resizeWindow();
     }
-    send('ping', performance.now(), ...(document.hidden ? [0, 0] : [Math.round(roundTrip), received]));
+    send('ping', performance.now(), document.hidden ? 0 : Math.round(roundTrip), document.hidden ? 0 : received);
   }, STATUS);
   let reported = performance.now();
   const report = setInterval(() => {
@@ -1722,15 +1771,17 @@ function connect(retrying = false) {
     told.problems([]);
   };
   ws.onmessage = event => {
-    received += event.data.byteLength ?? utf8.encode(event.data).length;
-    if (typeof event.data === 'string') {
-      const [kind, ...values] = JSON.parse(event.data);
+    const data = event.data;
+    if (typeof data === 'string') {
+      received += /[^\x00-\x7f]/.test(data) ? utf8.encode(data).length : data.length;
+      const [kind, ...values] = JSON.parse(data);
       if (Object.hasOwn(told, kind)) told[kind](...values);
       return;
     }
-    const piece = new Uint8Array(event.data), kind = piece[0];
+    received += data.byteLength;
+    const piece = new Uint8Array(data), kind = piece[0];
     if (kind === PADDING) return; // already counted in received
-    if (Object.hasOwn(carried, kind)) return carried[kind](event.data);
+    if (Object.hasOwn(carried, kind)) return carried[kind](data);
     if (byUdp || awaited && !begins(piece)) return;
     awaited = false;
     bytes += piece.byteLength;
@@ -1797,7 +1848,7 @@ const KEYS = { MetaLeft: 125, MetaRight: 126, ContextMenu: 127 };
  'Numpad4 Numpad5 Numpad6 NumpadAdd Numpad1 Numpad2 Numpad3 Numpad0 NumpadDecimal - - IntlBackslash F11 F12 ' +
  '- - - - - - - NumpadEnter ControlRight NumpadDivide PrintScreen AltRight - ' +
  'Home ArrowUp PageUp ArrowLeft ArrowRight End ArrowDown PageDown Insert Delete'
-).split(' ').forEach((code, i) => KEYS[code] = i + 1);
+).split(' ').forEach((code, i) => { if (code !== '-') KEYS[code] = i + 1; });
 
 const held = new Set();  // keys and buttons that are down on the remote side
 function key(code, down) {
@@ -1851,10 +1902,11 @@ if (!TOUCH) {
 canvas.addEventListener('onpointerrawupdate' in canvas ? 'pointerrawupdate' : 'pointermove', mousePosition);
 function mousePosition(event) {
   // The picture is letterboxed inside the canvas element; map to its visible area, normalised to 0..65535.
-  const scale = pictureScale(canvas.clientWidth, canvas.clientHeight);
-  const normalise = (position, client, size) =>
-    Math.round(clamp((position - (client - size * scale) / 2) / (size * scale), 0, 1) * POINTER_RANGE);
-  const [x, y] = [normalise(event.clientX, canvas.clientWidth, canvas.width), normalise(event.clientY, canvas.clientHeight, canvas.height)];
+  const cw = canvas.clientWidth, ch = canvas.clientHeight, w = canvas.width, h = canvas.height;
+  if (!w || !h) return;
+  const scale = Math.min(cw / w, ch / h), sw = w * scale, sh = h * scale;
+  const x = Math.round(clamp((event.clientX - (cw - sw) / 2) / sw, 0, 1) * POINTER_RANGE);
+  const y = Math.round(clamp((event.clientY - (ch - sh) / 2) / sh, 0, 1) * POINTER_RANGE);
   moveTo(x, y);
 }
 canvas.onmousedown = event => {
@@ -1898,7 +1950,7 @@ const CONTROLS = 'button, .panel, .keybar', MOUSE_BUTTONS = '[data-button]', BRO
 const pad = $('pad'), fingers = new Map();
 let touch = null;                // the gesture under way, from the first finger down to the last up
 const apart = () => {
-  const [a, b] = [...fingers.values()];
+  const it = fingers.values(), a = it.next().value, b = it.next().value;
   return { distance: Math.max(Math.hypot(a.x - b.x, a.y - b.y), 1), x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
 };
 // What a finger is on: the element under it. Chrome on Android hands a touch that lands near a button to that
