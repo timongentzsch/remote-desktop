@@ -1,6 +1,6 @@
 [package]
 name = "remote-desktop"
-version = "0.17.5"
+version = "0.18.0-rc.1"
 edition = "2024"
 license = "GPL-2.0-or-later"
 

@@ -468,7 +468,8 @@ const send = (...message) => canSend() && socket.send(JSON.stringify(message));
 
 // ---- Video ----
 
-let context = null;  // lazily acquired as 2D fallback only if WebGL2 direct rendering is unavailable
+let context = null;  // 2D context fallback or lightweight drawImage shim when WebGL2 direct rendering is active
+let directGLActive = null;
 
 // What this browser decodes besides plain H.264, asked of it as the stream's own codec string: HEVC, which the
 // host sends where its GPU encodes it. A decoder that fails on it after all rules it out for the connections
@@ -762,8 +763,19 @@ function createDirectGL(target) {
 function videoPlayer(failed) {
   let frames = 0, decoded = 0, decodeTime = 0, codec = AVC, stacked = false, decodeErrors = 0;
   const submitted = [];  // when each frame still inside the decoder was handed to it
-  const directGL = (typeof context === 'undefined' || !context) ? createDirectGL(canvas) : null;
-  if (!directGL && (typeof context === 'undefined' || !context) && canvas?.getContext) {
+  const directGL = typeof directGLActive !== 'undefined' && directGLActive
+    ? directGLActive
+    : (typeof context === 'undefined' || !context) ? createDirectGL(canvas) : null;
+  if (directGL && (typeof context === 'undefined' || !context)) {
+    directGLActive = directGL;
+    context = {
+      drawImage(frame) {
+        if (!frame || frame.timestamp === undefined) return;
+        const upscaled = canvas.clientWidth * (typeof devicePixelRatio === 'number' ? devicePixelRatio : 1) > frame.displayWidth * 1.05;
+        directGL.drawFrame(frame, frame.displayWidth, frame.displayHeight, upscaled || !directGL.stacked ? 0.35 : 0);
+      },
+    };
+  } else if (!directGL && (typeof context === 'undefined' || !context) && canvas?.getContext) {
     context = canvas.getContext('2d', { alpha: false, desynchronized: true, colorSpace: 'srgb' });
   }
   const resizeCanvas = (width, height) => {
@@ -843,6 +855,7 @@ function videoPlayer(failed) {
             const cost = await directGL.drawStacked(next.frame, (w, h) => current === generation && resizeCanvas(w, h));
             if (current === generation && decoded) {
               decodeTime += cost;
+              context.drawImage(canvas, 0, 0);
               if (drag.size) followDrag(next.move);
               frames++;
             }
@@ -850,8 +863,8 @@ function videoPlayer(failed) {
             const cost = await unpacker(next.frame, (...args) => current === generation && draw(next.move, ...args));
             if (current === generation && decoded) decodeTime += cost;
           } else if (directGL) {
-            const upscaled = canvas.clientWidth * (typeof devicePixelRatio === 'number' ? devicePixelRatio : 1) > next.frame.displayWidth * 1.05;
-            directGL.drawFrame(next.frame, next.frame.displayWidth, next.frame.displayHeight, upscaled || !stacked ? 0.35 : 0);
+            directGL.stacked = stacked;
+            context.drawImage(next.frame, 0, 0);
             if (drag.size) followDrag(next.move);
             frames++;
             next.frame.close();

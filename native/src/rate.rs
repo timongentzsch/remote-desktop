@@ -339,7 +339,7 @@ impl Controller {
                 self.jitter = (self.jitter * 3 + diff) / 4;
             }
             self.srtt = Some(srtt);
-            let stand_span = (base / 2).clamp(Duration::from_millis(20), STANDING_WINDOW);
+            let stand_span = (base * 2).clamp(STANDING_WINDOW, STANDING_WINDOW * 2);
             trim_history(&mut self.standing, r.now, stand_span);
             self.standing.push_back((r.now, sample));
             if let Some(stand) = self.standing_rtt() {
@@ -478,7 +478,8 @@ impl Controller {
             && r.lost.is_some_and(|l| l > HEAVY_LOSS);
         let late = self.window.frames > 0 && q_delay > late_limit;
         let deficit = win_deliv.or(arrived).is_some_and(|rate| rate < demand * USED);
-        let win_deficit = win_deliv.is_some_and(|rate| active && rate < written * SHARE && q_delay > queue_warn);
+        let win_deficit =
+            confirmed && win_deliv.is_some_and(|rate| active && rate < written * SHARE && q_delay > queue_warn);
         let overuse = backed_up
             || shedding
             || heavy_loss
@@ -549,7 +550,8 @@ impl Controller {
         } else {
             (f64::from(was) * 0.85, halved)
         };
-        let next = ((base_rate * SHARE) as u32).clamp(floor, was.saturating_mul(9) / 10);
+        let max_next = (was.saturating_mul(9) / 10).max(floor);
+        let next = ((base_rate * SHARE) as u32).clamp(floor, max_next);
         let was_draining = self.state == State::Drain;
         self.kbps = next.max(LOWEST);
         self.limited = true;
@@ -658,6 +660,28 @@ mod tests {
 
     fn udp(now: Instant, bytes: u64) -> Reading {
         Reading { received: Some((now, bytes)), lost: Some(0.0), ..reading(now) }
+    }
+
+    #[test]
+    fn drain_at_lowest_rate_never_panics() {
+        let start = Instant::now();
+        let mut cc = Controller::new(start, LOWEST, 0);
+        let r = Reading {
+            now: start + Duration::from_millis(500),
+            written: 50_000,
+            received: Some((start + Duration::from_millis(500), 10_000)),
+            round_trip: Some(Duration::from_millis(120)),
+            swing: Some(Duration::from_millis(10)),
+            lost: Some(0.25),
+            lost_bytes: 5_000,
+            frames: 30,
+            coarse: 30,
+            held_up: Duration::from_millis(200),
+            ceiling: 10_000,
+            patience: Duration::from_millis(100),
+        };
+        let v = cc.step(&r);
+        assert_eq!(v.kbps, LOWEST);
     }
 
     #[test]
