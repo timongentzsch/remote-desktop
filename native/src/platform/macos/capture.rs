@@ -45,6 +45,31 @@ unsafe extern "C" {
         height: *mut usize,
         display_time: *mut u64,
     ) -> c_int;
+    fn capture_next_gpu(
+        capture: *mut c_void,
+        millis: c_int,
+        frame: *mut *mut c_void,
+        width: *mut usize,
+        height: *mut usize,
+        display_time: *mut u64,
+    ) -> c_int;
+    fn capture_last_gpu(
+        capture: *mut c_void,
+        frame: *mut *mut c_void,
+        width: *mut usize,
+        height: *mut usize,
+        display_time: *mut u64,
+    ) -> c_int;
+    fn capture_release_gpu(frame: *mut c_void);
+    fn capture_cursor(
+        last_seed: *mut c_int,
+        rgba: *mut u8,
+        cap: usize,
+        w: *mut u16,
+        h: *mut u16,
+        hx: *mut u16,
+        hy: *mut u16,
+    ) -> c_int;
     fn capture_update_fps(capture: *mut c_void, fps: c_int);
     fn capture_release(frame: *mut c_void);
     fn capture_stop(capture: *mut c_void);
@@ -91,6 +116,8 @@ pub fn run(stream: &mut Stream) -> Result<(), String> {
     .map_err(|reason| format!("display {display} cannot be captured: {reason}"))?;
     let mut ended = Ok(());
     let mut checked = (0, 0);
+    let mut cursor_seed: c_int = -1;
+    let mut cursor_buf = vec![0u8; 128 * 128 * 4];
     while stream.wanted() {
         let layout = (super::DISPLAY_REVISION.load(Ordering::Relaxed), DISPLAY.load(Ordering::SeqCst));
         if !reuse_display(checked, layout, stream.shared.granted_screen.is_some()) {
@@ -99,58 +126,136 @@ pub fn run(stream: &mut Stream) -> Result<(), String> {
             }
             checked = layout;
         }
-        let millis = crate::platform::poll_millis(stream.patience());
-        let (mut frame, mut pixels, mut stride, mut width, mut height) =
-            (std::ptr::null_mut(), std::ptr::null(), 0, 0, 0);
-        let mut display_time = 0;
-        let status = unsafe {
-            capture_next(
-                capture,
-                millis,
-                &mut frame,
-                &mut pixels,
-                &mut stride,
-                &mut width,
-                &mut height,
-                &mut display_time,
-            )
-        };
-        match status {
-            1 => {
-                let bytes = unsafe { std::slice::from_raw_parts(pixels, stride * height) };
-                let movement = if display_time == 0 {
-                    stream.shared.movement()
-                } else {
-                    stream.shared.rendered_move(display_time)
-                };
-                stream.picture(bytes, stride, width, height, movement);
-                unsafe { capture_release(frame) };
+        if !stream.settings.cursor {
+            let (mut cw, mut ch, mut hx, mut hy) = (0u16, 0u16, 0u16, 0u16);
+            if unsafe {
+                capture_cursor(
+                    &mut cursor_seed,
+                    cursor_buf.as_mut_ptr(),
+                    cursor_buf.len(),
+                    &mut cw,
+                    &mut ch,
+                    &mut hx,
+                    &mut hy,
+                )
+            } == 1
+            {
+                let len = cw as usize * ch as usize * 4;
+                let shape =
+                    crate::capture::Shape { width: cw, height: ch, hot: (hx, hy), pixels: cursor_buf[..len].to_vec() };
+                stream.pointer(&shape);
             }
-            0 => {}
-            _ => {
-                ended = Err("the screen's capture stopped".into());
-                break;
+        }
+        let millis = crate::platform::poll_millis(stream.patience());
+        let (mut frame, mut width, mut height, mut display_time) = (std::ptr::null_mut(), 0, 0, 0);
+        if stream.shared.snapshot.is_none() {
+            match unsafe { capture_next_gpu(capture, millis, &mut frame, &mut width, &mut height, &mut display_time) } {
+                1 => {
+                    let movement = if display_time == 0 {
+                        stream.shared.movement()
+                    } else {
+                        stream.shared.rendered_move(display_time)
+                    };
+                    if !stream.gpu_import_picture(frame, width, height, movement) {
+                        // Fall back to CPU lock if encoder is x264 or GPU import failed.
+                        unsafe { capture_release_gpu(frame) };
+                        let (mut pframe, mut ptr, mut stride) = (std::ptr::null_mut(), std::ptr::null(), 0);
+                        if unsafe {
+                            capture_last(
+                                capture,
+                                &mut pframe,
+                                &mut ptr,
+                                &mut stride,
+                                &mut width,
+                                &mut height,
+                                &mut display_time,
+                            )
+                        } == 1
+                        {
+                            let bytes = unsafe { std::slice::from_raw_parts(ptr, stride * height) };
+                            stream.picture(bytes, stride, width, height, movement);
+                            unsafe { capture_release(pframe) };
+                        }
+                    } else {
+                        unsafe { capture_release_gpu(frame) };
+                    }
+                }
+                0 => {}
+                _ => {
+                    ended = Err("the screen's capture stopped".into());
+                    break;
+                }
+            }
+        } else {
+            let (mut ptr, mut stride) = (std::ptr::null(), 0);
+            match unsafe {
+                capture_next(
+                    capture,
+                    millis,
+                    &mut frame,
+                    &mut ptr,
+                    &mut stride,
+                    &mut width,
+                    &mut height,
+                    &mut display_time,
+                )
+            } {
+                1 => {
+                    let bytes = unsafe { std::slice::from_raw_parts(ptr, stride * height) };
+                    let movement = if display_time == 0 {
+                        stream.shared.movement()
+                    } else {
+                        stream.shared.rendered_move(display_time)
+                    };
+                    stream.picture(bytes, stride, width, height, movement);
+                    unsafe { capture_release(frame) };
+                }
+                0 => {}
+                _ => {
+                    ended = Err("the screen's capture stopped".into());
+                    break;
+                }
             }
         }
         if stream.refine() {
-            // Re-present the retained IOSurface without tearing down SCStream.
-            let (mut frame, mut pixels, mut stride, mut width, mut height) =
-                (std::ptr::null_mut(), std::ptr::null(), 0, 0, 0);
-            let mut display_time = 0;
-            if unsafe {
-                capture_last(capture, &mut frame, &mut pixels, &mut stride, &mut width, &mut height, &mut display_time)
-            } == 1
+            let mut gframe = std::ptr::null_mut();
+            let mut ok = false;
+            if stream.shared.snapshot.is_none()
+                && unsafe { capture_last_gpu(capture, &mut gframe, &mut width, &mut height, &mut display_time) } == 1
             {
-                let bytes = unsafe { std::slice::from_raw_parts(pixels, stride * height) };
                 let movement = if display_time == 0 {
                     stream.shared.movement()
                 } else {
                     stream.shared.rendered_move(display_time)
                 };
-                stream.picture(bytes, stride, width, height, movement);
-                unsafe { capture_release(frame) };
-            } else {
-                break;
+                ok = stream.gpu_import_picture(gframe, width, height, movement);
+                unsafe { capture_release_gpu(gframe) };
+            }
+            if !ok {
+                let (mut pframe, mut ptr, mut stride) = (std::ptr::null_mut(), std::ptr::null(), 0);
+                if unsafe {
+                    capture_last(
+                        capture,
+                        &mut pframe,
+                        &mut ptr,
+                        &mut stride,
+                        &mut width,
+                        &mut height,
+                        &mut display_time,
+                    )
+                } == 1
+                {
+                    let movement = if display_time == 0 {
+                        stream.shared.movement()
+                    } else {
+                        stream.shared.rendered_move(display_time)
+                    };
+                    let bytes = unsafe { std::slice::from_raw_parts(ptr, stride * height) };
+                    stream.picture(bytes, stride, width, height, movement);
+                    unsafe { capture_release(pframe) };
+                } else {
+                    break;
+                }
             }
         }
         if stream.settings.fps as c_int != fps {

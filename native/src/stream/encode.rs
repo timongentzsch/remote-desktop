@@ -27,13 +27,25 @@ struct Ops {
     close: unsafe extern "C" fn(*mut Raw),
     gpu_buffer: Option<unsafe extern "C" fn(*mut Raw, c_int, c_int, *mut GpuBuffer) -> c_int>,
     take_gpu_picture: Option<unsafe extern "C" fn(*mut Raw) -> c_int>,
+    import_gpu_picture: Option<unsafe extern "C" fn(*mut Raw, *const GpuPicture) -> c_int>,
+}
+
+#[repr(C)]
+pub struct GpuPicture {
+    pub handle: *mut std::ffi::c_void,
+    pub width: c_int,
+    pub height: c_int,
+    pub stacked: c_int,
 }
 
 unsafe extern "C" {
     fn software_open(setup: *const Setup) -> *mut Raw;
+    #[cfg(not(target_os = "macos"))]
     fn nvenc_open(setup: *const Setup) -> *mut Raw;
     #[cfg(target_os = "linux")]
     fn vaapi_open(setup: *const Setup, codec: Codec) -> *mut Raw;
+    #[cfg(target_os = "macos")]
+    fn videotoolbox_open(setup: *const Setup) -> *mut Raw;
 }
 
 /// The quality targets, on H.264's scale of quantisers (lower is better): for a picture that moves, and for one
@@ -201,23 +213,29 @@ pub fn probe() -> bool {
     Encoder::open_on(true, Setup::new(256, 256, 30, 1000, 0)).is_some()
 }
 
-/// The GPU's encoder: through VA-API for a client that decodes HEVC, then NVIDIA's, which encodes HEVC for such a
-/// client itself, then H.264 through VA-API. Null where none can be used.
+/// The GPU's encoder: VideoToolbox on macOS, VA-API/NVENC on Linux, NVENC on Windows. Null where none can be used.
 fn gpu_open(setup: &mut Setup) -> *mut Raw {
-    let mut raw: *mut Raw = ptr::null_mut();
-    #[cfg(target_os = "linux")]
-    if setup.hevc != 0 {
-        raw = unsafe { vaapi_open(setup, Codec::Hevc) };
+    #[cfg(target_os = "macos")]
+    {
+        unsafe { videotoolbox_open(setup) }
     }
-    if raw.is_null() {
-        raw = unsafe { nvenc_open(setup) };
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut raw: *mut Raw = ptr::null_mut();
+        #[cfg(target_os = "linux")]
+        if setup.hevc != 0 {
+            raw = unsafe { vaapi_open(setup, Codec::Hevc) };
+        }
+        if raw.is_null() {
+            raw = unsafe { nvenc_open(setup) };
+        }
+        #[cfg(target_os = "linux")]
+        if raw.is_null() {
+            setup.quality = X264_VAAPI_QUALITY;
+            raw = unsafe { vaapi_open(setup, Codec::H264) };
+        }
+        raw
     }
-    #[cfg(target_os = "linux")]
-    if raw.is_null() {
-        setup.quality = X264_VAAPI_QUALITY;
-        raw = unsafe { vaapi_open(setup, Codec::H264) };
-    }
-    raw
 }
 
 pub struct Encoder {
@@ -337,6 +355,26 @@ impl Encoder {
     #[cfg(target_os = "linux")]
     pub fn take_gpu_picture(&mut self) -> bool {
         let taken = self.ops.take_gpu_picture.is_some_and(|take| unsafe { take(self.raw) } == 0);
+        if taken {
+            self.picture = None;
+            self.uploaded = false;
+        }
+        taken
+    }
+
+    pub fn can_import_gpu(&self) -> bool {
+        self.ops.import_gpu_picture.is_some()
+    }
+
+    pub fn import_gpu_picture(
+        &mut self,
+        handle: *mut std::ffi::c_void,
+        width: usize,
+        height: usize,
+        stacked: bool,
+    ) -> bool {
+        let pic = GpuPicture { handle, width: width as c_int, height: height as c_int, stacked: c_int::from(stacked) };
+        let taken = self.ops.import_gpu_picture.is_some_and(|f| unsafe { f(self.raw, &pic) } == 0);
         if taken {
             self.picture = None;
             self.uploaded = false;

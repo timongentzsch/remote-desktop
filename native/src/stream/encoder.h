@@ -31,6 +31,12 @@ struct gpu_buffer {
     uint64_t modifier;
 };
 
+/* Cross-platform handle to a GPU-resident captured frame (CVPixelBufferRef on macOS, ID3D11Texture2D* on Windows). */
+struct gpu_picture {
+    void *handle;
+    int width, height, stacked;
+};
+
 struct encoder_ops {
     const char *name;
     /* The parameter sets, raw (without start code or length), in the order the codec's decoder configuration
@@ -48,6 +54,8 @@ struct encoder_ops {
        next to encode, at the encoder's size, 0 on success. */
     int (*gpu_buffer)(struct encoder *encoder, int width, int height, struct gpu_buffer *buffer);
     int (*take_gpu_picture)(struct encoder *encoder);
+    /* Zero-copy import of a capture-owned GPU frame (CVPixelBufferRef / ID3D11Texture2D*). */
+    int (*import_gpu_picture)(struct encoder *encoder, const struct gpu_picture *pic);
 };
 
 /* Each implementation's own struct starts with this. */
@@ -114,5 +122,6 @@ struct encoder *software_open(const struct encoder_setup *setup);
 /* NULL when the machine has no usable hardware encoder of the kind. */
 struct encoder *nvenc_open(const struct encoder_setup *setup);
 struct encoder *vaapi_open(const struct encoder_setup *setup, int codec);
+struct encoder *videotoolbox_open(const struct encoder_setup *setup);
 
 #endif

@@ -20,12 +20,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "cqp.h"
 #include "vaapi.h"
 
 /* The render nodes looked at for a GPU that encodes: /dev/dri/renderD128 and the ones after it. */
 #define RENDER_FIRST 128
 #define RENDER_NODES 8
-#define ENTRYPOINT VAEntrypointEncSlice
+static VAEntrypoint entrypoint = VAEntrypointEncSlice;
 /* Balanced motion estimation spends fewer bits on moving windows.
    Keep the fast path above the tested 60 Hz 1920x1280 budget (4K, 120 fps, stacked 4:4:4). */
 #define BALANCED_PIXELS_PER_SECOND (1920LL * 1280 * 60)
@@ -78,19 +79,24 @@ static void quiet(void *context, const char *message)
 
 /* Whether the GPU behind `candidate` encodes `codec` as these files need: 4:2:0 at a constant quantiser, with
    the headers the codec's file writes. */
-static int encodes(VADisplay candidate, const struct vaapi_codec *codec)
+static int encodes_at(VADisplay candidate, const struct vaapi_codec *codec, VAEntrypoint ep)
 {
     VAConfigAttrib wanted[] = {
         { .type = VAConfigAttribRTFormat },
         { .type = VAConfigAttribRateControl },
         { .type = VAConfigAttribEncPackedHeaders },
     };
-    if (va.vaGetConfigAttributes(candidate, codec->profile, ENTRYPOINT, wanted, 3) != VA_STATUS_SUCCESS)
+    if (va.vaGetConfigAttributes(candidate, codec->profile, ep, wanted, 3) != VA_STATUS_SUCCESS)
         return 0;
     const unsigned packed = codec->packed_headers;
     return wanted[0].value != VA_ATTRIB_NOT_SUPPORTED && (wanted[0].value & VA_RT_FORMAT_YUV420)
         && wanted[1].value != VA_ATTRIB_NOT_SUPPORTED && (wanted[1].value & VA_RC_CQP)
         && wanted[2].value != VA_ATTRIB_NOT_SUPPORTED && (wanted[2].value & packed) == packed;
+}
+
+static int encodes(VADisplay candidate, const struct vaapi_codec *codec)
+{
+    return encodes_at(candidate, codec, entrypoint);
 }
 
 /* Finds the first GPU that encodes H.264, which every one that encodes at all does. */
@@ -118,7 +124,15 @@ static void load(void)
             va.vaSetInfoCallback(candidate, quiet, NULL);
         }
         if (candidate && va.vaInitialize(candidate, &major, &minor) == VA_STATUS_SUCCESS) {
-            if (encodes(candidate, &vaapi_h264)) {
+            /* Prefer Low-Power VDENC (Intel Gen12+/Arc/Core Ultra) when supported, fallback to EncSlice. */
+            if (encodes_at(candidate, &vaapi_h264, VAEntrypointEncSliceLP)) {
+                entrypoint = VAEntrypointEncSliceLP;
+                display = candidate;
+                loaded = 1;
+                return;
+            }
+            if (encodes_at(candidate, &vaapi_h264, VAEntrypointEncSlice)) {
+                entrypoint = VAEntrypointEncSlice;
                 display = candidate; /* kept open with its file for the process's lifetime */
                 loaded = 1;
                 return;
@@ -254,21 +268,11 @@ static int upload(struct vaapi *encoder, const struct encode_request *request)
    recovery back toward POOR_QP once the buffer recovers. */
 static int choose_qp(const struct vaapi *encoder, double share)
 {
-    if (!encoder->last_bits)
-        return encoder->quality;
-    int qp = encoder->quality;
-    double budget = encoder->allowance > share * 0.5 ? encoder->allowance : share * 0.5;
-    double predicted = encoder->last_bits; /* the last frame's size at this quantiser */
-    for (int step = qp; step < encoder->last_qp; step++)
-        predicted *= QP_STEP;
-    for (int step = encoder->last_qp; step < qp; step++)
-        predicted /= QP_STEP;
-    while (qp < MOST_QP && predicted > budget) {
-        qp++;
-        predicted /= QP_STEP;
-    }
-    int fall = encoder->last_qp > POOR_QP && encoder->allowance >= share ? 6 : MOST_QP_FALL;
-    return qp < encoder->last_qp - fall ? encoder->last_qp - fall : qp;
+    struct cqp_state c = {
+        encoder->kbps, encoder->buffer_kbits, encoder->quality,
+        encoder->last_qp, encoder->last_bits, encoder->allowance,
+    };
+    return cqp_choose_qp(&c, share, POOR_QP);
 }
 
 /* Encodes the picture in the input surface at quantiser `qp` into the surface `current`, as an IDR or as a
@@ -450,7 +454,7 @@ unsigned vaapi_attribute(const struct vaapi *encoder, VAConfigAttribType type)
 {
     VAConfigAttrib attribute = { .type = type };
     pthread_mutex_lock(&calls);
-    int told = va.vaGetConfigAttributes(display, encoder->codec->profile, ENTRYPOINT, &attribute, 1) == VA_STATUS_SUCCESS;
+    int told = va.vaGetConfigAttributes(display, encoder->codec->profile, entrypoint, &attribute, 1) == VA_STATUS_SUCCESS;
     pthread_mutex_unlock(&calls);
     return told ? attribute.value : VA_ATTRIB_NOT_SUPPORTED;
 }
@@ -627,7 +631,7 @@ struct encoder *vaapi_open(const struct encoder_setup *setup, int codec)
         { .type = VAConfigAttribEncPackedHeaders, .value = encoder->packed },
     };
     pthread_mutex_lock(&calls);
-    int configured = va.vaCreateConfig(display, kind->profile, ENTRYPOINT, attributes, 3, &encoder->config) == VA_STATUS_SUCCESS;
+    int configured = va.vaCreateConfig(display, kind->profile, entrypoint, attributes, 3, &encoder->config) == VA_STATUS_SUCCESS;
     if (configured)
         take_alignment(encoder);
     pthread_mutex_unlock(&calls);
@@ -655,5 +659,5 @@ failed:
 }
 
 static const struct encoder_ops vaapi_ops = {
-    "vaapi", vaapi_headers, vaapi_encode, vaapi_set_rate, vaapi_close, vaapi_gpu_buffer, vaapi_take_gpu_picture,
+    "vaapi", vaapi_headers, vaapi_encode, vaapi_set_rate, vaapi_close, vaapi_gpu_buffer, vaapi_take_gpu_picture, NULL,
 };

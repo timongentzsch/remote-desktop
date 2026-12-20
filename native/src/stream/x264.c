@@ -155,5 +155,5 @@ static void software_close(struct encoder *base)
 
 /* Pictures come in its planes only. */
 static const struct encoder_ops software_ops = {
-    "x264", software_headers, software_encode, software_set_rate, software_close, NULL, NULL,
+    "x264", software_headers, software_encode, software_set_rate, software_close, NULL, NULL, NULL,
 };

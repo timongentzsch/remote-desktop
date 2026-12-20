@@ -119,7 +119,6 @@ pub struct Stream {
     opened: u64,
     started: Instant,
     /// The pointer's shape as the session last heard of it.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pointer: Option<Shape>,
     /// Set once the stream is over: Ok when the sink went away, Err with the reason otherwise.
     pub ended: Option<Result<(), String>>,
@@ -306,6 +305,36 @@ impl Stream {
         }
         let buffer = self.encoder.as_mut()?.gpu_buffer(width, height)?;
         Some((buffer, self.opened))
+    }
+
+    /// Zero-copy import path for capture-owned GPU frames (macOS CVPixelBufferRef, Windows ID3D11Texture2D*).
+    #[cfg(target_os = "macos")]
+    pub fn gpu_import_picture(
+        &mut self,
+        handle: *mut std::ffi::c_void,
+        width: usize,
+        height: usize,
+        movement: u32,
+    ) -> bool {
+        if self.shared.snapshot.is_some() || !self.ready(width, height) {
+            return false;
+        }
+        let started = Instant::now();
+        let (gap, reopen) = self.adapt.note_motion(&mut self.settings, &self.shared, self.stacked, started);
+        self.reopen |= reopen;
+        if self.reopen && !self.ready(width, height) {
+            return false;
+        }
+        let stacked = self.stacked;
+        let imported = self
+            .encoder
+            .as_mut()
+            .is_some_and(|e| e.can_import_gpu() && e.import_gpu_picture(handle, width, height, stacked));
+        if !imported {
+            return false;
+        }
+        self.encode_picture(started, gap, movement);
+        true
     }
 
     /// Return false if capture must request a fresh buffer after a resize or encoder change.
@@ -508,7 +537,6 @@ impl Stream {
     }
 
     /// Passes the pointer's shape on, unless it is the one passed on last.
-    #[cfg_attr(target_os = "macos", allow(dead_code))] // macOS tells the client no pointer shapes yet
     pub fn pointer(&mut self, shape: &Shape) {
         if !self.settings.cursor && self.pointer.as_ref() != Some(shape) {
             self.put_out(Output::Pointer(shape));
