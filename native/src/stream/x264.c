@@ -62,6 +62,11 @@ struct encoder *software_open(const struct encoder_setup *setup)
     param.vui.i_transfer = SRGB_TRANSFER;
     param.vui.i_chroma_loc = CHROMA_AT_CENTRE; /* 4:2:0 chroma is the average of each 2x2 block */
     param.i_log_level = X264_LOG_WARNING;
+    /* Cap sliced threads on high-core CPUs: 24-48 horizontal slices cut coding efficiency by 8-15%. */
+    int slice_threads = (setup->height + 127) / 128;
+    if (slice_threads < 2) slice_threads = 2;
+    if (slice_threads > 8) slice_threads = 8;
+    param.i_threads = slice_threads;
     param.i_dpb_size = h264_kept_frames(setup->width, setup->height);
 
     struct software *encoder = calloc(1, sizeof *encoder);

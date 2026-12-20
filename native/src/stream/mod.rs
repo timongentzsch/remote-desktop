@@ -230,8 +230,22 @@ impl Stream {
             return;
         }
         let Some(encoder) = &mut self.encoder else { return };
-        let (source, stride) = self.shrinker.as_mut().map_or((pixels, stride), |plan| plan.shrink(pixels, stride));
         let size = (encoder.width, if self.stacked { encoder.height / 2 } else { encoder.height });
+        let (source, stride) = if (width, height) == size {
+            self.shrinker = None;
+            (pixels, stride)
+        } else {
+            if !self.shrinker.as_ref().is_some_and(|s| s.matches((width, height), size)) {
+                match Shrinker::new((width, height), size) {
+                    Ok(plan) => self.shrinker = Some(plan),
+                    Err(reason) => {
+                        self.ended = Some(Err(reason));
+                        return;
+                    }
+                }
+            }
+            self.shrinker.as_mut().unwrap().shrink(pixels, stride)
+        };
         let stacked = self.stacked.then_some(&mut self.colour);
         convert::bgrx_to_yuv(source, stride, size, encoder.planes(), stacked, self.red_first);
         self.encode_picture(started, gap, movement);
@@ -243,7 +257,21 @@ impl Stream {
 
     /// Open the encoder on the first frame or after a change of size or settings.
     fn ready(&mut self, width: usize, height: usize) -> bool {
-        self.sync_priority(Instant::now());
+        let now = Instant::now();
+        self.sync_priority(now);
+        // Apply live viewport updates in Auto mode without reconnecting.
+        if self.settings.auto_size {
+            let live_longest = self.shared.longest.load(Ordering::Relaxed) as usize;
+            if live_longest >= crate::capture::HEIGHTS[crate::capture::HEIGHTS.len() - 1]
+                && self.settings.longest != Some(live_longest)
+            {
+                let prev = self.settings.longest.unwrap_or(width.max(height));
+                self.settings.longest = Some(live_longest);
+                if prev.abs_diff(live_longest) * 100 >= prev.max(1) * 8 {
+                    self.reopen = true;
+                }
+            }
+        }
         if self.encoder.is_some() {
             let h264_vaapi =
                 self.encoder.as_ref().is_some_and(|e| e.name == encode::VAAPI && e.codec == encode::Codec::H264);
@@ -254,7 +282,7 @@ impl Stream {
                 native_height: native,
                 stacked: self.stacked,
             };
-            self.reopen |= self.adapt.fit_cut(&mut cx, h264_vaapi, self.shared.kbps.load(Ordering::Relaxed));
+            self.reopen |= self.adapt.fit_cut(&mut cx, h264_vaapi, self.shared.kbps.load(Ordering::Relaxed), now);
         }
         if (self.encoder.is_none() || self.screen != (width, height) || self.reopen)
             && let Err(reason) = self.open(width, height)
@@ -307,7 +335,7 @@ impl Stream {
                     native_height: native,
                     stacked: self.stacked,
                 };
-                self.reopen |= self.adapt.weigh_effort(&mut cx, is_gpu, gap, took, coarse, poor);
+                self.reopen |= self.adapt.weigh_effort(&mut cx, is_gpu, gap, (took, coarse, poor), Instant::now());
             }
         }
     }
@@ -380,10 +408,9 @@ impl Stream {
             _ => (width, height),
         };
         let (width, height) = self.fit_display((width, height));
-        let shrinking = (width, height) != self.screen;
         // 4:2:0 needs even dimensions; an odd last row or column is dropped.
         let (width, height) = (width & !1, height & !1);
-        self.shrinker = if shrinking { Some(Shrinker::new(self.screen, (width, height))?) } else { None };
+        self.shrinker = None; // allocated lazily on CPU path only
         let (fps, kbps) = (self.settings.fps, self.settings.kbps);
         let priority = priority_of(&self.shared);
         self.stacked = self.adapt.apply_open_chroma(&mut self.settings, &self.shared, width, height);
@@ -548,7 +575,7 @@ mod tests {
         }
         let is_gpu = stream.encoder.as_ref().is_none_or(|e| e.gpu);
         let mut cx = adapt_cx!(stream);
-        stream.reopen |= stream.adapt.weigh_effort(&mut cx, is_gpu, Some(gap), time, coarse, poor);
+        stream.reopen |= stream.adapt.weigh_effort(&mut cx, is_gpu, Some(gap), (time, coarse, poor), Instant::now());
     }
 
     fn run_adapt(stream: &mut Stream, now: Instant, sample: &Weighed, cost: Duration, coarse: bool) -> bool {
@@ -563,7 +590,7 @@ mod tests {
         let h264_vaapi =
             stream.encoder.as_ref().is_some_and(|e| e.name == encode::VAAPI && e.codec == encode::Codec::H264);
         let mut cx = adapt_cx!(stream);
-        stream.reopen |= stream.adapt.fit_cut(&mut cx, h264_vaapi, rate);
+        stream.reopen |= stream.adapt.fit_cut(&mut cx, h264_vaapi, rate, Instant::now());
     }
 
     #[test]

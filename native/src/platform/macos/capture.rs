@@ -36,6 +36,16 @@ unsafe extern "C" {
         height: *mut usize,
         display_time: *mut u64,
     ) -> c_int;
+    fn capture_last(
+        capture: *mut c_void,
+        frame: *mut *mut c_void,
+        pixels: *mut *const u8,
+        stride: *mut usize,
+        width: *mut usize,
+        height: *mut usize,
+        display_time: *mut u64,
+    ) -> c_int;
+    fn capture_update_fps(capture: *mut c_void, fps: c_int);
     fn capture_release(frame: *mut c_void);
     fn capture_stop(capture: *mut c_void);
 }
@@ -74,7 +84,7 @@ pub fn run(stream: &mut Stream) -> Result<(), String> {
         std::thread::sleep(stream.frame_interval());
         return Ok(());
     }
-    let (fps, cursor) = (stream.settings.fps as c_int, stream.settings.cursor as c_int);
+    let (mut fps, cursor) = (stream.settings.fps as c_int, stream.settings.cursor as c_int);
     let capture = super::started(|error, error_size| unsafe {
         capture_start(display, size.0, size.1, fps, cursor, error, error_size)
     })
@@ -122,8 +132,30 @@ pub fn run(stream: &mut Stream) -> Result<(), String> {
                 break;
             }
         }
-        if stream.refine() || stream.settings.fps as c_int != fps {
-            break; // a new ScreenCaptureKit stream delivers the current desktop even when it is still
+        if stream.refine() {
+            // Re-present the retained IOSurface without tearing down SCStream.
+            let (mut frame, mut pixels, mut stride, mut width, mut height) =
+                (std::ptr::null_mut(), std::ptr::null(), 0, 0, 0);
+            let mut display_time = 0;
+            if unsafe {
+                capture_last(capture, &mut frame, &mut pixels, &mut stride, &mut width, &mut height, &mut display_time)
+            } == 1
+            {
+                let bytes = unsafe { std::slice::from_raw_parts(pixels, stride * height) };
+                let movement = if display_time == 0 {
+                    stream.shared.movement()
+                } else {
+                    stream.shared.rendered_move(display_time)
+                };
+                stream.picture(bytes, stride, width, height, movement);
+                unsafe { capture_release(frame) };
+            } else {
+                break;
+            }
+        }
+        if stream.settings.fps as c_int != fps {
+            fps = stream.settings.fps as c_int;
+            unsafe { capture_update_fps(capture, fps) };
         }
     }
     unsafe { capture_stop(capture) };

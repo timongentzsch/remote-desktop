@@ -35,11 +35,6 @@ impl Connection {
         Ok(Self { tls: Mutex::new(tls), socket, reply_pending: AtomicBool::new(false) })
     }
 
-    #[cfg(target_os = "linux")]
-    pub fn congestion(&self) -> crate::platform::tcp::Congestion<'_> {
-        crate::platform::tcp::Congestion::new(&self.socket)
-    }
-
     /// Changes how long `read` waits for the client to send something.
     pub fn set_patience(&self, patience: Duration) {
         let _ = self.socket.set_read_timeout(Some(patience));

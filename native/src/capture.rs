@@ -34,7 +34,7 @@ pub struct Settings {
 }
 
 /// The heights, largest first, that the stream shrinks a picture to a step at a time while the link is weak.
-pub const HEIGHTS: [usize; 4] = [1080, 720, 540, 360];
+pub const HEIGHTS: [usize; 5] = [1440, 1080, 720, 540, 360];
 
 /// Cover several queued compositor frames even when touch input arrives at 120 Hz.
 #[cfg(any(test, not(target_os = "linux")))]
@@ -115,6 +115,8 @@ pub struct Shared {
     pub decode_micros: AtomicU32,
     /// Frames limited by bitrate, including reduced pictures waiting for enough room to grow.
     pub coarse: AtomicU32,
+    /// Dynamic client viewport cap (longer side in device pixels) updated live in Auto mode.
+    pub longest: AtomicU32,
 }
 
 /// What the pointer looks like: rows of pixels, each red, green, blue and how opaque it is, and the place in

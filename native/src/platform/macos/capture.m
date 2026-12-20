@@ -20,7 +20,10 @@
 
 @interface Capture : Recording
 @property(nonatomic) CVPixelBufferRef latest;
+@property(nonatomic) CVPixelBufferRef retained;
 @property(nonatomic) uint64_t displayTime;
+@property(nonatomic) uint64_t retainedTime;
+@property(nonatomic) SCStreamConfiguration *config;
 @end
 
 @implementation Capture
@@ -110,7 +113,36 @@ void *capture_start(uint32_t display, size_t width, size_t height, int fps, int 
     configuration.minimumFrameInterval = CMTimeMake(1, fps);
     configuration.showsCursor = cursor;
     Capture *capture = [[Capture alloc] init];
+    capture.config = configuration;
     return record(capture, display, configuration, NO, error, error_size) ? (__bridge_retained void *)capture : NULL;
+}
+
+/* Re-present the last captured IOSurface without restarting SCStream. */
+int capture_last(void *handle, void **frame, const uint8_t **pixels, size_t *stride, size_t *width,
+                 size_t *height, uint64_t *displayTime)
+{
+    Capture *capture = (__bridge Capture *)handle;
+    CVPixelBufferRef buffer = capture.retained;
+    if (!buffer)
+        return 0;
+    CVPixelBufferRetain(buffer);
+    CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+    *frame = buffer;
+    *pixels = CVPixelBufferGetBaseAddress(buffer);
+    *stride = CVPixelBufferGetBytesPerRow(buffer);
+    *width = CVPixelBufferGetWidth(buffer);
+    *height = CVPixelBufferGetHeight(buffer);
+    *displayTime = capture.retainedTime;
+    return 1;
+}
+
+void capture_update_fps(void *handle, int fps)
+{
+    Capture *capture = (__bridge Capture *)handle;
+    if (!capture.stream || !capture.config || fps <= 0)
+        return;
+    capture.config.minimumFrameInterval = CMTimeMake(1, fps);
+    [capture.stream updateConfiguration:capture.config completionHandler:^(NSError *err) { (void)err; }];
 }
 
 /* Waits up to `millis` for a new frame. 1 with it locked for reading as BGRA rows, 0 if none came, -1 if the
@@ -130,6 +162,9 @@ int capture_next(void *handle, int millis, void **frame, const uint8_t **pixels,
     [capture.arrived unlock];
     if (!buffer)
         return stopped ? -1 : 0;
+    CVPixelBufferRelease(capture.retained);
+    capture.retained = CVPixelBufferRetain(buffer);
+    capture.retainedTime = *displayTime;
     CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
     *frame = buffer;
     *pixels = CVPixelBufferGetBaseAddress(buffer);
@@ -150,6 +185,7 @@ void capture_stop(void *handle)
     Capture *capture = (__bridge_transfer Capture *)handle;
     stop_recording(capture);
     CVPixelBufferRelease(capture.latest);
+    CVPixelBufferRelease(capture.retained);
 }
 
 /* The display's size in pixels, or 0 x 0 where it is gone. A display that came after this process started has

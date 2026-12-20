@@ -89,18 +89,16 @@ const LEAST_ROOM: usize = 600;
 /// is hidden and says nothing.
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 
-/// Datagrams leave at this many times the session's bitrate, so that a large frame does not arrive as one
-/// burst at whatever is slowest on the way, and a small one is still out within a fraction of its interval.
-const PACE: u64 = 3;
+/// Datagrams leave at `pacing_gain * kbps` so frames do not burst onto the bottleneck.
+const PACE: u64 = 2;
 /// The most that may leave at once, in bytes: the thread wakes no more often than every millisecond.
 const BURST: f64 = 24.0 * 1024.0;
 /// How much may wait to be sent to one client. More than this is older than is worth sending.
 const WAITING: usize = 4 << 20;
 
-/// How many round trips late a packet is given up as lost, and how many later ones may arrive before it. The
-/// usual three would take packets that merely changed places on the way for lost.
-const LATE: f32 = 3.0;
-const OVERTAKEN: u32 = 64;
+/// How many round trips late a packet is given up as lost, and how many later ones may arrive before it.
+const LATE: f32 = 1.5;
+const OVERTAKEN: u32 = 16;
 
 /// Larger than any amount under way, and large enough that the connection does not pace by it either.
 const WINDOW: u64 = 1 << 40;
@@ -119,7 +117,7 @@ struct Counts {
     /// The round trip as it is now, and the shortest of late.
     round_trip_micros: AtomicU32,
     shortest_micros: AtomicU32,
-    /// How far single round trips lie from the usual one, on average.
+    /// Non-congested RTT jitter, excluding standing queue growth.
     swing_micros: AtomicU32,
 }
 
@@ -141,14 +139,19 @@ impl Controller for Counting {
     fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, _: bool, rtt: &quinn_proto::RttEstimator) {
         self.counts.acknowledged.fetch_add(bytes, Ordering::Relaxed);
         self.counts.acknowledged_at.store(now.duration_since(self.started).as_micros() as u64, Ordering::Relaxed);
-        self.counts.round_trip_micros.store(rtt.get().as_micros() as u32, Ordering::Relaxed);
+        let srtt = rtt.get();
+        self.counts.round_trip_micros.store(srtt.as_micros() as u32, Ordering::Relaxed);
         let took = now.duration_since(sent);
         self.fastest.note(now, Some(took));
-        let shortest = self.fastest.get().map_or(u32::MAX, |shortest| shortest.as_micros() as u32);
-        self.counts.shortest_micros.store(shortest, Ordering::Relaxed);
-        let off = took.abs_diff(rtt.get()).as_micros() as u32;
+        let shortest = self.fastest.get().unwrap_or(took);
+        self.counts.shortest_micros.store(shortest.as_micros() as u32, Ordering::Relaxed);
+        // Only fold non-congested samples into swing so standing queues cannot masquerade as jitter.
         let swing = self.counts.swing_micros.load(Ordering::Relaxed);
-        self.counts.swing_micros.store(swing - swing / 8 + off / 8, Ordering::Relaxed);
+        let cap = shortest + Duration::from_micros((swing as u64 * 2).max(15_000));
+        if took <= cap {
+            let off = took.abs_diff(srtt).as_micros() as u32;
+            self.counts.swing_micros.store(swing - swing / 8 + off / 8, Ordering::Relaxed);
+        }
     }
     fn on_end_acks(&mut self, _: Instant, in_flight: u64, _: bool, _: Option<u64>) {
         self.counts.flight.store(in_flight, Ordering::Relaxed);
@@ -311,8 +314,6 @@ pub struct Fared {
     pub lost: u64,
     pub arrived: Mark,
     pub round_trip: Duration,
-    /// The shortest round trip of late: the way's own length, with nothing queued along it.
-    pub shortest: Duration,
     /// How far single round trips lie from the usual one, on average: what the way does by itself, as a relay
     /// or a radio link along it does, with nothing of ours queued.
     pub swing: Duration,
@@ -348,7 +349,7 @@ impl Link {
         self.room.load(Ordering::Relaxed) as usize
     }
 
-    /// Queues datagrams for the client. They leave paced by the bitrate given.
+    /// Whether the link has room to send another frame without exceeding the target delay budget.
     pub fn send(&self, datagrams: impl IntoIterator<Item = Vec<u8>>, kbps: u32, offer: u32) -> usize {
         self.kbps.store(kbps, Ordering::Relaxed);
         self.offer.store(offer, Ordering::Relaxed);
@@ -386,7 +387,6 @@ impl Link {
             // With nothing under way the count is as fresh as can be, however long ago the last word came.
             arrived: (if under_way == 0 { now } else { at }, acknowledged),
             round_trip: Duration::from_micros(counts.round_trip_micros.load(Ordering::Relaxed).into()),
-            shortest: Duration::from_micros(counts.shortest_micros.load(Ordering::Relaxed).into()),
             swing: Duration::from_micros(counts.swing_micros.load(Ordering::Relaxed).into()),
         })
     }

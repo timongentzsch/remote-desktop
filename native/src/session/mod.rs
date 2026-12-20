@@ -35,11 +35,9 @@ use login::Login;
 /// How long a logged-in client may stay silent. Its page measures the round trip several times a second, and
 /// still once a minute while the browser has put a hidden tab to sleep, so longer means the client has gone.
 const SILENCE_LIMIT: Duration = Duration::from_secs(180);
-/// How often the writer looks at the connection when it has nothing to send, and how often during a probe.
+/// How often the writer looks at the connection when it has nothing to send.
 const LOOK: Duration = Duration::from_millis(250);
-const PROBE_LOOK: Duration = Duration::from_millis(5);
-/// Padding goes out in pieces of at most this size, so that whatever comes up meanwhile waits behind little of it.
-const PADDING_PIECE: usize = 16 * 1024;
+const SHORT_LOOK: Duration = Duration::from_millis(5);
 /// How often the writer tells the client how the stream is doing.
 const REPORT: Duration = Duration::from_secs(1);
 /// The longest round trip a client's report is taken at, in milliseconds.
@@ -340,6 +338,10 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
             Some("patience") => {
                 shared.patience.store(login::patience(parts.get(1).unwrap_or(&Value::Null)), Ordering::Relaxed)
             }
+            Some("display") => {
+                let longest = number(1).max(0) as u32;
+                shared.longest.store(longest, Ordering::Relaxed);
+            }
             // A resize can change the bounds of the whole desktop for every connected pointer.
             Some("window") => {
                 if let (Some(made), Some(window)) = (&mut made, parts.get(1).and_then(login::window)) {
@@ -436,8 +438,6 @@ fn send(
         let (head, size) = ws::header(ws::BINARY, payload.len());
         connection.write_slices(&[&head[..size], payload]).map(|()| payload.len() as u64)
     };
-    #[cfg(target_os = "linux")]
-    let mut congestion = connection.congestion();
     let ceiling = told.ceiling.load(Ordering::Relaxed);
     let mut controller = Controller::new(Instant::now(), ceiling, 0);
     let (mut written, mut patience) = (0, LOOK);
@@ -473,13 +473,13 @@ fn send(
         let mut udp = datagrams.as_mut().filter(|_| by_udp);
         let patient = Duration::from_millis(shared.patience.load(Ordering::Relaxed).into());
         let room = match &mut udp {
-            Some(udp) => udp.has_room(before, offer, patient),
+            Some(udp) => udp.has_room(before, &controller, patient),
             None => controller.tcp_room(before, written, report, patient),
         };
         let available = if room {
             Room::All
         } else {
-            patience = patience.min(PROBE_LOOK);
+            patience = patience.min(SHORT_LOOK);
             if by_udp { Room::TcpOnly } else { Room::Priority }
         };
         let mut left = 0; // frames that leave in this round
@@ -509,8 +509,6 @@ fn send(
             }
         }
         frames += left;
-        #[cfg(target_os = "linux")]
-        congestion.review(now);
         let (coarse, held_up) = (shared.coarse.swap(0, Ordering::Relaxed), outbox.take_held_up());
         let ceiling = told.ceiling.load(Ordering::Relaxed);
         let (sent, received, round_trip, swing, lost_bytes) = match udp.as_mut().and_then(|udp| udp.measure(now)) {
@@ -562,7 +560,7 @@ fn send(
             }
         }
         patience = if verdict.probing {
-            PROBE_LOOK
+            SHORT_LOOK
         } else if udp.as_ref().is_some_and(|udp| udp.behind()) {
             datagrams::ASKED
         } else {
@@ -586,18 +584,6 @@ fn send(
             }
             (reported, frames, sending) = (now, 0, Duration::ZERO);
         }
-        // Padding waits for room as video does, or it would keep the link full and the video out.
-        if verdict.padding > 0 && room {
-            let due = verdict.padding.min(PADDING_PIECE);
-            match &mut udp {
-                Some(udp) => {
-                    let size = udp.link.room();
-                    udp.send((0..due.div_ceil(size)).map(|_| padding(size)), kbps, offer);
-                }
-                None => written += write_binary(&padding(due))?,
-            }
-            patience = Duration::ZERO; // more may be due, but what the outbox holds by now goes first
-        }
     }
     Ok(())
 }
@@ -607,35 +593,6 @@ fn tell_scale(outbox: &Outbox, screen: &VirtualScreen) {
     if let Some(percent) = screen.scale_percent() {
         outbox.push_json(&json!(["scale", percent]));
     }
-}
-
-/// A padding message of `length` bytes. They are noise: a tunnel that compresses cannot shrink them and so make
-/// the link look faster than video will find it.
-fn padding(length: usize) -> Vec<u8> {
-    use ring::rand::SecureRandom;
-    thread_local! {
-        static SEED: std::cell::Cell<u64> = std::cell::Cell::new({
-            let mut bytes = [0u8; 8];
-            let _ = ring::rand::SystemRandom::new().fill(&mut bytes);
-            u64::from_ne_bytes(bytes)
-        });
-    }
-    let total = length.max(1);
-    let mut message = Vec::with_capacity(total + 1); // leave 1 byte capacity for QUIC SESSION prefix
-    message.resize(total, ws::PADDING);
-    let mut state = SEED.with(|seed| {
-        let next = seed.get().wrapping_add(0x9E37_79B9_7F4A_7C15);
-        seed.set(next);
-        next
-    });
-    for chunk in message[1..].chunks_mut(8) {
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        let bytes = (z ^ (z >> 31)).to_ne_bytes();
-        chunk.copy_from_slice(&bytes[..chunk.len()]);
-    }
-    message
 }
 
 #[cfg(test)]
@@ -655,13 +612,5 @@ mod tests {
         {
             assert_eq!(read(&login.to_string()), Some(login));
         }
-    }
-
-    #[test]
-    fn padding_is_marked_and_does_not_repeat() {
-        let (first, second) = (padding(4096), padding(4096));
-        assert_eq!(first[0], ws::PADDING);
-        assert_eq!(first.len(), 4096);
-        assert_ne!(first, second);
     }
 }

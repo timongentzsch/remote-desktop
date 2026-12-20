@@ -194,6 +194,10 @@ impl Shrinker {
         Ok(Self { scratch: plan.alloc_scratch(), plan, from, out: ImageStoreMut::alloc(to.0, to.1) })
     }
 
+    pub fn matches(&self, from: (usize, usize), to: (usize, usize)) -> bool {
+        self.from == from && (self.out.width, self.out.height) == to
+    }
+
     /// Returns the resized picture and its stride, reusing the destination on every frame.
     pub fn shrink(&mut self, pixels: &[u8], stride: usize) -> (&[u8], usize) {
         let (width, height) = self.from;

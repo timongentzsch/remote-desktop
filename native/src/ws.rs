@@ -12,7 +12,6 @@ const CLOSE: u8 = 8;
 
 /// The first byte of a binary message says what it carries. Video's stream begins with "F" and goes on in tags
 /// that begin with 9, which a datagram that carries part of it begins with as well (see fec.rs).
-pub const PADDING: u8 = 0;
 pub const POINTER: u8 = 7;
 pub const SOUND: u8 = 8;
 pub const VIDEO: u8 = 9;

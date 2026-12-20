@@ -19,6 +19,7 @@ pub fn run(mut node: u32, mut stream: Stream, desktop: &str, mut retry: Option<R
     let mut opened_fps = stream.settings.fps;
     let open = |node, fps| Screen::open(node, fps, size).ok_or("could not receive the screen from PipeWire");
     let mut screen = open(node, opened_fps)?;
+    let mut last: Option<(Vec<u8>, usize, usize, usize)> = None;
     let started = Instant::now();
     while stream.wanted() {
         if stream.settings.fps != opened_fps
@@ -30,6 +31,7 @@ pub fn run(mut node: u32, mut stream: Stream, desktop: &str, mut retry: Option<R
         match screen.next(stream.patience()) {
             Ok(Some(picture)) => {
                 retry = None;
+                last = Some((picture.pixels.to_vec(), picture.stride, picture.width, picture.height));
                 stream.picture(picture.pixels, picture.stride, picture.width, picture.height, stream.shared.movement())
             }
             Ok(None) => {
@@ -46,12 +48,14 @@ pub fn run(mut node: u32, mut stream: Stream, desktop: &str, mut retry: Option<R
         {
             stream.pointer(&shape);
         }
-        // Reconnect to the existing cast for one native picture even when there is no damage.
-        if stream.refine()
-            && let Ok(again) = open(node, stream.settings.fps)
-        {
-            opened_fps = stream.settings.fps;
-            screen = again;
+        // Re-present the retained frame immediately on refine() without reconnecting PipeWire.
+        if stream.refine() {
+            if let Some((pixels, stride, width, height)) = &last {
+                stream.picture(pixels, *stride, *width, *height, stream.shared.movement());
+            } else if let Ok(again) = open(node, stream.settings.fps) {
+                opened_fps = stream.settings.fps;
+                screen = again;
+            }
         }
     }
     stream.ended.take().unwrap_or(Ok(()))

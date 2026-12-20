@@ -163,16 +163,18 @@ fn add(to: &mut [u8], from: &[u8], factor: u8) {
     add_with(to, from, factor, simd_add());
 }
 
-/// Count losses before the k-th successful delivery. Each term adds the chance of needing exactly
-/// one more spare, so the whole negative binomial tail takes one pass.
-fn spares_needed(k: usize, loss: f64) -> usize {
+/// Count losses before the k-th successful delivery. Return 0 when loss is zero and `min_spares == 0`.
+fn spares_needed(k: usize, loss: f64, min_spares: usize) -> usize {
     let loss = loss.clamp(0.0, 0.5);
     let mut exactly = (1.0 - loss).powi(k as i32);
     let mut delivered = exactly;
+    if min_spares == 0 && 1.0 - delivered < GOES_MISSING {
+        return 0;
+    }
     for m in 1..BLOCK {
         exactly *= (k + m - 1) as f64 * loss / m as f64;
         delivered += exactly;
-        if 1.0 - delivered < GOES_MISSING {
+        if m >= min_spares && 1.0 - delivered < GOES_MISSING {
             return m;
         }
     }
@@ -188,21 +190,20 @@ fn new_datagram(head: &[u8; HEAD], payload: &[u8], length: usize) -> Vec<u8> {
     datagram
 }
 
-/// The datagrams that carry piece `number` where a datagram has `room` bytes, with the spares it takes on a
-/// link that loses the share `loss` of them, and at least the share `least` of its shards in spares.
-pub fn cut(number: u32, piece: &[u8], room: usize, loss: f64, least: f64) -> Vec<Vec<u8>> {
+/// Unequal-error-protection packetizer: keyframes/RFI frames pass `min_spares = 1`, ordinary P-frames on clean LAN pass `0`.
+pub fn cut_uep(number: u32, piece: &[u8], room: usize, loss: f64, least: f64, min_spares: usize) -> Vec<Vec<u8>> {
     // As few shards as fit, all of the same length, the last filled up with zeros.
     let count = piece.len().div_ceil(room - HEAD).max(1);
     let length = piece.len().div_ceil(count).max(1);
     let blocks = count.div_ceil(BLOCK);
     let max_k = count.div_ceil(blocks);
-    let max_m = spares_needed(max_k, loss).max((max_k as f64 * least) as usize);
+    let max_m = spares_needed(max_k, loss, min_spares).max((max_k as f64 * least) as usize);
     let mut datagrams = Vec::with_capacity(count + blocks * max_m);
     let (mut before, number_bytes, len_bytes) = (0, number.to_be_bytes(), (piece.len() as u32).to_be_bytes());
     let simd = simd_add();
     for block in 0..blocks {
         let k = count / blocks + usize::from(block < count % blocks);
-        let m = spares_needed(k, loss).max((k as f64 * least) as usize);
+        let m = spares_needed(k, loss, min_spares).max((k as f64 * least) as usize);
         let mut head = [0u8; HEAD];
         head[0] = ws::VIDEO;
         head[1..5].copy_from_slice(&number_bytes);
@@ -229,8 +230,8 @@ pub fn cut(number: u32, piece: &[u8], room: usize, loss: f64, least: f64) -> Vec
         }
         before += k;
     }
-    // Spread consecutive losses across blocks. Keep probes in block order for periodic drops.
-    if blocks > 1 && least == 0.0 {
+    // Always spread consecutive losses across blocks.
+    if blocks > 1 {
         datagrams.sort_by_key(|packet| packet[HEAD - 1]);
     }
     datagrams
@@ -269,6 +270,10 @@ pub fn pair(previous: &mut Vec<u8>, packets: &mut [Vec<u8>]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cut(number: u32, piece: &[u8], room: usize, loss: f64, least: f64) -> Vec<Vec<u8>> {
+        cut_uep(number, piece, room, loss, least, 1)
+    }
 
     fn gf_mul(a: u8, b: u8) -> u8 {
         FIELD.1[a as usize][(b & 0x0F) as usize] ^ FIELD.2[a as usize][(b >> 4) as usize]
@@ -428,11 +433,12 @@ mod tests {
 
     #[test]
     fn spares_go_by_the_loss_and_by_how_few_shards_there_are() {
-        let needed = |loss: f64| [1, 5, 20, 64].map(|k| spares_needed(k, loss));
-        assert_eq!(needed(0.0), [1, 1, 1, 1]);
-        assert_eq!(needed(0.01), [1, 2, 3, 5]);
-        assert_eq!(needed(0.05), [3, 4, 7, 12]);
-        assert_eq!(needed(0.9), needed(0.5), "a link that loses more than half is beyond spares");
+        let needed = |loss: f64, min: usize| [1, 5, 20, 64].map(|k| spares_needed(k, loss, min));
+        assert_eq!(needed(0.0, 0), [0, 0, 0, 0]);
+        assert_eq!(needed(0.0, 1), [1, 1, 1, 1]);
+        assert_eq!(needed(0.01, 1), [1, 2, 3, 5]);
+        assert_eq!(needed(0.05, 1), [3, 4, 7, 12]);
+        assert_eq!(needed(0.9, 1), needed(0.5, 1), "a link that loses more than half is beyond spares");
         // A large piece is several blocks, each with its own.
         let datagrams = cut(7, &noise(200_000), 1200, 0.05, 0.0);
         let shards = 200_000usize.div_ceil(1200 - HEAD);
