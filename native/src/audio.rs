@@ -1,4 +1,4 @@
-//! The desktop's sound as it goes to the client: 48 kHz stereo, encoded as Opus in packets of 20 ms. What
+//! The desktop's sound as it goes to the client: 48 kHz stereo, encoded as Opus in packets of 10 ms. What
 //! records it is the platform's (see `platform::record_sound`); silence is not sent.
 
 use unsafe_libopus::{
@@ -10,8 +10,8 @@ use unsafe_libopus::{
 /// (index.html) plays it at the same.
 pub const RATE: u32 = 48000;
 pub const CHANNELS: usize = 2;
-/// 20 ms, the usual Opus frame, in samples of each channel and in bytes.
-pub const FRAME_SAMPLES: usize = RATE as usize / 50;
+/// 10 ms low-latency Opus frame, in samples of each channel and in bytes.
+pub const FRAME_SAMPLES: usize = RATE as usize / 100;
 #[cfg(target_os = "linux")]
 pub const FRAME_BYTES: usize = FRAME_SAMPLES * CHANNELS * 2;
 const BITRATE: i32 = 96_000;
@@ -103,8 +103,8 @@ mod tests {
         let mut encoder = Encoder::new().unwrap();
         let mut out = [0; LARGEST_PACKET];
         let mut total = 0;
-        for index in 0..50 {
-            // One second of a 440 Hz tone on both channels, 20 ms at a time.
+        for index in 0..100 {
+            // One second of a 440 Hz tone on both channels, 10 ms at a time.
             let frame: Vec<i16> = (0..FRAME_SAMPLES)
                 .flat_map(|i| {
                     let time = (index * FRAME_SAMPLES + i) as f32 / RATE as f32;

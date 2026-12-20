@@ -59,6 +59,7 @@ struct vaapi {
     const struct vaapi_codec *codec;
     VAConfigID config;
     VAContextID context;
+    VAEntrypoint entrypoint;
     /* The headers the driver is given (see vaapi_codec.packed_headers). */
     unsigned packed;
     VASurfaceID surfaces[SURFACES];

@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Texture2D,
+    ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::HMONITOR;
@@ -88,6 +88,10 @@ pub fn run(stream: &mut Stream) -> Result<(), String> {
     }
     .map_err(failed("no Direct3D device"))?;
     let (device, context) = (device.unwrap(), context.unwrap());
+    // Protect the shared D3D11 context so hardware encoders can import textures from other threads.
+    if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+        let _ = unsafe { mt.SetMultithreadProtected(true) };
+    }
     let monitor = unsafe { output.GetDesc() }.map_err(failed("the output"))?.Monitor;
     capture(stream, &screen, monitor, &device, &context)
         .map_err(|error| format!("the screen cannot be captured: {error}"))
@@ -194,19 +198,42 @@ fn capture(
             }
             let surface: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
             let texture: ID3D11Texture2D = unsafe { surface.GetInterface() }?;
-            if staging.is_none() {
-                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                unsafe { texture.GetDesc(&mut desc) };
-                desc.Usage = D3D11_USAGE_STAGING;
-                desc.BindFlags = 0;
-                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-                desc.MiscFlags = 0;
-                unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) }?;
+            let mut imported = false;
+            if stream.can_import_gpu() {
+                imported = stream.gpu_import_picture(
+                    texture.as_raw(),
+                    size.Width.max(0) as usize,
+                    size.Height.max(0) as usize,
+                    tag,
+                );
             }
-            unsafe { context.CopyResource(staging.as_ref().unwrap(), &texture) };
+            if !imported {
+                if staging.is_none() {
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { texture.GetDesc(&mut desc) };
+                    desc.Usage = D3D11_USAGE_STAGING;
+                    desc.BindFlags = 0;
+                    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                    desc.MiscFlags = 0;
+                    unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) }?;
+                }
+                unsafe { context.CopyResource(staging.as_ref().unwrap(), &texture) };
+            }
             movement = tag;
             frame.Close()?;
             due = next_frame(due, now, stream.frame_interval());
+            if imported {
+                if !stream.settings.cursor {
+                    cursor.update(stream, monitor);
+                }
+                let _ = stream.refine();
+                let mut wait = stream.patience().min(LONGEST_WAIT);
+                if latest.lock().unwrap().is_some() {
+                    wait = wait.min(due.saturating_duration_since(Instant::now()));
+                }
+                thread::park_timeout(wait);
+                continue;
+            }
         }
         if let Some(texture) = &staging {
             if !stream.settings.cursor {

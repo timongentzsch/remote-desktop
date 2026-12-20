@@ -66,6 +66,7 @@ struct screen {
     struct spa_video_info_raw format;
     /* The buffer whose pixels the caller is looking at; it goes back to the stream on the next call. */
     struct pw_buffer *held;
+    int allow_dmabuf;
     int ended;
     /* The pointer's shape as a buffer last carried it, and whether the caller has not been given it yet. */
     struct {
@@ -94,14 +95,16 @@ static void on_param_changed(void *data, uint32_t id, const struct spa_pod *para
         screen->ended = 1;
         return;
     }
-    /* The format is settled; say which kinds of buffer are acceptable: plain memory, not GPU buffers. And
-       that they may carry the pointer's shape beside the picture, which a cast asked to do so then does. */
+    /* The format is settled; advertise buffer types and pointer metadata. */
     uint8_t storage[512];
     struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(storage, sizeof storage);
     const struct spa_pod *wanted[2];
+    int types = (1 << SPA_DATA_MemPtr) | (1 << SPA_DATA_MemFd);
+    if (screen->allow_dmabuf)
+        types |= (1 << SPA_DATA_DmaBuf);
     wanted[0] = spa_pod_builder_add_object(&builder,
         SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
-        SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemPtr) | (1 << SPA_DATA_MemFd)));
+        SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(types));
     wanted[1] = spa_pod_builder_add_object(&builder,
         SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
         SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Cursor),
@@ -130,7 +133,7 @@ void screen_close(struct screen *screen)
 
 /* Starts receiving the stream of PipeWire node `node`, asking for at most `fps` pictures a second.
    NULL if PipeWire is not available or refuses. */
-struct screen *screen_open(uint32_t node, int fps, int width, int height)
+struct screen *screen_open(uint32_t node, int fps, int width, int height, int allow_dmabuf)
 {
     pthread_once(&once, load);
     if (!loaded)
@@ -138,6 +141,7 @@ struct screen *screen_open(uint32_t node, int fps, int width, int height)
     struct screen *screen = calloc(1, sizeof *screen);
     if (!screen)
         return NULL;
+    screen->allow_dmabuf = allow_dmabuf;
     if (!(screen->loop = pw.pw_main_loop_new(NULL))
         || !(screen->context = pw.pw_context_new(pw.pw_main_loop_get_loop(screen->loop), NULL, 0))
         || !(screen->core = pw.pw_context_connect(screen->context, NULL, 0))
@@ -176,7 +180,11 @@ struct screen *screen_open(uint32_t node, int fps, int width, int height)
 static int holds_picture(const struct screen *screen, const struct pw_buffer *buffer)
 {
     const struct spa_data *data = &buffer->buffer->datas[0];
-    if (!data->data || !data->chunk->size || data->chunk->stride < (int)screen->format.size.width * 4)
+    if (!data->chunk->size || data->chunk->stride < (int)screen->format.size.width * 4)
+        return 0;
+    if (data->type == SPA_DATA_DmaBuf)
+        return screen->allow_dmabuf && data->fd >= 0;
+    if (!data->data)
         return 0;
     return data->chunk->offset + (uint64_t)data->chunk->stride * screen->format.size.height <= data->maxsize;
 }
@@ -278,9 +286,29 @@ int screen_next(struct screen *screen, int timeout_ms, const uint8_t **pixels, i
     if (!screen->held)
         return 0;
     struct spa_data *data = &screen->held->buffer->datas[0];
-    *pixels = SPA_PTROFF(data->data, data->chunk->offset, const uint8_t);
+    if (data->type == SPA_DATA_DmaBuf)
+        *pixels = NULL;
+    else
+        *pixels = SPA_PTROFF(data->data, data->chunk->offset, const uint8_t);
     *stride = data->chunk->stride;
     *width = screen->format.size.width;
     *height = screen->format.size.height;
+    return 1;
+}
+
+/* Describes the held frame when it arrived as a DMA-BUF; returns 0 for plain memory. */
+int screen_dmabuf(struct screen *screen, int *fd, uint32_t *format, uint32_t *offset, uint32_t *pitch, uint64_t *modifier)
+{
+    if (!screen->held)
+        return 0;
+    struct spa_data *data = &screen->held->buffer->datas[0];
+    if (data->type != SPA_DATA_DmaBuf || data->fd < 0)
+        return 0;
+    *fd = (int)data->fd;
+    /* Little-endian memory BGRx -> DRM_FORMAT_XRGB8888, BGRA -> DRM_FORMAT_ARGB8888. */
+    *format = screen->format.format == SPA_VIDEO_FORMAT_BGRA ? 0x34325241u : 0x34325258u;
+    *offset = data->chunk->offset;
+    *pitch = (uint32_t)data->chunk->stride;
+    *modifier = screen->format.modifier;
     return 1;
 }

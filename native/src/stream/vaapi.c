@@ -26,7 +26,6 @@
 /* The render nodes looked at for a GPU that encodes: /dev/dri/renderD128 and the ones after it. */
 #define RENDER_FIRST 128
 #define RENDER_NODES 8
-static VAEntrypoint entrypoint = VAEntrypointEncSlice;
 /* Balanced motion estimation spends fewer bits on moving windows.
    Keep the fast path above the tested 60 Hz 1920x1280 budget (4K, 120 fps, stacked 4:4:4). */
 #define BALANCED_PIXELS_PER_SECOND (1920LL * 1280 * 60)
@@ -94,9 +93,14 @@ static int encodes_at(VADisplay candidate, const struct vaapi_codec *codec, VAEn
         && wanted[2].value != VA_ATTRIB_NOT_SUPPORTED && (wanted[2].value & packed) == packed;
 }
 
-static int encodes(VADisplay candidate, const struct vaapi_codec *codec)
+/* Prefer Low-Power VDENC (Intel Gen12+/Arc/Core Ultra) per codec when supported, fallback to EncSlice. */
+static VAEntrypoint pick_entrypoint(VADisplay candidate, const struct vaapi_codec *codec)
 {
-    return encodes_at(candidate, codec, entrypoint);
+    if (encodes_at(candidate, codec, VAEntrypointEncSliceLP))
+        return VAEntrypointEncSliceLP;
+    if (encodes_at(candidate, codec, VAEntrypointEncSlice))
+        return VAEntrypointEncSlice;
+    return 0;
 }
 
 /* Finds the first GPU that encodes H.264, which every one that encodes at all does. */
@@ -124,15 +128,7 @@ static void load(void)
             va.vaSetInfoCallback(candidate, quiet, NULL);
         }
         if (candidate && va.vaInitialize(candidate, &major, &minor) == VA_STATUS_SUCCESS) {
-            /* Prefer Low-Power VDENC (Intel Gen12+/Arc/Core Ultra) when supported, fallback to EncSlice. */
-            if (encodes_at(candidate, &vaapi_h264, VAEntrypointEncSliceLP)) {
-                entrypoint = VAEntrypointEncSliceLP;
-                display = candidate;
-                loaded = 1;
-                return;
-            }
-            if (encodes_at(candidate, &vaapi_h264, VAEntrypointEncSlice)) {
-                entrypoint = VAEntrypointEncSlice;
+            if (pick_entrypoint(candidate, &vaapi_h264) != 0) {
                 display = candidate; /* kept open with its file for the process's lifetime */
                 loaded = 1;
                 return;
@@ -454,7 +450,7 @@ unsigned vaapi_attribute(const struct vaapi *encoder, VAConfigAttribType type)
 {
     VAConfigAttrib attribute = { .type = type };
     pthread_mutex_lock(&calls);
-    int told = va.vaGetConfigAttributes(display, encoder->codec->profile, entrypoint, &attribute, 1) == VA_STATUS_SUCCESS;
+    int told = va.vaGetConfigAttributes(display, encoder->codec->profile, encoder->entrypoint, &attribute, 1) == VA_STATUS_SUCCESS;
     pthread_mutex_unlock(&calls);
     return told ? attribute.value : VA_ATTRIB_NOT_SUPPORTED;
 }
@@ -476,6 +472,52 @@ static void take_alignment(struct vaapi *encoder)
     free(attributes);
 }
 
+/* Ensures the video processor config and context exist (caller holds `calls` mutex). */
+static int ensure_processor(struct vaapi *encoder)
+{
+    if (encoder->processor != VA_INVALID_ID)
+        return 1;
+    return (encoder->processor_config != VA_INVALID_ID
+            || va.vaCreateConfig(display, VAProfileNone, VAEntrypointVideoProc, NULL, 0, &encoder->processor_config) == VA_STATUS_SUCCESS)
+        && va.vaCreateContext(display, encoder->processor_config, encoder->width, encoder->height, VA_PROGRESSIVE, NULL, 0, &encoder->processor) == VA_STATUS_SUCCESS;
+}
+
+/* Converts an RGB32 surface into encoder->surfaces[INPUT] (BT.709 full-range, HQ scaling if resized).
+   Caller holds `calls` mutex. */
+static int blit_to_input(struct vaapi *encoder, VASurfaceID src, int src_w, int src_h)
+{
+    VARectangle picture = { 0, 0, (uint16_t)encoder->width, (uint16_t)encoder->height };
+    VAProcPipelineParameterBuffer pipeline = {
+        .surface = src,
+        .surface_color_standard = VAProcColorStandardExplicit,
+        .output_region = &picture,
+        .output_color_standard = VAProcColorStandardExplicit,
+        .input_color_properties = {
+            .color_range = VA_SOURCE_RANGE_FULL,
+            .colour_primaries = BT709,
+            .transfer_characteristics = SRGB_TRANSFER,
+            .matrix_coefficients = 0,
+        },
+        .output_color_properties = {
+            .color_range = VA_SOURCE_RANGE_FULL,
+            .colour_primaries = BT709,
+            .transfer_characteristics = SRGB_TRANSFER,
+            .matrix_coefficients = BT709,
+        },
+        .filter_flags = src_w != encoder->width || src_h != encoder->height
+            ? VA_FILTER_SCALING_HQ : VA_FILTER_SCALING_DEFAULT,
+    };
+    VABufferID buffer;
+    if (src == VA_INVALID_SURFACE
+        || va.vaCreateBuffer(display, encoder->processor, VAProcPipelineParameterBufferType, sizeof pipeline, 1, &pipeline, &buffer) != VA_STATUS_SUCCESS)
+        return -1;
+    int done = va.vaBeginPicture(display, encoder->processor, encoder->surfaces[INPUT]) == VA_STATUS_SUCCESS;
+    done = done && va.vaRenderPicture(display, encoder->processor, &buffer, 1) == VA_STATUS_SUCCESS;
+    done = va.vaEndPicture(display, encoder->processor) == VA_STATUS_SUCCESS && done;
+    va.vaDestroyBuffer(display, buffer);
+    return done ? 0 : -1;
+}
+
 /* Makes the screen's surface, BGRX at the screen's size, and the video processor, if there are none yet or the
    size changed, and hands the surface out as a DMA-BUF. */
 static int vaapi_gpu_buffer(struct encoder *base, int width, int height, struct gpu_buffer *buffer)
@@ -490,11 +532,7 @@ static int vaapi_gpu_buffer(struct encoder *base, int width, int height, struct 
     if (!va.vaExportSurfaceHandle)
         return -1;
     pthread_mutex_lock(&calls);
-    /* A configuration whose context could not be made is kept for the next try. */
-    int ready = encoder->processor != VA_INVALID_ID
-        || ((encoder->processor_config != VA_INVALID_ID
-             || va.vaCreateConfig(display, VAProfileNone, VAEntrypointVideoProc, NULL, 0, &encoder->processor_config) == VA_STATUS_SUCCESS)
-            && va.vaCreateContext(display, encoder->processor_config, encoder->width, encoder->height, VA_PROGRESSIVE, NULL, 0, &encoder->processor) == VA_STATUS_SUCCESS);
+    int ready = ensure_processor(encoder);
     if (ready && encoder->screen != VA_INVALID_SURFACE && (encoder->screen_width != width || encoder->screen_height != height)) {
         va.vaDestroySurfaces(display, &encoder->screen, 1);
         encoder->screen = VA_INVALID_SURFACE;
@@ -530,39 +568,63 @@ static int vaapi_gpu_buffer(struct encoder *base, int width, int height, struct 
 static int vaapi_take_gpu_picture(struct encoder *base)
 {
     struct vaapi *encoder = (struct vaapi *)base;
-    VARectangle picture = { 0, 0, (uint16_t)encoder->width, (uint16_t)encoder->height };
-    VAProcPipelineParameterBuffer pipeline = {
-        .surface = encoder->screen,
-        .surface_color_standard = VAProcColorStandardExplicit,
-        .output_region = &picture,
-        .output_color_standard = VAProcColorStandardExplicit,
-        .input_color_properties = {
-            .color_range = VA_SOURCE_RANGE_FULL,
-            .colour_primaries = BT709,
-            .transfer_characteristics = SRGB_TRANSFER,
-            .matrix_coefficients = 0,
-        },
-        .output_color_properties = {
-            .color_range = VA_SOURCE_RANGE_FULL,
-            .colour_primaries = BT709,
-            .transfer_characteristics = SRGB_TRANSFER,
-            .matrix_coefficients = BT709,
-        },
-        .filter_flags = encoder->screen_width != encoder->width || encoder->screen_height != encoder->height
-            ? VA_FILTER_SCALING_HQ : VA_FILTER_SCALING_DEFAULT,
-    };
-    VABufferID buffer;
     pthread_mutex_lock(&calls);
-    int done = encoder->screen != VA_INVALID_SURFACE
-        && va.vaCreateBuffer(display, encoder->processor, VAProcPipelineParameterBufferType, sizeof pipeline, 1, &pipeline, &buffer) == VA_STATUS_SUCCESS;
-    if (done) {
-        done = va.vaBeginPicture(display, encoder->processor, encoder->surfaces[INPUT]) == VA_STATUS_SUCCESS;
-        done = done && va.vaRenderPicture(display, encoder->processor, &buffer, 1) == VA_STATUS_SUCCESS;
-        done = va.vaEndPicture(display, encoder->processor) == VA_STATUS_SUCCESS && done;
-        va.vaDestroyBuffer(display, buffer);
+    int done = blit_to_input(encoder, encoder->screen, encoder->screen_width, encoder->screen_height);
+    pthread_mutex_unlock(&calls);
+    return done;
+}
+
+/* Imports an external DMA-BUF (e.g. from PipeWire) as a temporary VA surface and blits it into INPUT.
+   Does not take ownership of or close `gb->fd`. */
+static int vaapi_import_gpu_picture(struct encoder *base, const struct gpu_picture *pic)
+{
+    struct vaapi *encoder = (struct vaapi *)base;
+    if (!pic || !pic->handle || pic->stacked)
+        return -1;
+    const struct gpu_buffer *gb = (const struct gpu_buffer *)pic->handle;
+    if (gb->fd < 0 || pic->width <= 0 || pic->height <= 0)
+        return -1;
+    VADRMPRIMESurfaceDescriptor desc = {
+        .fourcc = gb->format,
+        .width = (uint32_t)pic->width,
+        .height = (uint32_t)pic->height,
+        .num_objects = 1,
+        .objects = { {
+            .fd = gb->fd,
+            .size = (uint32_t)(gb->offset + (uint64_t)gb->pitch * (uint32_t)pic->height),
+            .drm_format_modifier = gb->modifier,
+        } },
+        .num_layers = 1,
+        .layers = { {
+            .drm_format = gb->format,
+            .num_planes = 1,
+            .object_index = { 0 },
+            .offset = { gb->offset },
+            .pitch = { gb->pitch },
+        } },
+    };
+    VASurfaceAttrib attribs[2] = {
+        {
+            .type = VASurfaceAttribMemoryType,
+            .flags = VA_SURFACE_ATTRIB_SETTABLE,
+            .value = { .type = VAGenericValueTypeInteger, .value.i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 },
+        },
+        {
+            .type = VASurfaceAttribExternalBufferDescriptor,
+            .flags = VA_SURFACE_ATTRIB_SETTABLE,
+            .value = { .type = VAGenericValueTypePointer, .value.p = &desc },
+        },
+    };
+    VASurfaceID src = VA_INVALID_SURFACE;
+    int done = -1;
+    pthread_mutex_lock(&calls);
+    if (ensure_processor(encoder)
+        && va.vaCreateSurfaces(display, VA_RT_FORMAT_RGB32, (unsigned)pic->width, (unsigned)pic->height, &src, 1, attribs, 2) == VA_STATUS_SUCCESS) {
+        done = blit_to_input(encoder, src, pic->width, pic->height);
+        va.vaDestroySurfaces(display, &src, 1);
     }
     pthread_mutex_unlock(&calls);
-    return done ? 0 : -1;
+    return done;
 }
 
 static void vaapi_close(struct encoder *base)
@@ -595,9 +657,9 @@ struct encoder *vaapi_open(const struct encoder_setup *setup, int codec)
     if (!loaded || setup->width * setup->height > kind->most_samples)
         return NULL;
     pthread_mutex_lock(&calls);
-    int able = encodes(display, kind);
+    VAEntrypoint ep = pick_entrypoint(display, kind);
     pthread_mutex_unlock(&calls);
-    if (!able)
+    if (!ep)
         return NULL;
     struct vaapi *encoder = calloc(1, sizeof *encoder);
     if (!encoder)
@@ -606,6 +668,7 @@ struct encoder *vaapi_open(const struct encoder_setup *setup, int codec)
     encoder->base.codec = kind->codec;
     encoder->base.fps = setup->fps; /* set again by stream/encode.rs; the parameter sets need it before */
     encoder->codec = kind;
+    encoder->entrypoint = ep;
     encoder->config = encoder->context = encoder->coded = VA_INVALID_ID;
     encoder->processor_config = encoder->processor = VA_INVALID_ID;
     encoder->screen = VA_INVALID_SURFACE;
@@ -631,7 +694,7 @@ struct encoder *vaapi_open(const struct encoder_setup *setup, int codec)
         { .type = VAConfigAttribEncPackedHeaders, .value = encoder->packed },
     };
     pthread_mutex_lock(&calls);
-    int configured = va.vaCreateConfig(display, kind->profile, entrypoint, attributes, 3, &encoder->config) == VA_STATUS_SUCCESS;
+    int configured = va.vaCreateConfig(display, kind->profile, encoder->entrypoint, attributes, 3, &encoder->config) == VA_STATUS_SUCCESS;
     if (configured)
         take_alignment(encoder);
     pthread_mutex_unlock(&calls);
@@ -659,5 +722,5 @@ failed:
 }
 
 static const struct encoder_ops vaapi_ops = {
-    "vaapi", vaapi_headers, vaapi_encode, vaapi_set_rate, vaapi_close, vaapi_gpu_buffer, vaapi_take_gpu_picture, NULL,
+    "vaapi", vaapi_headers, vaapi_encode, vaapi_set_rate, vaapi_close, vaapi_gpu_buffer, vaapi_take_gpu_picture, vaapi_import_gpu_picture,
 };

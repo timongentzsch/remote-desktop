@@ -11,24 +11,26 @@ use super::record;
 
 /// `struct encoder` in encoder.h, which each encoder's own struct begins with.
 #[repr(C)]
-struct Raw {
-    ops: *const Ops,
-    fps: c_int,
-    codec: c_int,
+pub(super) struct Raw {
+    pub(super) ops: *const Ops,
+    pub(super) fps: c_int,
+    pub(super) codec: c_int,
 }
 
 /// `struct encoder_ops` in encoder.h.
 #[repr(C)]
-struct Ops {
-    name: *const c_char,
-    headers: unsafe extern "C" fn(*mut Raw, *mut *mut u8, *mut c_int) -> c_int,
-    encode: unsafe extern "C" fn(*mut Raw, *const Request, *mut *mut u8, *mut c_int, *mut c_int) -> c_int,
-    set_rate: unsafe extern "C" fn(*mut Raw, c_int, c_int, c_int) -> c_int,
-    close: unsafe extern "C" fn(*mut Raw),
-    gpu_buffer: Option<unsafe extern "C" fn(*mut Raw, c_int, c_int, *mut GpuBuffer) -> c_int>,
-    take_gpu_picture: Option<unsafe extern "C" fn(*mut Raw) -> c_int>,
-    import_gpu_picture: Option<unsafe extern "C" fn(*mut Raw, *const GpuPicture) -> c_int>,
+pub(super) struct Ops {
+    pub(super) name: *const c_char,
+    pub(super) headers: unsafe extern "C" fn(*mut Raw, *mut *mut u8, *mut c_int) -> c_int,
+    pub(super) encode: unsafe extern "C" fn(*mut Raw, *const Request, *mut *mut u8, *mut c_int, *mut c_int) -> c_int,
+    pub(super) set_rate: unsafe extern "C" fn(*mut Raw, c_int, c_int, c_int) -> c_int,
+    pub(super) close: unsafe extern "C" fn(*mut Raw),
+    pub(super) gpu_buffer: Option<unsafe extern "C" fn(*mut Raw, c_int, c_int, *mut GpuBuffer) -> c_int>,
+    pub(super) take_gpu_picture: Option<unsafe extern "C" fn(*mut Raw) -> c_int>,
+    pub(super) import_gpu_picture: Option<unsafe extern "C" fn(*mut Raw, *const GpuPicture) -> c_int>,
 }
+
+unsafe impl Sync for Ops {}
 
 #[repr(C)]
 pub struct GpuPicture {
@@ -124,11 +126,11 @@ pub enum Want {
 
 /// A frame to encode, as `struct encode_request` in encoder.h.
 #[repr(C)]
-struct Request {
-    id: i64,
-    kind: c_int,
-    confirmed: i64,
-    planes: [*mut u8; 3],
+pub(super) struct Request {
+    pub(super) id: i64,
+    pub(super) kind: c_int,
+    pub(super) confirmed: i64,
+    pub(super) planes: [*mut u8; 3],
 }
 
 /// What the stream is encoded as, as nal.h numbers it.
@@ -228,6 +230,10 @@ fn gpu_open(setup: &mut Setup) -> *mut Raw {
         }
         if raw.is_null() {
             raw = unsafe { nvenc_open(setup) };
+        }
+        #[cfg(target_os = "windows")]
+        if raw.is_null() {
+            raw = super::mft::open(setup);
         }
         #[cfg(target_os = "linux")]
         if raw.is_null() {

@@ -10,9 +10,13 @@ mod adapt;
 mod convert;
 mod encode;
 mod flv;
+#[cfg(target_os = "windows")]
+mod mft;
 mod record;
 pub mod snapshot;
 
+#[cfg(target_os = "linux")]
+pub use encode::GpuBuffer;
 pub use encode::{PROBE, probe};
 pub use flv::resume;
 
@@ -307,8 +311,13 @@ impl Stream {
         Some((buffer, self.opened))
     }
 
-    /// Zero-copy import path for capture-owned GPU frames (macOS CVPixelBufferRef, Windows ID3D11Texture2D*).
-    #[cfg(target_os = "macos")]
+    /// Whether the current encoder accepts external GPU frames without stacked colour.
+    #[cfg(not(target_os = "macos"))]
+    pub fn can_import_gpu(&self) -> bool {
+        self.shared.snapshot.is_none() && !self.stacked && self.encoder.as_ref().is_some_and(Encoder::can_import_gpu)
+    }
+
+    /// Zero-copy import path for capture-owned GPU frames (macOS CVPixelBufferRef, Linux gpu_buffer*, Windows ID3D11Texture2D*).
     pub fn gpu_import_picture(
         &mut self,
         handle: *mut std::ffi::c_void,

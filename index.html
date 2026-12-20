@@ -468,16 +468,18 @@ const send = (...message) => canSend() && socket.send(JSON.stringify(message));
 
 // ---- Video ----
 
-const context = canvas.getContext('2d', { alpha: false, desynchronized: true, colorSpace: 'srgb' });  // skip compositor queueing where supported
+let context = null;  // lazily acquired as 2D fallback only if WebGL2 direct rendering is unavailable
 
 // What this browser decodes besides plain H.264, asked of it as the stream's own codec string: HEVC, which the
 // host sends where its GPU encodes it. A decoder that fails on it after all rules it out for the connections
 // that follow. Full colour detail comes in plain 4:2:0 too, stacked (see `unpacker`); a browser without WebGL 2
 // asks for it REDUCED.
 const HEVC_PROBE = 'hvc1.1.6.L150.B0';
+const HEVC_REXT_PROBE = 'hvc1.4.10.L150.B0';
 const REDUCED = '420';  // the colour detail every decoder takes, as the setting names it
 // A browser without WebCodecs throws here, in the promise, and still reaches the login.
 let decodesHevc = (async () => (await VideoDecoder.isConfigSupported({ codec: HEVC_PROBE, optimizeForLatency: true })).supported === true)().catch(() => false);
+let decodesHevc444 = (async () => (await VideoDecoder.isConfigSupported({ codec: HEVC_REXT_PROBE, optimizeForLatency: true })).supported === true)().catch(() => false);
 
 // The codec string of an HEVC stream, from its hvcC record (stream/record.rs): the profile, the compatibility
 // flags in reverse bit order, the tier and level, and the constraint flags without the zero bytes at their end.
@@ -596,15 +598,183 @@ const unpacker = (() => {
 
 // Decodes the stream and draws it. `failed` is called if the decoder gives up, saying whether on HEVC.
 const DECODE_BACKLOG = 8, DECODE_LIMIT = 150, JITTER_SAMPLES = 8;
+const MAX_DECODE_ERRORS = 3;
+// Direct WebGL2 renderer on the visible <canvas> with 5-tap AMD FidelityFX CAS sharpening for 4:2:0/upscaled text
+// and zero-copy stacked 4:4:4 reconstruction (no intermediate OffscreenCanvas -> 2D drawImage copy).
+function createDirectGL(target) {
+  if (!target?.getContext) return null;
+  const gl = target.getContext('webgl2', {
+    alpha: false, antialias: false, depth: false, stencil: false,
+    desynchronized: true, preserveDrawingBuffer: false, powerPreference: 'high-performance',
+  });
+  if (!gl) return null;
+  if ('drawingBufferColorSpace' in gl) gl.drawingBufferColorSpace = 'srgb';
+  const compile = (type, src) => {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    return gl.getShaderParameter(s, gl.COMPILE_STATUS) ? s : (gl.deleteShader(s), null);
+  };
+  const link = (fsSrc) => {
+    const vs = compile(gl.VERTEX_SHADER, `#version 300 es
+      out vec2 vUv;
+      void main() {
+        vec2 p = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0;
+        vUv = vec2((p.x + 1.0) * 0.5, 1.0 - (p.y + 1.0) * 0.5);
+        gl_Position = vec4(p, 0.0, 1.0);
+      }`);
+    const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) return null;
+    const p = gl.createProgram();
+    gl.attachShader(p, vs); gl.attachShader(p, fs); gl.linkProgram(p);
+    gl.deleteShader(vs); gl.deleteShader(fs);
+    return gl.getProgramParameter(p, gl.LINK_STATUS) ? p : (gl.deleteProgram(p), null);
+  };
+  // 5-tap AMD FidelityFX CAS (Contrast Adaptive Sharpening) directly on the uploaded VideoFrame texture.
+  const casProg = link(`#version 300 es
+    precision mediump float;
+    uniform sampler2D tex;
+    uniform vec2 texel;
+    uniform float sharpness;
+    in vec2 vUv;
+    out vec4 colour;
+    void main() {
+      vec3 e = texture(tex, vUv).rgb;
+      if (sharpness <= 0.001) { colour = vec4(e, 1.0); return; }
+      vec3 b = texture(tex, vUv + vec2(0.0, -texel.y)).rgb;
+      vec3 d = texture(tex, vUv + vec2(-texel.x, 0.0)).rgb;
+      vec3 f = texture(tex, vUv + vec2(texel.x, 0.0)).rgb;
+      vec3 h = texture(tex, vUv + vec2(0.0, texel.y)).rgb;
+      vec3 mn = min(min(min(b, d), min(f, h)), e);
+      vec3 mx = max(max(max(b, d), max(f, h)), e);
+      vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0);
+      amp = sqrt(amp);
+      float peak = -1.0 / mix(8.0, 5.0, sharpness);
+      vec3 w = amp * peak;
+      vec3 res = clamp((b * w + d * w + f * w + h * w + e) / (1.0 + 4.0 * w), 0.0, 1.0);
+      colour = vec4(res, 1.0);
+    }`);
+  const stkProg = link(`#version 300 es
+    precision highp float;
+    uniform sampler2D luma, chroma, redChroma;
+    uniform bool planar;
+    uniform vec2 lumaRange, chromaRange;
+    uniform ivec2 size;
+    out vec4 colour;
+    void main() {
+      ivec2 at = ivec2(gl_FragCoord.x, float(size.y) - gl_FragCoord.y), block = at >> 1, half_size = size >> 1;
+      float y = texelFetch(luma, at, 0).r * lumaRange.x + lumaRange.y;
+      vec2 uv;
+      if ((at.x & 1) == (at.y & 1)) {
+        ivec2 pos = ivec2(block.x, block.y + (at.x & 1) * half_size.y);
+        uv = texelFetch(chroma, pos, 0).rg;
+        if (planar) uv.y = texelFetch(redChroma, pos, 0).r;
+        uv = uv * chromaRange.x + chromaRange.y;
+      } else {
+        int column = block.x + (at.y & 1) * half_size.x;
+        uv = vec2(texelFetch(luma, ivec2(column, size.y + block.y), 0).r,
+                  texelFetch(luma, ivec2(column, size.y + half_size.y + block.y), 0).r);
+        uv = uv * lumaRange.x + (lumaRange.y - 128.0 / 255.0);
+      }
+      colour = vec4(y + 1.5748 * uv.y, y - 0.187324 * uv.x - 0.468124 * uv.y, y + 1.8556 * uv.x, 1.0);
+    }`);
+  if (!casProg || !stkProg) return null;
+  const frameTex = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, frameTex);
+  for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.LINEAR);
+  for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, p, gl.CLAMP_TO_EDGE);
+  const casTexel = gl.getUniformLocation(casProg, 'texel');
+  const casSharp = gl.getUniformLocation(casProg, 'sharpness');
+  gl.useProgram(casProg);
+  gl.uniform1i(gl.getUniformLocation(casProg, 'tex'), 0);
+  gl.useProgram(stkProg);
+  const stkPlanar = gl.getUniformLocation(stkProg, 'planar');
+  const stkLumaR = gl.getUniformLocation(stkProg, 'lumaRange');
+  const stkChromaR = gl.getUniformLocation(stkProg, 'chromaRange');
+  const stkSize = gl.getUniformLocation(stkProg, 'size');
+  const stkTex = ['luma', 'chroma', 'redChroma'].map((name, unit) => {
+    const t = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.NEAREST);
+    gl.uniform1i(gl.getUniformLocation(stkProg, name), unit);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, null);
+    return t;
+  });
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  let planes = new Uint8Array(0), planeCount = 0, lastRow = -1, lastLim = -1, lastW = 0, lastH = 0;
+  return {
+    drawFrame(frame, w, h, sharp) {
+      if (target.width !== w || target.height !== h) {
+        target.width = w; target.height = h;
+        place();
+      }
+      gl.viewport(0, 0, w, h);
+      gl.useProgram(casProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, frameTex);
+      // Always texImage2D (never texSubImage2D) for zero-copy VideoFrame upload.
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+      gl.uniform2f(casTexel, 1 / w, 1 / h);
+      gl.uniform1f(casSharp, sharp);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    },
+    async drawStacked(frame, onSize) {
+      const started = performance.now(), [w, h] = [frame.displayWidth, frame.displayHeight / 2];
+      const limited = frame.colorSpace?.fullRange === false ? 1 : 0;
+      const size = frame.allocationSize();
+      if (planes.length < size) planes = new Uint8Array(size);
+      const layout = await frame.copyTo(planes).finally(() => frame.close());
+      const resize = target.width !== w || target.height !== h || lastW !== w || lastH !== h || planeCount !== layout.length;
+      if (resize) {
+        planeCount = layout.length; lastW = w; lastH = h;
+        onSize(w, h);
+        gl.viewport(0, 0, w, h);
+        gl.useProgram(stkProg);
+        gl.uniform2i(stkSize, w, h);
+        gl.uniform1i(stkPlanar, planeCount === 3 ? 1 : 0);
+      } else {
+        gl.viewport(0, 0, w, h);
+        gl.useProgram(stkProg);
+      }
+      if (limited !== lastLim) {
+        lastLim = limited;
+        gl.uniform2f(stkLumaR, limited ? 255 / 219 : 1, limited ? -16 / 219 : 0);
+        gl.uniform2f(stkChromaR, limited ? 255 / 224 : 1, limited ? -128 / 224 : -128 / 255);
+      }
+      for (let unit = 0; unit < layout.length; unit++) {
+        const { offset, stride } = layout[unit], pair = unit === 1 && layout.length === 2;
+        const tw = unit ? w / 2 : w, th = unit ? h : 2 * h, fmt = pair ? gl.RG : gl.RED;
+        const packed = pair ? tw * 2 : tw;
+        const rowLength = stride === packed ? 0 : (pair ? stride / 2 : stride);
+        gl.activeTexture(gl.TEXTURE0 + unit);
+        gl.bindTexture(gl.TEXTURE_2D, stkTex[unit]);
+        if (rowLength !== lastRow) gl.pixelStorei(gl.UNPACK_ROW_LENGTH, lastRow = rowLength);
+        if (resize) gl.texImage2D(gl.TEXTURE_2D, 0, pair ? gl.RG8 : gl.R8, tw, th, 0, fmt, gl.UNSIGNED_BYTE, planes, offset);
+        else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, tw, th, fmt, gl.UNSIGNED_BYTE, planes, offset);
+      }
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      return performance.now() - started;
+    },
+  };
+}
 function videoPlayer(failed) {
-  let frames = 0, decoded = 0, decodeTime = 0, codec = AVC, stacked = false;
+  let frames = 0, decoded = 0, decodeTime = 0, codec = AVC, stacked = false, decodeErrors = 0;
   const submitted = [];  // when each frame still inside the decoder was handed to it
-  const draw = (move, picture, width, height) => {
+  const directGL = (typeof context === 'undefined' || !context) ? createDirectGL(canvas) : null;
+  if (!directGL && (typeof context === 'undefined' || !context) && canvas?.getContext) {
+    context = canvas.getContext('2d', { alpha: false, desynchronized: true, colorSpace: 'srgb' });
+  }
+  const resizeCanvas = (width, height) => {
     if (canvas.width !== width || canvas.height !== height) {
       canvas.width = width;
       canvas.height = height;
       place();  // where it is shown and its pointer's size follow the picture's
     }
+  };
+  const draw = (move, picture, width, height) => {
+    resizeCanvas(width, height);
     context.drawImage(picture, 0, 0);
     if (drag.size) followDrag(move);
     frames++;
@@ -629,6 +799,7 @@ function videoPlayer(failed) {
   }
   const decoder = new VideoDecoder({
     async output(frame) {
+      decodeErrors = 0;
       const arrived = performance.now();
       const entry = submitted.shift();
       if (!entry) {
@@ -668,9 +839,23 @@ function videoPlayer(failed) {
           }
           const next = pending.shift(), current = generation;
           lastStamp = next.frame.timestamp;
-          if (stacked && unpacker) {
+          if (stacked && directGL) {
+            const cost = await directGL.drawStacked(next.frame, (w, h) => current === generation && resizeCanvas(w, h));
+            if (current === generation && decoded) {
+              decodeTime += cost;
+              if (drag.size) followDrag(next.move);
+              frames++;
+            }
+          } else if (stacked && unpacker) {
             const cost = await unpacker(next.frame, (...args) => current === generation && draw(next.move, ...args));
             if (current === generation && decoded) decodeTime += cost;
+          } else if (directGL) {
+            const upscaled = canvas.clientWidth * (typeof devicePixelRatio === 'number' ? devicePixelRatio : 1) > next.frame.displayWidth * 1.05;
+            directGL.drawFrame(next.frame, next.frame.displayWidth, next.frame.displayHeight, upscaled || !stacked ? 0.35 : 0);
+            if (drag.size) followDrag(next.move);
+            frames++;
+            next.frame.close();
+            if (active || pending.length) await new Promise(requestAnimationFrame);
           } else {
             draw(next.move, next.frame, next.frame.displayWidth, next.frame.displayHeight);
             next.frame.close();
@@ -681,7 +866,16 @@ function videoPlayer(failed) {
         presenting = false;
       }
     },
-    error: () => failed(codec === HEVC),
+    error: () => {
+      // Transient decode errors should reset and request a keyframe before disabling HEVC.
+      if (++decodeErrors < MAX_DECODE_ERRORS && decoder.state !== 'closed') {
+        discard();
+        try { decoder.reset(); } catch {}
+        send('refresh');
+        return;
+      }
+      failed(codec === HEVC);
+    },
   });
   return {
     // Takes the next piece of the stream, which the host sends whole: the header or tags (see the top of the
@@ -1002,26 +1196,28 @@ function datagramPath(port, fingerprint, token, take, failed) {
   })();
   // What goes to the host (quic.rs) begins with the token, which says who this is, and a byte for what follows;
   // `fill` writes the rest.
-  const write = (kind, first, second) => {
+  // Preallocate reusable buffers for zero-alloc UDP status and pointer moves.
+  const moveBuf = new Uint8Array(DATAGRAM_LENGTH), statusBuf = new Uint8Array(DATAGRAM_LENGTH);
+  moveBuf.set(identity);
+  statusBuf.set(identity);
+  const write = (buf, kind, first, second) => {
     if (!writer || closed) return;
-    const message = new Uint8Array(DATAGRAM_LENGTH);
-    message.set(identity);
-    message[TOKEN_LENGTH] = kind;
-    message[TOKEN_LENGTH + 1] = first >>> 24;
-    message[TOKEN_LENGTH + 2] = first >>> 16;
-    message[TOKEN_LENGTH + 3] = first >>> 8;
-    message[TOKEN_LENGTH + 4] = first;
-    message[TOKEN_LENGTH + 5] = second >>> 24;
-    message[TOKEN_LENGTH + 6] = second >>> 16;
-    message[TOKEN_LENGTH + 7] = second >>> 8;
-    message[TOKEN_LENGTH + 8] = second;
-    writer.write(message).catch(() => {});
+    buf[TOKEN_LENGTH] = kind;
+    buf[TOKEN_LENGTH + 1] = first >>> 24;
+    buf[TOKEN_LENGTH + 2] = first >>> 16;
+    buf[TOKEN_LENGTH + 3] = first >>> 8;
+    buf[TOKEN_LENGTH + 4] = first;
+    buf[TOKEN_LENGTH + 5] = second >>> 24;
+    buf[TOKEN_LENGTH + 6] = second >>> 16;
+    buf[TOKEN_LENGTH + 7] = second >>> 8;
+    buf[TOKEN_LENGTH + 8] = second;
+    writer.write(buf).catch(() => {});
   };
   return {
     // How the video fares: the last piece used and the first missing.
-    say: (used, missing) => write(STATUS_KIND, used, missing),
+    say: (used, missing) => write(statusBuf, STATUS_KIND, used, missing),
     // Where the pointer goes: the count of this move, then x and y.
-    move: (count, x, y) => write(moveKind, count, x << 16 | (y & 0xFFFF)),
+    move: (count, x, y) => write(moveBuf, moveKind, count, x << 16 | (y & 0xFFFF)),
     close() {
       closed = true;
       clearTimeout(timer);
@@ -1032,10 +1228,10 @@ function datagramPath(port, fingerprint, token, take, failed) {
 
 // ---- Sound ----
 
-// Sound arrives as 20 ms Opus packets, each in a message of its own. It is scheduled CUSHION seconds ahead to
-// ride out uneven arrival; packets that would play more than MAX_AHEAD seconds from now are dropped, so the sound
-// cannot fall behind the picture after a stall.
-const CUSHION = 0.07, MAX_AHEAD = 0.15, PACKET_MICROS = 20000;
+// Sound arrives as 10 ms Opus packets, each in a message of its own. It is played through an inline
+// AudioWorklet jitter ring buffer when available (~16 ms target), or scheduled CUSHION seconds ahead on
+// AudioBufferSourceNode as a fallback.
+const CUSHION = 0.07, MAX_AHEAD = 0.15, PACKET_MICROS = 10000;
 let speaker;
 
 // Decodes and plays sound packets; null when sound is switched off or the browser cannot decode it.
@@ -1050,17 +1246,80 @@ function soundPlayer() {
     addEventListener(act, () => speaker.resume(), { once: true, signal: session.signal });
   }
   // Closing the decoder cannot stop sources already scheduled on the shared context.
-  let output, packets = 0, playAt = 0;
+  let output, packets = 0, playAt = 0, workletNode = null, workletLoading = false;
   function silence() {
+    workletNode?.disconnect();
     output?.disconnect();
     output = null;
     playAt = 0;
+  }
+  if (speaker.audioWorklet && typeof AudioWorkletNode === 'function' && typeof Blob === 'function') {
+    workletLoading = true;
+    const code = `class Ring extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        this.cap = 4096; // ~85 ms at 48 kHz
+        this.target = 768; // ~16 ms playout buffer
+        this.l = new Float32Array(this.cap); this.r = new Float32Array(this.cap);
+        this.rd = 0; this.wr = 0; this.len = 0; this.primed = false;
+        this.port.onmessage = ({ data }) => {
+          const [pl, pr] = data, n = pl.length;
+          if (this.len + n > this.cap) {
+            const drop = this.len + n - this.target;
+            if (drop > 0 && drop <= this.len) { this.rd = (this.rd + drop) % this.cap; this.len -= drop; }
+          }
+          for (let i = 0; i < n; i++) {
+            const at = (this.wr + i) % this.cap;
+            this.l[at] = pl[i]; this.r[at] = pr ? pr[i] : pl[i];
+          }
+          this.wr = (this.wr + n) % this.cap;
+          this.len = Math.min(this.cap, this.len + n);
+          if (!this.primed && this.len >= this.target) this.primed = true;
+        };
+      }
+      process(_, outputs) {
+        const out = outputs[0], ol = out[0], or = out[1] || out[0];
+        if (!this.primed || this.len < ol.length) {
+          ol.fill(0); or.fill(0); this.primed = false; return true;
+        }
+        for (let i = 0; i < ol.length; i++) {
+          const at = (this.rd + i) % this.cap;
+          ol[i] = this.l[at]; or[i] = this.r[at];
+        }
+        this.rd = (this.rd + ol.length) % this.cap;
+        this.len -= ol.length;
+        return true;
+      }
+    } registerProcessor('rd-ring', Ring);`;
+    const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+    speaker.audioWorklet.addModule(url).then(() => {
+      URL.revokeObjectURL(url);
+      if (session.signal.aborted) return;
+      workletNode = new AudioWorkletNode(speaker, 'rd-ring', { outputChannelCount: [SOUND_CHANNELS] });
+      workletNode.connect(speaker.destination);
+      workletLoading = false;
+    }).catch(() => { URL.revokeObjectURL(url); workletLoading = false; });
   }
   speaker.addEventListener('statechange', () => {
     if (speaker.state !== 'running') silence();
   }, { signal: session.signal });
   const decoder = new AudioDecoder({
     output(data) {
+      if (workletNode && speaker.state === 'running') {
+        const n = data.numberOfFrames, pl = new Float32Array(n);
+        data.copyTo(pl, { planeIndex: 0, format: 'f32-planar' });
+        let pr = null;
+        const transfer = [pl.buffer];
+        if (data.numberOfChannels > 1) {
+          pr = new Float32Array(n);
+          data.copyTo(pr, { planeIndex: 1, format: 'f32-planar' });
+          transfer.push(pr.buffer);
+        }
+        data.close();
+        workletNode.port.postMessage([pl, pr], transfer);
+        return;
+      }
+      if (workletLoading) return data.close();
       const now = speaker.currentTime;
       if (speaker.state !== 'running' || playAt > now + MAX_AHEAD) return data.close();
       const buffer = speaker.createBuffer(data.numberOfChannels, data.numberOfFrames, data.sampleRate);
@@ -1604,6 +1863,140 @@ function resizeWindow() {
 }
 addEventListener('resize', resizeWindow);
 
+// Live viewport & pinch-zoom tracking: report effective target longest edge when it shifts >8%.
+let lastDisplaySent = 0, displayTimer = 0;
+function reportDisplay() {
+  if (!connected() || settings.size.value === 'host') return;
+  clearTimeout(displayTimer);
+  displayTimer = setTimeout(() => {
+    const base = Math.round(Math.max(innerWidth, innerHeight) * devicePixelRatio * (TOUCH ? zoom : 1));
+    const cap = TOUCH && PHONE_LIMITS[settings.size.value];
+    const next = Math.max(360, cap && zoom <= 1.05 ? Math.min(base, cap) : base);
+    if (!lastDisplaySent || Math.abs(next - lastDisplaySent) / lastDisplaySent > 0.08) {
+      lastDisplaySent = next;
+      send('display', next);
+    }
+  }, 250);
+}
+if (typeof ResizeObserver === 'function') new ResizeObserver(reportDisplay).observe(document.documentElement);
+visualViewport?.addEventListener('resize', reportDisplay);
+
+// Inline Blob Web Worker running WebTransport datagrams + Cauchy GF(256) FEC pieceJoiner off the main thread.
+function workerDatagramPath(port, fingerprint, token, onPiece, onAudio, onBytes, onFailed) {
+  if (typeof Worker !== 'function' || !window.WebTransport || typeof Blob !== 'function') return null;
+  try {
+    const src = `
+      const VIDEO = ${VIDEO}, SOUND = ${SOUND}, TAG_HEAD = ${TAG_HEAD}, DATA = ${DATA}, VIDEO_HEAD = ${VIDEO_HEAD};
+      const PAIRED = ${PAIRED}, EXTRA_ROW = ${EXTRA_ROW}, HEAD = ${HEAD}, NOTHING = ${NOTHING};
+      const DATAGRAM_BACKLOG = ${DATAGRAM_BACKLOG}, TOKEN_LENGTH = ${TOKEN_LENGTH}, STATUS_KIND = ${STATUS_KIND};
+      const DATAGRAM_LENGTH = ${DATAGRAM_LENGTH}, AGAIN = ${AGAIN};
+      const MIN_GRACE = ${MIN_GRACE}, MAX_GRACE = ${MAX_GRACE}, GRACE_DECAY = ${GRACE_DECAY}, MOST_OPEN = ${MOST_OPEN};
+      const FIELD_SIZE = ${FIELD_SIZE}, POLYNOMIAL = ${POLYNOMIAL};
+      const read16 = (b, i) => b[i] << 8 | b[i + 1];
+      const read24 = (b, i) => b[i] << 16 | b[i + 1] << 8 | b[i + 2];
+      const read32 = (b, i) => (b[i] << 24 | b[i + 1] << 16 | b[i + 2] << 8 | b[i + 3]) >>> 0;
+      const products = Array.from({ length: FIELD_SIZE }, (_, a) => {
+        const row = new Uint8Array(FIELD_SIZE);
+        for (let b = 1; b < FIELD_SIZE; b++) {
+          const twice = row[b >> 1] << 1;
+          row[b] = twice ^ (twice >= FIELD_SIZE ? POLYNOMIAL : 0) ^ (b & 1 ? a : 0);
+        }
+        return row;
+      });
+      const inverses = products.map(r => r.indexOf(1));
+      const factor = (s, i) => inverses[i ^ (FIELD_SIZE - 1 - s)];
+      ${add.toString()}
+      ${rebuild.toString()}
+      const begins = ${begins.toString()};
+      const after = ${after.toString()};
+      ${pieceJoiner.toString()}
+      let transport, writer, closed = false, timer = 0, identity, moveBuf, statusBuf;
+      const write = (buf, kind, first, second) => {
+        if (!writer || closed) return;
+        buf[TOKEN_LENGTH] = kind;
+        buf[TOKEN_LENGTH + 1] = first >>> 24; buf[TOKEN_LENGTH + 2] = first >>> 16;
+        buf[TOKEN_LENGTH + 3] = first >>> 8;  buf[TOKEN_LENGTH + 4] = first;
+        buf[TOKEN_LENGTH + 5] = second >>> 24; buf[TOKEN_LENGTH + 6] = second >>> 16;
+        buf[TOKEN_LENGTH + 7] = second >>> 8;  buf[TOKEN_LENGTH + 8] = second;
+        writer.write(buf).catch(() => {});
+      };
+      const joiner = pieceJoiner(bytes => {
+        const copy = bytes.slice();
+        postMessage({ t: 'v', b: copy.buffer }, [copy.buffer]);
+      }, () => {
+        const [u, m] = joiner.status();
+        write(statusBuf, STATUS_KIND, u, m);
+      });
+      onmessage = async ({ data }) => {
+        if (data.t === 'open') {
+          const bytes = hex => Uint8Array.from(hex.match(/../g), p => parseInt(p, 16));
+          identity = bytes(data.token);
+          moveBuf = new Uint8Array(DATAGRAM_LENGTH); moveBuf.set(identity);
+          statusBuf = new Uint8Array(DATAGRAM_LENGTH); statusBuf.set(identity);
+          try {
+            if (typeof WebTransport === 'undefined') throw Error();
+            transport = new WebTransport('https://' + data.host + ':' + data.port + '/', {
+              serverCertificateHashes: [{ algorithm: 'sha-256', value: bytes(data.fp) }],
+              congestionControl: 'low-latency',
+            });
+            const ready = await Promise.race([transport.ready.then(() => true), transport.closed.then(() => false)]);
+            if (closed || !ready) throw Error();
+            const d = transport.datagrams;
+            if ('incomingMaxBufferedDatagrams' in d) d.incomingMaxBufferedDatagrams = DATAGRAM_BACKLOG;
+            else d.incomingHighWaterMark = DATAGRAM_BACKLOG;
+            writer = (d.createWritable?.() ?? d.writable).getWriter();
+            for (const reader = d.readable.getReader(); ;) {
+              const { value, done } = await reader.read();
+              if (closed || done) break;
+              if (value[0] === SOUND) {
+                const copy = value.slice();
+                postMessage({ t: 'a', b: copy.buffer }, [copy.buffer]);
+              } else if (value[0] === VIDEO) {
+                postMessage({ t: 'b', n: value.length });
+                joiner.take(value);
+              }
+            }
+          } catch {}
+          writer = null;
+          if (!closed) {
+            try { transport?.close(); } catch {}
+            timer = setTimeout(() => postMessage({ t: 'f' }), AGAIN);
+          }
+        } else if (data.t === 's') {
+          const [u, m] = joiner.status();
+          write(statusBuf, STATUS_KIND, u, m);
+        } else if (data.t === 'm') {
+          write(moveBuf, data.k, data.c, data.p);
+        } else if (data.t === 'r') {
+          joiner.restart(data.n);
+        } else if (data.t === 'c') {
+          closed = true;
+          clearTimeout(timer);
+          joiner.close();
+          try { transport?.close(); } catch {}
+        }
+      };
+    `;
+    const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+    const worker = new Worker(url);
+    URL.revokeObjectURL(url);
+    worker.onmessage = ({ data }) => {
+      if (data.t === 'v') onPiece(new Uint8Array(data.b));
+      else if (data.t === 'a') onAudio(new Uint8Array(data.b));
+      else if (data.t === 'b') onBytes(data.n);
+      else if (data.t === 'f') onFailed();
+    };
+    worker.onerror = () => { worker.terminate(); onFailed(); };
+    worker.postMessage({ t: 'open', host: location.hostname, port, fp: fingerprint, token });
+    return {
+      say: () => worker.postMessage({ t: 's' }),
+      move: (count, x, y) => worker.postMessage({ t: 'm', k: moveKind, c: count, p: x << 16 | (y & 0xFFFF) }),
+      restart: number => worker.postMessage({ t: 'r', n: number }),
+      close: () => { worker.postMessage({ t: 'c' }); worker.terminate(); },
+    };
+  } catch { return null; }
+}
+
 const openSocket = () => new WebSocket('/ws');
 // Opens a session with the current settings, replacing any existing one.
 function connect(retrying = false) {
@@ -1741,15 +2134,22 @@ function connect(retrying = false) {
     // Where to reach the host's UDP side, and the token that says there which session this is.
     udp(port, fingerprint, token) {
       path?.close();
-      path = datagramPath(port, fingerprint, token, datagram => {
-        if (datagram[0] === SOUND) return hear(datagram);
-        if (datagram[0] !== VIDEO) return;  // padding is only there to show the host what the link carries
-        bytes += datagram.length;
-        joiner.take(datagram);
-      }, () => send('udp'));
+      path = workerDatagramPath(port, fingerprint, token,
+        piece => { byUdp = true; show(piece); },
+        hear,
+        n => { bytes += n; },
+        () => send('udp'));
+      if (!path) {
+        path = datagramPath(port, fingerprint, token, datagram => {
+          if (datagram[0] === SOUND) return hear(datagram);
+          if (datagram[0] !== VIDEO) return;  // padding is only there to show the host what the link carries
+          bytes += datagram.length;
+          joiner.take(datagram);
+        }, () => send('udp'));
+      }
     },
     // Video is back on the WebSocket ("tcp"); over UDP it would go on with piece `next`.
-    path(next) { [byUdp, awaited] = [false, true]; joiner.restart(next); },
+    path(next) { [byUdp, awaited] = [false, true]; joiner.restart(next); path?.restart?.(next); },
   };
   const carried = {
     [SOUND](data) { sound?.play(new Uint8Array(data, 1)); },
@@ -1766,10 +2166,10 @@ function connect(retrying = false) {
   };
   ws.binaryType = 'arraybuffer';
   ws.onopen = async () => {
-    const hevc = await decodesHevc;
+    const hevc = await decodesHevc, hevc444 = await decodesHevc444;
     if (socket !== ws || ws.readyState !== WebSocket.OPEN) return;
     const hello = {
-      password: login.password.value, window: windowSize(), hevc, touch: TOUCH,
+      password: login.password.value, window: windowSize(), hevc, hevc444, touch: TOUCH,
       ...Object.fromEntries(new FormData(settings)), ...videoSize(),
     };
     if (!unpacker) hello.chroma = REDUCED;
@@ -2054,6 +2454,7 @@ function fingerMove(event) {
     if (!touch.onPad) {
       zoom = clamp(zoom * spread, 1, MOST_ZOOM);
       place();
+      reportDisplay();
       touch.two = two;
       return;
     }

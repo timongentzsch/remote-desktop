@@ -26,8 +26,8 @@ const LAN_RTT: Duration = Duration::from_millis(15);
 const SHARE: f64 = 0.85;
 const USED: f64 = 0.70;
 const CARRIED: f64 = 0.90;
-const HEAVY_LOSS: f64 = 0.05;
-const SHALLOW_LOSS: f64 = 0.03;
+const HEAVY_LOSS: f64 = 0.10;
+const SHALLOW_LOSS: f64 = 0.25;
 
 const BASE_MEMORY: Duration = Duration::from_secs(15);
 const REBASE_AFTER: Duration = Duration::from_millis(2500);
@@ -473,7 +473,9 @@ impl Controller {
             && short_deliv.is_some_and(|(rate, dropped)| {
                 dropped > SHALLOW_LOSS * target && rate < USED * target && rate + dropped >= USED * target
             });
-        let heavy_loss = self.window.frames > 0 && r.lost.is_some_and(|l| l > HEAVY_LOSS);
+        let heavy_loss = self.window.frames > 0
+            && (lasted >= self.step_span(base) || q_delay > queue_warn)
+            && r.lost.is_some_and(|l| l > HEAVY_LOSS);
         let late = self.window.frames > 0 && q_delay > late_limit;
         let deficit = win_deliv.or(arrived).is_some_and(|rate| rate < demand * USED);
         let win_deficit = win_deliv.is_some_and(|rate| active && rate < written * SHARE && q_delay > queue_warn);
@@ -484,8 +486,8 @@ impl Controller {
             || win_deficit
             || (confirmed && queued && (deficit || q_delay > late_limit));
 
-        if overuse && (r.now >= self.drain_until || shedding || backed_up || r.lost.is_some_and(|l| l > 0.1)) {
-            self.enter_drain(r, arrived, written, backed_up, shedding);
+        if overuse && (r.now >= self.drain_until || shedding || backed_up) {
+            self.enter_drain(r, arrived, written, backed_up, shedding, q_delay > queue_warn);
         } else if self.state == State::Drain {
             if r.now >= self.drain_until && q_delay <= queue_warn {
                 self.state = State::Cruise;
@@ -526,11 +528,19 @@ impl Controller {
         }
     }
 
-    fn enter_drain(&mut self, r: &Reading, arrived: Option<f64>, written: f64, backed_up: bool, shedding: bool) {
+    fn enter_drain(
+        &mut self,
+        r: &Reading,
+        arrived: Option<f64>,
+        written: f64,
+        backed_up: bool,
+        shedding: bool,
+        queued_cut: bool,
+    ) {
         let was = self.kbps;
         let halved = (was / 2).max(LOWEST);
         let trust_delivery = arrived.is_some_and(|rate| {
-            rate >= LOWEST as f64 && (shedding || r.lost.is_some() || backed_up || rate < written * USED)
+            rate >= LOWEST as f64 && (shedding || backed_up || (queued_cut && rate < written * USED))
         });
         let (base_rate, floor) = if trust_delivery {
             (arrived.unwrap(), LOWEST)
@@ -563,7 +573,7 @@ impl Controller {
         arrived: Option<f64>,
     ) {
         let clean = q_delay <= queue_warn / 2 && self.trend.slope() <= TREND_OVERUSE / 2.0;
-        let loss_free = r.lost.is_none_or(|l| l < 0.01);
+        let loss_free = r.lost.is_none_or(|l| l < 0.04);
         let delivered_ok = arrived.is_some_and(|rate| rate >= self.kbps as f64 * CARRIED);
         if self.kbps >= r.ceiling || !clean || !loss_free {
             if self.state == State::Startup && !clean {
