@@ -346,7 +346,11 @@ impl Encoder {
         let scaled_kbps = (kbps as i64 * opened_fps / fps as i64) as c_int;
         let buffer = buffer_ms(self.gpu, buffer);
         let buffer_kbits = (kbps as i64 * buffer as i64 / super::MILLIS_PER_SECOND as i64) as c_int;
-        unsafe { (self.ops.set_rate)(self.raw, scaled_kbps, buffer_kbits, quality as c_int) == 0 }
+        let ok = unsafe { (self.ops.set_rate)(self.raw, scaled_kbps, buffer_kbits, quality as c_int) == 0 };
+        if ok {
+            unsafe { (*self.raw).fps = fps as c_int };
+        }
+        ok
     }
 
     /// The buffer on the GPU a screen of `width` x `height` can be copied into, where this encoder takes its

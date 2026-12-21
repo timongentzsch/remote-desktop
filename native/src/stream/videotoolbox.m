@@ -309,7 +309,7 @@ static int vt_encode_one(struct vt_encoder *enc, CVPixelBufferRef buf, int64_t i
     enc->out_sample = NULL;
     enc->out_status = noErr;
     enc->out_dropped = 0;
-    CMTime pts = CMTimeMake(enc->pts_seq++, 60);
+    CMTime pts = CMTimeMake(enc->pts_seq++, enc->base.fps > 0 ? enc->base.fps : 60);
     OSStatus st = VTCompressionSessionEncodeFrame(enc->session, buf, pts, kCMTimeInvalid, (__bridge CFDictionaryRef)props, NULL, NULL);
     if (st != noErr)
         return -1;

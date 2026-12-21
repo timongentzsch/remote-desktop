@@ -17,10 +17,11 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonRateControlMode,
-    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer,
-    IMFMediaType, IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE, MF_VERSION,
+    CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
+    CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncVideoForceKeyFrame,
+    CODECAPI_AVLowLatencyMode, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample,
+    IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE, MF_VERSION,
     MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFMediaType_Video, MFSTARTUP_LITE, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
     MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
@@ -65,6 +66,8 @@ struct MftRaw {
     out_provides_samples: bool,
     out_size: u32,
     quality: i32,
+    kbps: i32,
+    buffer_kbits: i32,
     d3d: Option<D3dPipeline>,
     d3d_disabled: bool,
     pending_gpu_buf: Option<IMFMediaBuffer>,
@@ -487,6 +490,8 @@ pub fn open(setup: &Setup) -> *mut Raw {
         out_provides_samples,
         out_size: out_info.cbSize,
         quality: setup.quality,
+        kbps: setup.kbps,
+        buffer_kbits: (setup.kbps * setup.buffer / 1000).max(1),
         d3d: None,
         d3d_disabled: false,
         pending_gpu_buf: None,
@@ -557,15 +562,29 @@ unsafe extern "C" fn mft_encode(
     unsafe {
         *data = state.unit.as_mut_ptr();
         *keyframe = c_int::from(is_key);
-        *flags = 0;
+        let frame_budget = (i64::from(state.kbps.max(200)) * 1000 / i64::from(state.fps.max(1))) as usize;
+        *flags = if len * 8 > frame_budget.saturating_mul(2) {
+            1 | 4 // FRAME_COARSE | FRAME_POOR
+        } else {
+            0
+        };
     }
     len as c_int
 }
 
-unsafe extern "C" fn mft_set_rate(raw: *mut Raw, kbps: c_int, _buffer_kbits: c_int, quality: c_int) -> c_int {
+unsafe extern "C" fn mft_set_rate(raw: *mut Raw, kbps: c_int, buffer_kbits: c_int, quality: c_int) -> c_int {
     let state = unsafe { &mut *raw.cast::<MftRaw>() };
     state.quality = quality;
-    set_codec_api_u32(&state.transform, &CODECAPI_AVEncCommonMeanBitRate, (kbps.max(200) as u32) * 1000);
+    state.kbps = kbps.max(200);
+    state.buffer_kbits = buffer_kbits.max(1);
+    let bps = (state.kbps as u32) * 1000;
+    set_codec_api_u32(&state.transform, &CODECAPI_AVEncCommonMeanBitRate, bps);
+    set_codec_api_u32(&state.transform, &CODECAPI_AVEncCommonMaxBitRate, bps.saturating_mul(3) / 2);
+    set_codec_api_u32(
+        &state.transform,
+        &CODECAPI_AVEncCommonBufferSize,
+        (state.buffer_kbits as u32).saturating_mul(1000) / 8,
+    );
     set_codec_api_u32(
         &state.transform,
         &CODECAPI_AVEncCommonQuality,

@@ -147,8 +147,12 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
         }
     };
     announce_udp();
-    let shared =
-        Arc::new(Shared { patience: login.patience.into(), screens: host.screens.clone(), ..Shared::default() });
+    let shared = Arc::new(Shared {
+        patience: login.patience.into(),
+        display_hz: login.display_hz.into(),
+        screens: host.screens.clone(),
+        ..Shared::default()
+    });
     let told = Arc::new(FromClient {
         ceiling: login.ceiling.into(),
         round_trip: 0.into(),
@@ -273,6 +277,18 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
     if let Some(link) = &link {
         let moved = moved.clone();
         link.on_move(Box::new(move |count, x, y| moved(count, x.into(), y.into())));
+        let (host_s, shared_s) = (host.clone(), shared.clone());
+        link.on_scroll(Box::new(move |h, v| {
+            mcp::take_over(&host_s);
+            host_s.input.scroll(h, v);
+            shared_s.wake_capture();
+        }));
+        let (host_r, shared_r) = (host.clone(), shared.clone());
+        link.on_rel(Box::new(move |dx, dy| {
+            mcp::take_over(&host_r);
+            host_r.input.move_rel(dx, dy);
+            shared_r.wake_capture();
+        }));
     }
     let (mut held, mut pasted) = (HashSet::new(), Incoming::default());
     let (mut upload, mut sending) = (Upload::default(), Sending::default());
@@ -311,7 +327,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
         }
         let Ok(Value::Array(parts)) = serde_json::from_slice(&message) else { continue };
         let number = |index: usize| parts.get(index).and_then(Value::as_i64).unwrap_or(0);
-        if matches!(parts.first().and_then(Value::as_str), Some("key" | "text" | "scroll")) {
+        if matches!(parts.first().and_then(Value::as_str), Some("key" | "text" | "scroll" | "rel")) {
             mcp::take_over(host);
         }
         match parts.first().and_then(Value::as_str) {
@@ -323,15 +339,26 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
                     held.remove(&code)
                 };
                 host.input.key(code, down);
+                shared.wake_capture();
                 if let Some(link) = &link
                     && typing::button(code)
                 {
                     link.button();
                 }
             }
-            Some("text") => host.input.text(parts.get(1).and_then(Value::as_str).unwrap_or("")),
+            Some("text") => {
+                host.input.text(parts.get(1).and_then(Value::as_str).unwrap_or(""));
+                shared.wake_capture();
+            }
             Some("move") => moved(number(3) as u32, number(1) as i32, number(2) as i32),
-            Some("scroll") => host.input.scroll(number(1) as i32, number(2) as i32),
+            Some("rel") => {
+                host.input.move_rel(number(1) as i32, number(2) as i32);
+                shared.wake_capture();
+            }
+            Some("scroll") => {
+                host.input.scroll(number(1) as i32, number(2) as i32);
+                shared.wake_capture();
+            }
             Some("bitrate") => {
                 told.ceiling.store(login::ceiling(parts.get(1).unwrap_or(&Value::Null)), Ordering::Relaxed)
             }
@@ -341,6 +368,9 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
             Some("display") => {
                 let longest = number(1).max(0) as u32;
                 shared.longest.store(longest, Ordering::Relaxed);
+                if let Some(hz) = parts.get(2).and_then(Value::as_i64) {
+                    shared.display_hz.store(hz.clamp(0, 480) as u32, Ordering::Relaxed);
+                }
             }
             // A resize can change the bounds of the whole desktop for every connected pointer.
             Some("window") => {

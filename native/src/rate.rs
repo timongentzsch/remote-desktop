@@ -302,7 +302,8 @@ impl Controller {
             }
             let slack = Priority::from_duration(patience).flight_slack() + self.jitter_allowance();
             let budget = (bytes_per_second(self.kbps) as f64 * (base + REPORT_INTERVAL + slack).as_secs_f64()) as u64;
-            under_way <= budget
+            let stalled = last_ack.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_millis(200));
+            under_way <= budget || (stalled && under_way <= budget.saturating_add(32 * 1024))
         }
     }
 
@@ -564,7 +565,8 @@ impl Controller {
         self.drain_until = r.now + drain;
         self.rest_until = self.rest_until.max(r.now + self.backoff);
         if !was_draining {
-            self.backoff = (self.backoff * 2).min(REST_LIMIT);
+            let cap = if r.lost.is_none_or(|l| l < 0.02) { Duration::from_secs(6) } else { REST_LIMIT };
+            self.backoff = (self.backoff * 2).min(cap);
         }
         self.surplus_until = r.now;
         self.window = Window::from_reading(r);

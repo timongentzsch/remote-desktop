@@ -57,7 +57,7 @@ static inline int cqp_choose_qp(const struct cqp_state *c, double share, int poo
         qp++;
         predicted /= CQP_QP_STEP;
     }
-    int fall = c->last_qp > poor_qp && c->allowance >= share ? 6 : CQP_MOST_FALL;
+    int fall = c->last_qp > poor_qp && c->allowance >= share ? 3 : CQP_MOST_FALL;
     return qp < c->last_qp - fall ? c->last_qp - fall : qp;
 }
 

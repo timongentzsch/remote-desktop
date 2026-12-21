@@ -112,7 +112,8 @@ void *capture_start(uint32_t display, size_t width, size_t height, int fps, int 
     configuration.width = width;
     configuration.height = height;
     configuration.pixelFormat = kCVPixelFormatType_32BGRA;
-    configuration.minimumFrameInterval = CMTimeMake(1, fps);
+    configuration.minimumFrameInterval = CMTimeMake(1, fps > 0 ? fps * 2 : 120);
+    configuration.queueDepth = 3;
     configuration.showsCursor = cursor;
     Capture *capture = [[Capture alloc] init];
     capture.config = configuration;
@@ -236,7 +237,8 @@ void capture_update_fps(void *handle, int fps)
     Capture *capture = (__bridge Capture *)handle;
     if (!capture.stream || !capture.config || fps <= 0)
         return;
-    capture.config.minimumFrameInterval = CMTimeMake(1, fps);
+    capture.config.minimumFrameInterval = CMTimeMake(1, fps * 2);
+    capture.config.queueDepth = 3;
     [capture.stream updateConfiguration:capture.config completionHandler:^(NSError *err) { (void)err; }];
 }
 

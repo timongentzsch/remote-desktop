@@ -13,7 +13,7 @@ use crate::screen::Window;
 /// How long after a wrong password no login is accepted, which limits guessing to this pace overall.
 const GUESS_INTERVAL: Duration = Duration::from_secs(1);
 /// The frame rates the panel offers; anything else means the first.
-const FRAME_RATES: [u32; 4] = [60, 120, 30, 15];
+const FRAME_RATES: [u32; 6] = [60, 120, 144, 90, 30, 15];
 /// The bitrate a client may ask for at most, in kbit/s.
 const CEILING_LIMIT: i64 = 100_000;
 /// The patience the panel's middle stands for, and the ends of its range, in milliseconds.
@@ -38,6 +38,7 @@ pub struct Login {
     /// the picture made coarser, in milliseconds.
     pub ceiling: u32,
     pub patience: u32,
+    pub display_hz: u32,
     pub sound: bool,
     /// Its window, when it asked for a screen of that size (see each platform's virtual_screen.rs).
     pub device: Option<Window>,
@@ -76,6 +77,7 @@ impl Login {
             settings,
             ceiling,
             patience: patience(&login["patience"]),
+            display_hz: number(&login["displayHz"]).map_or(0, |hz| hz.clamp(0, 480) as u32),
             sound: login["sound"] == SOUND_ON,
             device: (login["size"] == SIZE_CLIENT).then(|| window(&login["window"])).flatten(),
         }

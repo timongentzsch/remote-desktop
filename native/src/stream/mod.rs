@@ -37,7 +37,9 @@ const LONGEST_WAIT: Duration = Duration::from_millis(250);
 const REFINE_INTERVAL: Duration = Duration::from_millis((MILLIS_PER_SECOND / REFINE_FPS) as u64);
 
 /// Ignore small fluctuations in repair overhead, which otherwise reconfigure the encoder every frame.
-const RATE_GRANULARITY: u32 = 64;
+const RATE_GRANULARITY: u32 = 32;
+/// Cap still-picture refinement bursts below the full 200 ms ceiling to prevent QP breathing/queue spikes.
+const REFINE_BUFFER: u32 = 80;
 
 /// Tells when refining a still picture has stopped paying. An encoder goes on spending a little on a picture
 /// that does not change, and how much depends on its settings, the picture's size and the machine's cores, so
@@ -416,7 +418,7 @@ impl Stream {
         if self.repair_requested() {
             self.refine_anew();
             self.encode(Instant::now(), Frame::New);
-        } else if self.refinements_left > 0 && idle {
+        } else if self.refinements_left > 0 && idle && !self.shared.held_back.load(Ordering::Relaxed) {
             self.refinements_left -= 1;
             self.encode(Instant::now(), Frame::Refined);
         }
@@ -550,7 +552,7 @@ impl Stream {
                 let fps = self.adapt.motion_fps;
                 (fps, target_quality(encoder.moving_quality, priority), moving_buffer(patience_ms, fps))
             }
-            Frame::Refined => (REFINE_FPS, policy(priority).still_quality, LONGEST_BUFFER),
+            Frame::Refined => (REFINE_FPS, policy(priority).still_quality, REFINE_BUFFER.min(LONGEST_BUFFER)),
         };
         let retune =
             self.tuning != (fps, quality, buffer) || self.settings.kbps.abs_diff(wanted) > wanted / RATE_GRANULARITY;
@@ -563,7 +565,7 @@ impl Stream {
         let codec = encoder.codec;
         let Encoded { unit, keyframe, coarse, held_back, poor, recovered } = encoder.encode(id, want, confirmed)?;
         let size = unit.len();
-        let time = self.started.elapsed().as_millis() as u32;
+        let time = started.saturating_duration_since(self.started).as_millis() as u32;
         let tag = flv::tag(Packet::Frame { keyframe, movement: self.touch_move }, codec, time, unit);
         // A client that lost its place in the stream is told again how to decode, and begins anew with this frame,
         // unless the frame goes on from one it has.

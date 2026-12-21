@@ -108,7 +108,7 @@ static void describe_colours(NV_ENC_CONFIG_H264_VUI_PARAMETERS *vui)
 
 /* One key frame at the start, then every frame refers to the one before it, in one slice, with the parameter
    sets in the stream's configuration record instead of the stream. */
-static void configure_h264(NV_ENC_CONFIG *config)
+static void configure_h264(NV_ENC_CONFIG *config, int intra_refresh)
 {
     config->profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
     NV_ENC_CONFIG_H264 *h264 = &config->encodeCodecConfig.h264Config;
@@ -119,6 +119,11 @@ static void configure_h264(NV_ENC_CONFIG *config)
     h264->sliceModeData = 1;
     h264->maxNumRefFrames = 1;
     h264->numRefL0 = NV_ENC_NUM_REF_FRAMES_1;
+    if (intra_refresh) {
+        h264->enableIntraRefresh = 1;
+        h264->intraRefreshPeriod = 60;
+        h264->intraRefreshCnt = 15;
+    }
     describe_colours(&h264->h264VUIParameters);
 }
 
@@ -250,8 +255,10 @@ struct encoder *nvenc_open(const struct encoder_setup *setup)
             && nvenc_cap(encoder->session, NV_ENC_CODEC_HEVC_GUID, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE);
         if (hevc)
             configure_hevc(config, width, height, chroma444);
-        else
-            configure_h264(config);
+        else {
+            int intra_refresh = nvenc_cap(encoder->session, NV_ENC_CODEC_H264_GUID, NV_ENC_CAPS_SUPPORT_INTRA_REFRESH);
+            configure_h264(config, intra_refresh);
+        }
         encoder->chroma444 = chroma444;
         encoder->base.chroma444 = chroma444;
         encoder->base.codec = hevc ? CODEC_HEVC : CODEC_H264;

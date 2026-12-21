@@ -146,7 +146,12 @@ pub fn run(stream: &mut Stream) -> Result<(), String> {
                 stream.pointer(&shape);
             }
         }
-        let millis = crate::platform::poll_millis(stream.patience());
+        let wait = if stream.settings.cursor {
+            stream.patience()
+        } else {
+            stream.patience().min(std::time::Duration::from_millis(16))
+        };
+        let millis = crate::platform::poll_millis(wait);
         let (mut frame, mut width, mut height, mut display_time) = (std::ptr::null_mut(), 0, 0, 0);
         if stream.shared.snapshot.is_none() {
             match unsafe { capture_next_gpu(capture, millis, &mut frame, &mut width, &mut height, &mut display_time) } {

@@ -67,11 +67,15 @@ const WRAPPING: u64 = 30;
 const TOKEN: usize = 16;
 const TOLD: usize = 8;
 const STATUS: u8 = 0;
-const FIRST_MOVE: u8 = STATUS + 1;
+const SCROLL: u8 = 1;
+const REL: u8 = 2;
+const FIRST_MOVE: u8 = 3;
 pub const NOTHING: u32 = u32::MAX;
 
 /// What a session does with a move of the pointer that came over UDP: its count, x and y.
 pub type Moved = Box<dyn Fn(u32, u16, u16) + Send + Sync>;
+/// What a session does with a scroll or relative pointer delta that came over UDP: (dx/h, dy/v).
+pub type Delta = Box<dyn Fn(i32, i32) + Send + Sync>;
 /// A client says how it is doing many times a second. One that has said nothing for this long cannot be
 /// reached this way any more, or its page is hidden and its browser lets it do little; one whose page is in
 /// sight, as it says over its connection, cannot be reached this way after a shorter silence.
@@ -91,14 +95,14 @@ const KEEP_ALIVE: Duration = Duration::from_secs(5);
 
 /// Datagrams leave at `pacing_gain * kbps` so frames do not burst onto the bottleneck.
 const PACE: u64 = 2;
-/// The most that may leave at once, in bytes: the thread wakes no more often than every millisecond.
-const BURST: f64 = 24.0 * 1024.0;
+/// The most that may leave at once, in bytes: small burst avoids shallow Wi-Fi/netem queue drops.
+const BURST: f64 = 6.0 * 1024.0;
 /// How much may wait to be sent to one client. More than this is older than is worth sending.
 const WAITING: usize = 4 << 20;
 
 /// How many round trips late a packet is given up as lost, and how many later ones may arrive before it.
-const LATE: f32 = 1.5;
-const OVERTAKEN: u32 = 16;
+const LATE: f32 = 2.25;
+const OVERTAKEN: u32 = 24;
 
 /// Larger than any amount under way, and large enough that the connection does not pace by it either.
 const WINDOW: u64 = 1 << 40;
@@ -302,6 +306,8 @@ pub struct Link {
     status: AtomicU64,
     heard: AtomicU64,
     moved: Mutex<Option<(u8, Moved)>>,
+    scrolled: Mutex<Option<Delta>>,
+    reled: Mutex<Option<Delta>>,
     over: AtomicBool,
 }
 
@@ -416,6 +422,14 @@ impl Link {
         *self.moved.lock().unwrap() = Some((FIRST_MOVE, moved));
     }
 
+    pub fn on_scroll(&self, scrolled: Delta) {
+        *self.scrolled.lock().unwrap() = Some(scrolled);
+    }
+
+    pub fn on_rel(&self, reled: Delta) {
+        *self.reled.lock().unwrap() = Some(reled);
+    }
+
     /// Only accept moves following this button transition once the reliable input has been injected.
     /// A premature datagram still has its ordered copy on the WebSocket.
     pub fn button(&self) {
@@ -433,6 +447,8 @@ impl Link {
     /// The session is over: the client's connection is closed and the link forgotten.
     pub fn close(&self) {
         *self.moved.lock().unwrap() = None;
+        *self.scrolled.lock().unwrap() = None;
+        *self.reled.lock().unwrap() = None;
         self.over.store(true, Ordering::Relaxed);
         self.shared.links_dirty.store(true, Ordering::Relaxed);
         self.shared.waker.wake();
@@ -508,6 +524,8 @@ impl Endpoint {
             status: u64::MAX.into(),
             heard: 0.into(),
             moved: None.into(),
+            scrolled: None.into(),
+            reled: None.into(),
             over: false.into(),
         });
         self.shared.links.lock().unwrap().push(link.clone());
@@ -548,6 +566,16 @@ impl Client {
                 link.status.store(value, Ordering::Relaxed);
                 link.heard.store(shared.started.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
+            SCROLL => {
+                if let Some(scrolled) = &*link.scrolled.lock().unwrap() {
+                    scrolled((value >> 32) as u32 as i32, value as u32 as i32);
+                }
+            }
+            REL => {
+                if let Some(reled) = &*link.reled.lock().unwrap() {
+                    reled((value >> 32) as u32 as i32, value as u32 as i32);
+                }
+            }
             kind => {
                 if let Some((expected, moved)) = &*link.moved.lock().unwrap()
                     && kind == *expected
@@ -578,7 +606,7 @@ impl Client {
         let pace = if link.status().1 == NOTHING {
             (crate::rate::bytes_per_second(kbps) * PACE).max(crate::rate::bytes_per_second(offer) * 5 / 4)
         } else {
-            crate::rate::bytes_per_second(kbps)
+            crate::rate::bytes_per_second(kbps) * 5 / 4
         } as f64;
         self.allowance = (self.allowance + pace * now.duration_since(self.paced).as_secs_f64()).min(BURST);
         self.paced = now;

@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use crate::capture::{HEIGHTS, Settings, Shared};
 use crate::rate::{self, DEFAULT_PATIENCE, Priority};
 
-use super::encode::{EFFORTS, LONGEST_BUFFER, STILL_QUALITY};
+#[cfg(test)]
+use super::encode::LONGEST_BUFFER;
+use super::encode::{EFFORTS, STILL_QUALITY};
 
 pub(super) const MILLIS_PER_SECOND: u32 = 1000;
 pub(super) const EFFORT_FRAMES: u32 = 60;
@@ -17,6 +19,16 @@ pub(super) const CHROMA_EXIT_STREAK: u32 = 5;
 const FIRST_EFFORT: u32 = 1;
 const STEP_COST: u32 = 2;
 const AUTO_FPS_STEPS: [u32; 5] = [120, 60, 30, 20, 15];
+const FPS_STEPS_144: [u32; 6] = [144, 72, 48, 36, 24, 18];
+const FPS_STEPS_90: [u32; 4] = [90, 45, 30, 15];
+
+fn fps_steps(display_hz: u32) -> &'static [u32] {
+    match display_hz {
+        140..=150 => &FPS_STEPS_144,
+        86..=95 => &FPS_STEPS_90,
+        _ => &AUTO_FPS_STEPS,
+    }
+}
 const MIN_MOTION_FPS: u32 = 20;
 const EXIT_COLOUR_FPS: u32 = 10;
 const STACKED_MOST: usize = 36864 * 256;
@@ -151,7 +163,7 @@ pub(super) fn moving_patience(shared: &Shared) -> u32 {
 }
 
 pub(super) fn moving_buffer(patience: u32, fps: u32) -> u32 {
-    (patience * 2 / 5).clamp(MILLIS_PER_SECOND.div_ceil(fps), LONGEST_BUFFER)
+    (patience * 2 / 5).clamp(MILLIS_PER_SECOND.div_ceil(fps), 65.max(MILLIS_PER_SECOND.div_ceil(fps)))
 }
 
 pub(super) fn target_quality(base: u32, priority: Priority) -> u32 {
@@ -253,11 +265,12 @@ fn next_height(
     }
 }
 
-fn next_fps_step(fps: u32, limit: u32, down: bool) -> Option<u32> {
+fn next_fps_step(fps: u32, limit: u32, down: bool, display_hz: u32) -> Option<u32> {
+    let steps = fps_steps(display_hz);
     if down {
-        AUTO_FPS_STEPS.into_iter().find(|&s| s < fps && s >= limit)
+        steps.iter().copied().find(|&s| s < fps && s >= limit)
     } else {
-        AUTO_FPS_STEPS.into_iter().rev().find(|&s| s > fps && s <= limit)
+        steps.iter().copied().rev().find(|&s| s > fps && s <= limit)
     }
 }
 
@@ -344,8 +357,9 @@ impl Adapter {
     }
 
     fn step_down_fps_or_chroma(&mut self, cx: &mut Context<'_>, pol: Policy, rate: u32, now: Instant) -> Option<bool> {
+        let display_hz = cx.shared.display_hz.load(Ordering::Relaxed);
         if pol.prefer_fps_drop
-            && let Some(next_fps) = next_fps_step(cx.settings.fps, pol.min_auto_fps, true)
+            && let Some(next_fps) = next_fps_step(cx.settings.fps, pol.min_auto_fps, true, display_hz)
         {
             self.fps_failed = Some(self.fps_failed.map_or(rate, |prev| prev.max(rate)));
             self.fps_rest.begin(now);
@@ -502,7 +516,8 @@ impl Adapter {
                 }
                 return reopen;
             }
-            if next_fps_step(cx.settings.fps, pol.min_auto_fps, true).is_some() || !pol.allow_auto_size {
+            let display_hz = cx.shared.display_hz.load(Ordering::Relaxed);
+            if next_fps_step(cx.settings.fps, pol.min_auto_fps, true, display_hz).is_some() || !pol.allow_auto_size {
                 return false;
             }
         }
@@ -690,7 +705,8 @@ impl Adapter {
             } else {
                 self.requested_fps.min(STEADY_FPS)
             };
-            if let Some(next_fps) = next_fps_step(cx.settings.fps, max_fps, false)
+            let display_hz = cx.shared.display_hz.load(Ordering::Relaxed);
+            if let Some(next_fps) = next_fps_step(cx.settings.fps, max_fps, false, display_hz)
                 && (self.fps_rest.over(now) || self.fps_failed.is_some_and(|f| rate as f64 >= f as f64 * RECOVERY_GAIN))
                 && sample.frames > 0
                 && (sample.bytes as f64 / sample.frames as f64) * next_fps as f64
@@ -795,5 +811,16 @@ mod tests {
         assert_eq!(next(Some(720), false, true, true), Some(1080));
         assert_eq!(next(Some(1080), false, true, true), None);
         assert_eq!(next_height(None, 1200, None, true, false, false), None);
+    }
+
+    #[test]
+    fn fps_steps_match_display_refresh_divisors() {
+        assert_eq!(next_fps_step(144, 15, true, 144), Some(72));
+        assert_eq!(next_fps_step(72, 15, true, 144), Some(48));
+        assert_eq!(next_fps_step(48, 15, true, 144), Some(36));
+        assert_eq!(next_fps_step(90, 15, true, 90), Some(45));
+        assert_eq!(next_fps_step(45, 15, true, 90), Some(30));
+        assert_eq!(next_fps_step(120, 15, true, 120), Some(60));
+        assert_eq!(next_fps_step(60, 120, false, 120), Some(120));
     }
 }

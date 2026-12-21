@@ -16,7 +16,10 @@ pub fn limit_unsent(socket: &TcpStream) {
     const LIMIT: i32 = 16 * 1024;
     set(socket, TCP_NOTSENT_LOWAT, &LIMIT.to_ne_bytes());
     #[cfg(target_os = "linux")]
-    set(socket, libc::TCP_CONGESTION, b"bbr");
+    {
+        set(socket, libc::TCP_CONGESTION, b"bbr");
+        set(socket, libc::TCP_QUICKACK, &1i32.to_ne_bytes());
+    }
 }
 
 /// If a socket option isn't supported, keep the kernel default.

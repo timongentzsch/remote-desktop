@@ -43,6 +43,17 @@ pub const HEIGHTS: [usize; 5] = [1440, 1080, 720, 540, 360];
 const MOVE_HISTORY: usize = 16;
 
 impl Shared {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_input_wake(&self, waker: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+        *self.input_wake.lock().unwrap() = waker;
+    }
+
+    pub fn wake_capture(&self) {
+        if let Some(waker) = self.input_wake.lock().unwrap().as_ref() {
+            waker();
+        }
+    }
+
     /// On Linux, submit touch input and publish its ID in the same critical
     /// section. X11 can then submit a screen copy between two complete moves.
     pub fn move_touch(&self, count: u32, inject: impl FnOnce()) {
@@ -119,6 +130,10 @@ pub struct Shared {
     pub coarse: AtomicU32,
     /// Dynamic client viewport cap (longer side in device pixels) updated live in Auto mode.
     pub longest: AtomicU32,
+    /// Detected client display refresh rate in Hz (0 = unknown/auto default).
+    pub display_hz: AtomicU32,
+    /// Optional capture-loop wake callback triggered on interactive input.
+    pub input_wake: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     /// Active codec/encoder label shown in the client diagnostics panel (e.g. "HEVC 4:4:4 · nvenc").
     pub encoder_info: std::sync::Mutex<String>,
 }

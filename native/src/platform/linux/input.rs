@@ -4,7 +4,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, mpsc};
 
 use super::typing::Typist;
 use crate::typing::{self, BTN_LEFT, BUTTONS};
@@ -15,6 +15,8 @@ const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
 const EV_REL: u16 = 2;
 const EV_ABS: u16 = 3;
+const REL_X: u16 = 0;
+const REL_Y: u16 = 1;
 const REL_HWHEEL: u16 = 6;
 const REL_WHEEL: u16 = 8;
 const REL_WHEEL_HI_RES: u16 = 11;
@@ -54,19 +56,38 @@ struct AbsoluteSetup {
 const NO_DEVICES: &str =
     "The host may not use /dev/uinput, so it cannot control its desktop. On the host, run: remote-desktop install";
 
-pub struct Input {
-    /// The keyboard and the pointer, once the host could make them.
+struct Devices {
     devices: OnceLock<[File; 2]>,
     modifiers: AtomicU8,
-    /// What types text into the desktop, once some was to be typed.
-    typist: OnceLock<Mutex<Typist>>,
+}
+
+impl Devices {
+    fn emit(&self, to_pointer: bool, events: &[(u16, u16, i32)]) {
+        if let Some(devices) = self.devices.get() {
+            emit(&devices[usize::from(to_pointer)], events);
+        }
+    }
+
+    fn key(&self, code: u16, down: bool) {
+        typing::modifier(&self.modifiers, code, down);
+        self.emit(code >= BTN_LEFT, &[(EV_KEY, code, down as i32)]);
+    }
+}
+
+pub struct Input {
+    inner: Arc<Devices>,
+    /// Background thread that owns `Typist` so 30–60 ms `SETTLE` sleeps never block the WS reader thread.
+    typing_tx: OnceLock<mpsc::SyncSender<String>>,
 }
 
 impl Input {
     /// A host that may not make its devices, as one whose user has no access to the kernel's device, shows
     /// the desktop without controlling it, says so to its clients (`problems`), and makes them once it may.
     pub fn open() -> Self {
-        let input = Self { devices: OnceLock::new(), modifiers: AtomicU8::new(0), typist: OnceLock::new() };
+        let input = Self {
+            inner: Arc::new(Devices { devices: OnceLock::new(), modifiers: AtomicU8::new(0) }),
+            typing_tx: OnceLock::new(),
+        };
         if let Err(error) = input.make() {
             warn!("cannot control the desktop: {DEVICE}: {error}; run `remote-desktop install`");
         }
@@ -74,15 +95,15 @@ impl Input {
     }
 
     fn make(&self) -> io::Result<()> {
-        if self.devices.get().is_none() {
+        if self.inner.devices.get().is_none() {
             let keyboard = device("Remote desktop keyboard", &(1..KEYS).collect::<Vec<_>>(), &[], &[])?;
             let pointer = device(
                 "Remote desktop pointer",
                 &(BTN_LEFT..BTN_LEFT + BUTTONS).collect::<Vec<_>>(),
-                &[REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES],
+                &[REL_X, REL_Y, REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES],
                 &[ABS_X, ABS_Y],
             )?;
-            let _ = self.devices.set([keyboard, pointer]);
+            let _ = self.inner.devices.set([keyboard, pointer]);
         }
         Ok(())
     }
@@ -92,40 +113,47 @@ impl Input {
         if self.make().is_ok() { Vec::new() } else { vec![NO_DEVICES] }
     }
 
-    fn emit(&self, to_pointer: bool, events: &[(u16, u16, i32)]) {
-        if let Some(devices) = self.devices.get() {
-            emit(&devices[usize::from(to_pointer)], events);
-        }
-    }
-
     /// Presses or releases a key or, for codes from BTN_LEFT up, a pointer button.
     pub fn key(&self, code: u16, down: bool) {
-        typing::modifier(&self.modifiers, code, down);
-        self.emit(code >= BTN_LEFT, &[(EV_KEY, code, down as i32)]);
+        self.inner.key(code, down);
     }
 
-    /// Types text (see typing.rs): as it is where the desktop has a way to, and as keys where it has none,
-    /// where that way fails, and while a modifier makes a shortcut of it.
+    /// Types text (see typing.rs) on a dedicated worker thread so compositor `SETTLE` sleeps never stall input.
     pub fn text(&self, text: &str) {
-        let mut typist = self.typist.get_or_init(|| Mutex::new(Typist::open())).lock().unwrap();
-        if self.modifiers.load(Ordering::Relaxed) == 0 {
-            match typist.write(text) {
-                Ok(true) => return,
-                Ok(false) => {}
-                Err(error) => warn!("typed text goes by the keyboard's keys: {error}"),
-            }
-        }
-        typing::by_keys(text, typist.layout(), |code, down| self.key(code, down));
+        let tx = self.typing_tx.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<String>(64);
+            let inner = self.inner.clone();
+            std::thread::spawn(move || {
+                let mut typist = Typist::open();
+                while let Ok(chunk) = rx.recv() {
+                    if inner.modifiers.load(Ordering::Relaxed) == 0 {
+                        match typist.write(&chunk) {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(error) => warn!("typed text goes by the keyboard's keys: {error}"),
+                        }
+                    }
+                    typing::by_keys(&chunk, typist.layout(), |code, down| inner.key(code, down));
+                }
+            });
+            tx
+        });
+        let _ = tx.try_send(text.to_owned());
     }
 
     /// Moves the pointer to a position given in 0..=65535 on each axis.
     pub fn move_to(&self, x: i32, y: i32) {
-        self.emit(true, &[(EV_ABS, ABS_X, x), (EV_ABS, ABS_Y, y)]);
+        self.inner.emit(true, &[(EV_ABS, ABS_X, x), (EV_ABS, ABS_Y, y)]);
+    }
+
+    /// Moves the pointer relatively (for pointer lock / 3D / CAD).
+    pub fn move_rel(&self, dx: i32, dy: i32) {
+        self.inner.emit(true, &[(EV_REL, REL_X, dx), (EV_REL, REL_Y, dy)]);
     }
 
     /// Scrolls by high-resolution wheel units, 120 per notch.
     pub fn scroll(&self, horizontal: i32, vertical: i32) {
-        self.emit(true, &[(EV_REL, REL_HWHEEL_HI_RES, horizontal), (EV_REL, REL_WHEEL_HI_RES, vertical)]);
+        self.inner.emit(true, &[(EV_REL, REL_HWHEEL_HI_RES, horizontal), (EV_REL, REL_WHEEL_HI_RES, vertical)]);
     }
 }
 

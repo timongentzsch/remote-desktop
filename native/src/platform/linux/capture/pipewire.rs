@@ -16,43 +16,48 @@ type Recast<'a> = &'a mut dyn FnMut(&Stream) -> Result<u32, String>;
 /// desktop, named for the error message, ends the cast.
 pub fn run(mut node: u32, mut stream: Stream, desktop: &str, mut retry: Option<Recast<'_>>) -> Result<(), String> {
     let size = stream.settings.virtual_window.map_or((0, 0), |window| window.pixels());
-    let mut opened_fps = stream.settings.fps;
     let mut allow_dmabuf = stream.can_import_gpu();
     let open =
         |node, fps, dmabuf| Screen::open(node, fps, size, dmabuf).ok_or("could not receive the screen from PipeWire");
-    let mut screen = open(node, opened_fps, allow_dmabuf)?;
+    let mut screen = open(node, stream.settings.fps, allow_dmabuf)?;
     let mut last: Option<(Vec<u8>, usize, usize, usize)> = None;
     let started = Instant::now();
+    let mut due = started;
     while stream.wanted() {
-        let want_dmabuf = allow_dmabuf && stream.can_import_gpu();
-        if stream.settings.fps != opened_fps
-            && let Ok(again) = open(node, stream.settings.fps, want_dmabuf)
-        {
-            opened_fps = stream.settings.fps;
-            screen = again;
-        }
         match screen.next(stream.patience()) {
             Ok(Some(Frame::Cpu(picture))) => {
                 retry = None;
+                let now = Instant::now();
                 last = Some((picture.pixels.to_vec(), picture.stride, picture.width, picture.height));
-                stream.picture(picture.pixels, picture.stride, picture.width, picture.height, stream.shared.movement())
+                if now >= due {
+                    due = crate::capture::next_frame(due, now, stream.frame_interval());
+                    stream.picture(
+                        picture.pixels,
+                        picture.stride,
+                        picture.width,
+                        picture.height,
+                        stream.shared.movement(),
+                    );
+                }
             }
             Ok(Some(Frame::DmaBuf(dmabuf, width, height))) => {
                 retry = None;
-                let handle = (&dmabuf as *const GpuBuffer).cast::<c_void>() as *mut c_void;
-                if stream.gpu_import_picture(handle, width, height, stream.shared.movement()) {
-                    last = None;
-                } else {
-                    allow_dmabuf = false;
-                    opened_fps = stream.settings.fps;
-                    screen = open(node, opened_fps, false)?;
+                let now = Instant::now();
+                if now >= due {
+                    due = crate::capture::next_frame(due, now, stream.frame_interval());
+                    let handle = (&dmabuf as *const GpuBuffer).cast::<c_void>() as *mut c_void;
+                    if stream.gpu_import_picture(handle, width, height, stream.shared.movement()) {
+                        last = None;
+                    } else {
+                        allow_dmabuf = false;
+                        screen = open(node, stream.settings.fps, false)?;
+                    }
                 }
             }
             Ok(None) => {
                 if let Some(recast) = retry.take_if(|_| started.elapsed() >= FIRST_PICTURE && stream.wanted()) {
                     node = recast(&stream)?;
-                    opened_fps = stream.settings.fps;
-                    screen = open(node, opened_fps, allow_dmabuf)?;
+                    screen = open(node, stream.settings.fps, allow_dmabuf)?;
                 }
             }
             Err(()) => return Err(format!("{desktop} ended the screen cast")),
@@ -67,7 +72,6 @@ pub fn run(mut node: u32, mut stream: Stream, desktop: &str, mut retry: Option<R
             if let Some((pixels, stride, width, height)) = &last {
                 stream.picture(pixels, *stride, *width, *height, stream.shared.movement());
             } else if let Ok(again) = open(node, stream.settings.fps, allow_dmabuf) {
-                opened_fps = stream.settings.fps;
                 screen = again;
             }
         }

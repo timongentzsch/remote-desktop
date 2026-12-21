@@ -156,17 +156,26 @@ impl Input {
         send(&[mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, x, y, 0)]);
     }
 
+    pub fn move_rel(&self, dx: i32, dy: i32) {
+        send(&[mouse(MOUSEEVENTF_MOVE, dx, dy, 0)]);
+    }
+
     /// Scrolls by the client's pixels, up and right where positive: a wheel's notch, 120 of Windows' units, for
     /// every 120, as on Linux.
     pub fn scroll(&self, horizontal: i32, vertical: i32) {
-        let mut wheels = Vec::new();
+        let mut wheels = [INPUT::default(); 2];
+        let mut n = 0;
         if vertical != 0 {
-            wheels.push(mouse(MOUSEEVENTF_WHEEL, 0, 0, vertical));
+            wheels[n] = mouse(MOUSEEVENTF_WHEEL, 0, 0, vertical);
+            n += 1;
         }
         if horizontal != 0 {
-            wheels.push(mouse(MOUSEEVENTF_HWHEEL, 0, 0, horizontal));
+            wheels[n] = mouse(MOUSEEVENTF_HWHEEL, 0, 0, horizontal);
+            n += 1;
         }
-        send(&wheels);
+        if n > 0 {
+            send(&wheels[..n]);
+        }
     }
 }
 

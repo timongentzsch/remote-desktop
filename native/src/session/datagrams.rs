@@ -278,6 +278,7 @@ impl<'a> Datagrams<'a> {
         }
         if missing != quic::NOTHING && (cut || missing >= self.fresh_from) {
             self.pair_until = now + PAIR_WINDOW;
+            self.loss = self.loss.max(0.015);
             self.burst_guard = (self.burst_guard + 1).min(BURST_MAX);
             self.burst_at = now;
         } else {
