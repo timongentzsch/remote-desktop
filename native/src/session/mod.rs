@@ -575,7 +575,17 @@ fn send(
                 send = sending.as_secs_f64() * 1000.0 / frames as f64;
             }
             let tenths = |milliseconds: f64| (milliseconds * 10.0).round() / 10.0;
-            outbox.push_json(&json!(["stats", tenths(encode), tenths(send), verdict.kbps, verdict.held_back]));
+            let encoder_info = shared.encoder_info.lock().map(|s| s.clone()).unwrap_or_default();
+            let loss_pct = udp.as_ref().map_or(0.0, |u| tenths(u.lately * 100.0));
+            outbox.push_json(&json!([
+                "stats",
+                tenths(encode),
+                tenths(send),
+                verdict.kbps,
+                verdict.held_back,
+                encoder_info,
+                loss_pct
+            ]));
             // A permission can be given or taken while the session runs: the client is told when it changes.
             let current_problems = input.problems();
             if current_problems != problems {

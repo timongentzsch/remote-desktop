@@ -34,7 +34,7 @@ const REBASE_AFTER: Duration = Duration::from_millis(2500);
 const REBASE_DELTA: Duration = Duration::from_millis(20);
 const STANDING_WINDOW: Duration = Duration::from_millis(100);
 const MAX_JITTER: Duration = Duration::from_millis(100);
-const JITTERY_SWING: Duration = Duration::from_millis(15);
+const JITTERY_SWING: Duration = Duration::from_millis(8);
 const OVERUSE_CONFIRM: Duration = Duration::from_millis(100);
 const TREND_SAMPLES: usize = 16;
 const TREND_OVERUSE: f64 = 0.04;
@@ -497,12 +497,15 @@ impl Controller {
         } else if lasted >= self.step_span(base) {
             if self.limited
                 && q_delay <= queue_warn / 2
-                && arrived.is_some_and(|d| d >= target * CARRIED)
-                && r.lost.is_none_or(|l| l < 0.01)
-                && (busy || coarse)
+                && r.lost.is_none_or(|l| l < 0.04)
+                && ((self.kbps <= LOWEST * 2) || (arrived.is_some_and(|d| d >= target * CARRIED) && (busy || coarse)))
             {
-                // Link clearly drained and kept up cleanly: shorten backoff so capacity recovery is prompt.
-                self.rest_until = self.rest_until.min(r.now + REST_INITIAL);
+                // Link clearly drained and kept up cleanly (or is pinned near LOWEST on a clean queue): shorten backoff.
+                let soon = if self.kbps <= LOWEST * 2 { REST_INITIAL / 2 } else { REST_INITIAL };
+                self.rest_until = self.rest_until.min(r.now + soon);
+                if self.kbps <= LOWEST * 2 {
+                    self.backoff = REST_INITIAL;
+                }
             }
             self.advance_growth(r, (base, q_delay, queue_warn), (busy, coarse), arrived);
             self.window = Window::from_reading(r);
@@ -600,7 +603,9 @@ impl Controller {
                 }
             }
             State::Cruise => {
-                if (busy || coarse) && r.now >= self.rest_until && (!self.limited || delivered_ok || busy) {
+                let can_grow = busy || coarse;
+                let headroom_ok = !self.limited || delivered_ok || busy || (coarse && self.kbps <= LOWEST * 2);
+                if can_grow && r.now >= self.rest_until && headroom_ok {
                     let factor = if !busy {
                         1.15
                     } else if self.prev_cap.is_some_and(|c| self.kbps < c) {
@@ -682,6 +687,58 @@ mod tests {
         };
         let v = cc.step(&r);
         assert_eq!(v.kbps, LOWEST);
+    }
+
+    #[test]
+    fn jittery_link_does_not_collapse_to_lowest() {
+        let start = Instant::now();
+        let mut cc = Controller::new(start, 16_000, 0);
+        let mut written = 0u64;
+        let mut received = 0u64;
+        let mut lost_bytes = 0u64;
+        let mut last = cc.step(&Reading {
+            now: start,
+            written: 0,
+            received: Some((start, 0)),
+            round_trip: Some(Duration::from_millis(29)),
+            swing: Some(Duration::from_millis(13)),
+            lost: Some(0.003),
+            lost_bytes: 0,
+            frames: 0,
+            coarse: 0,
+            held_up: Duration::ZERO,
+            ceiling: 16_000,
+            patience: Duration::from_millis(100),
+        });
+        // Simulate 12 s of 20 ms +/- 13 ms jitter with 0.3% random loss on an unconstrained link.
+        let mut seed = 42u64;
+        for step_idx in 1..=240u64 {
+            let now = start + Duration::from_millis(step_idx * 50);
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let jitter_ms = ((seed >> 33) % 27) as i64 - 13; // -13..=+13 ms
+            let rtt_ms = (29 + jitter_ms).max(12) as u64;
+            let sent_bytes = bytes_per_second(last.kbps) / 20; // 50 ms at target rate
+            written += sent_bytes;
+            let burst_drop = (seed >> 48).is_multiple_of(333);
+            let drop_bytes = if burst_drop { sent_bytes / 10 } else { 0 };
+            lost_bytes += drop_bytes;
+            received += sent_bytes - drop_bytes;
+            last = cc.step(&Reading {
+                now,
+                written,
+                received: Some((now, received)),
+                round_trip: Some(Duration::from_millis(rtt_ms)),
+                swing: Some(Duration::from_millis(13)),
+                lost: Some(if burst_drop { 0.03 } else { 0.003 }),
+                lost_bytes,
+                frames: 3,
+                coarse: 3,
+                held_up: Duration::ZERO,
+                ceiling: 16_000,
+                patience: Duration::from_millis(100),
+            });
+        }
+        assert!(last.kbps >= 2_000, "jittery link stayed pinned too low: {} kbps", last.kbps);
     }
 
     #[test]

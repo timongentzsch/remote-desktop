@@ -19,6 +19,30 @@ use yuv::{BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvSta
 /// Rows converted per strip when stacking 4:4:4 colour so the temporary U/V buffers fit in L2 cache.
 const STACK_STRIP_ROWS: usize = 64;
 
+/// Converts BGRx/RGBx pixels directly into full-resolution planar YUV 4:4:4 (BT.709, full range).
+pub fn bgrx_to_yuv444(
+    pixels: &[u8],
+    stride: usize,
+    (width, height): (usize, usize),
+    planes: [&mut [u8]; 3],
+    red_first: bool,
+) {
+    let [y, u, v] = planes;
+    let convert = if red_first { yuv::rgba_to_yuv444 } else { yuv::bgra_to_yuv444 };
+    let mut image = YuvPlanarImageMut {
+        y_plane: BufferStoreMut::Borrowed(y),
+        y_stride: width as u32,
+        u_plane: BufferStoreMut::Borrowed(u),
+        u_stride: width as u32,
+        v_plane: BufferStoreMut::Borrowed(v),
+        v_stride: width as u32,
+        width: width as u32,
+        height: height as u32,
+    };
+    convert(&mut image, pixels, stride as u32, YuvRange::Full, YuvStandardMatrix::Bt709, YuvConversionMode::Balanced)
+        .expect("the planes were allocated for this picture size");
+}
+
 /// Fills the encoder's planes from `pixels` of `width` x `height` (rows of `stride` bytes, four bytes per pixel in
 /// B, G, R, x order, or in R, G, B, x where `red_first`). With `stacked`, a buffer to work in, the encoder's
 /// planes are of twice the height and get the picture with full colour detail packed in (see above).
@@ -238,6 +262,14 @@ mod tests {
                 bgrx_to_yuv(&pixels, 8, (2, 2), planes, stacked.then_some(&mut colour_buffer), red_first);
                 assert_eq!((y[0], u[0], v[0]), expected, "{colour:?} stacked={stacked} red_first={red_first}");
             }
+            let [blue, green, red, unused] = colour;
+            let pixels = colour.repeat(4);
+            let (mut y, mut u, mut v) = (vec![0; 4], vec![0; 4], vec![0; 4]);
+            bgrx_to_yuv444(&pixels, 8, (2, 2), [&mut y[..], &mut u[..], &mut v[..]], false);
+            assert_eq!((y[0], u[0], v[0]), expected, "native 444 {colour:?}");
+            let rgb = [red, green, blue, unused].repeat(4);
+            bgrx_to_yuv444(&rgb, 8, (2, 2), [&mut y[..], &mut u[..], &mut v[..]], true);
+            assert_eq!((y[0], u[0], v[0]), expected, "native 444 red_first {colour:?}");
         }
     }
 

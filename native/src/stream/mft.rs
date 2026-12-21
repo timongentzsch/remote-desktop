@@ -7,16 +7,26 @@ use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 use std::sync::Once;
 
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11Texture2D, ID3D11VideoContext,
+    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorOutputView,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonRateControlMode,
-    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, IMFActivate, IMFMediaBuffer, IMFMediaType, IMFSample,
-    IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE, MF_VERSION, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_LITE, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO, MFT_REGISTER_TYPE_INFO,
-    MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    eAVEncCommonRateControlMode_LowDelayVBR,
+    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer,
+    IMFMediaType, IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE, MF_VERSION,
+    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFMediaType_Video, MFSTARTUP_LITE, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_LowDelayVBR,
 };
 use windows::Win32::System::Com::{CoIncrementMTAUsage, CoTaskMemFree};
 use windows::Win32::System::Variant::VARIANT;
@@ -25,6 +35,17 @@ use windows::core::{GUID, Interface};
 use super::encode::{Codec, GpuPicture, Ops, Raw, Request, Setup};
 
 static NAME: &[u8] = b"mft\0";
+
+struct D3dPipeline {
+    _manager: IMFDXGIDeviceManager,
+    video_device: ID3D11VideoDevice,
+    video_context: ID3D11VideoContext,
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+    nv12_tex: ID3D11Texture2D,
+    out_view: ID3D11VideoProcessorOutputView,
+    in_size: (u32, u32),
+}
 
 #[repr(C)]
 struct MftRaw {
@@ -44,6 +65,9 @@ struct MftRaw {
     out_provides_samples: bool,
     out_size: u32,
     quality: i32,
+    d3d: Option<D3dPipeline>,
+    d3d_disabled: bool,
+    pending_gpu_buf: Option<IMFMediaBuffer>,
 }
 
 static MFT_OPS: Ops = Ops {
@@ -54,7 +78,7 @@ static MFT_OPS: Ops = Ops {
     close: mft_close,
     gpu_buffer: None,
     take_gpu_picture: None,
-    import_gpu_picture: None,
+    import_gpu_picture: Some(mft_import_gpu_picture),
 };
 
 fn pack_u64(hi: u32, lo: u32) -> u64 {
@@ -196,19 +220,153 @@ fn fill_nv12(dst: &mut [u8], width: usize, height: usize, planes: &[*mut u8; 3])
     }
 }
 
+fn ensure_d3d(state: &mut MftRaw, src_tex: &ID3D11Texture2D, in_w: u32, in_h: u32) -> Option<()> {
+    if state.d3d_disabled {
+        return None;
+    }
+    if let Some(pipe) = &state.d3d
+        && pipe.in_size == (in_w, in_h)
+    {
+        return Some(());
+    }
+    let device: ID3D11Device = unsafe { src_tex.GetDevice() }.ok()?;
+    let context = unsafe { device.GetImmediateContext() }.ok()?;
+    let video_device: ID3D11VideoDevice = device.cast().ok()?;
+    let video_context: ID3D11VideoContext = context.cast().ok()?;
+
+    let mut reset_token = 0u32;
+    let mut manager: Option<IMFDXGIDeviceManager> = None;
+    unsafe { MFCreateDXGIDeviceManager(&mut reset_token, &mut manager) }.ok()?;
+    let manager = manager?;
+    unsafe { manager.ResetDevice(&device, reset_token) }.ok()?;
+    let mgr_raw = manager.as_raw() as usize;
+    if unsafe { state.transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_raw) }.is_err() {
+        state.d3d_disabled = true;
+        return None;
+    }
+
+    let (out_w, out_h) = (state.width as u32, state.height as u32);
+    let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+        InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+        InputFrameRate: DXGI_RATIONAL { Numerator: state.fps.max(1), Denominator: 1 },
+        InputWidth: in_w,
+        InputHeight: in_h,
+        OutputFrameRate: DXGI_RATIONAL { Numerator: state.fps.max(1), Denominator: 1 },
+        OutputWidth: out_w,
+        OutputHeight: out_h,
+        Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+    };
+    let enumerator = unsafe { video_device.CreateVideoProcessorEnumerator(&content) }.ok()?;
+    let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }.ok()?;
+
+    let tex_desc = D3D11_TEXTURE2D_DESC {
+        Width: out_w,
+        Height: out_h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut nv12_tex: Option<ID3D11Texture2D> = None;
+    unsafe { device.CreateTexture2D(&tex_desc, None, Some(&mut nv12_tex)) }.ok()?;
+    let nv12_tex = nv12_tex?;
+    let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+        ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+            Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPOV { MipSlice: 0 },
+        },
+    };
+    let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
+    unsafe { video_device.CreateVideoProcessorOutputView(&nv12_tex, &enumerator, &ov_desc, Some(&mut out_view)) }
+        .ok()?;
+    let out_view = out_view?;
+
+    state.d3d = Some(D3dPipeline {
+        _manager: manager,
+        video_device,
+        video_context,
+        enumerator,
+        processor,
+        nv12_tex,
+        out_view,
+        in_size: (in_w, in_h),
+    });
+    Some(())
+}
+
+/// Imports a D3D11 BGRA capture texture on the GPU, converts/scales it to NV12 via `ID3D11VideoProcessor`,
+/// and stages the resulting GPU `IMFMediaBuffer` for zero-copy MFT encode.
+unsafe extern "C" fn mft_import_gpu_picture(raw: *mut Raw, pic: *const GpuPicture) -> c_int {
+    let state = unsafe { &mut *raw.cast::<MftRaw>() };
+    if pic.is_null() {
+        return -1;
+    }
+    let pic = unsafe { &*pic };
+    if pic.handle.is_null() || pic.stacked != 0 || pic.width <= 0 || pic.height <= 0 || state.d3d_disabled {
+        return -1;
+    }
+    // Borrow the caller's COM pointer without taking ownership.
+    let Some(src_tex) = (unsafe { ID3D11Texture2D::from_raw_borrowed(&pic.handle) }) else {
+        return -1;
+    };
+    if ensure_d3d(state, src_tex, pic.width as u32, pic.height as u32).is_none() {
+        return -1;
+    }
+    let pipe = state.d3d.as_ref().unwrap();
+    let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+        FourCC: 0,
+        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+            Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 },
+        },
+    };
+    let mut in_view = None;
+    if unsafe {
+        pipe.video_device.CreateVideoProcessorInputView(src_tex, &pipe.enumerator, &iv_desc, Some(&mut in_view))
+    }
+    .is_err()
+    {
+        return -1;
+    }
+    let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+        Enable: true.into(),
+        pInputSurface: std::mem::ManuallyDrop::new(in_view),
+        ..Default::default()
+    }];
+    let blt = unsafe { pipe.video_context.VideoProcessorBlt(&pipe.processor, &pipe.out_view, 0, &streams) };
+    let _ = unsafe { std::mem::ManuallyDrop::take(&mut streams[0].pInputSurface) };
+    if blt.is_err() {
+        return -1;
+    }
+    let Ok(buf) = (unsafe { MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &pipe.nv12_tex, 0, false) }) else {
+        return -1;
+    };
+    state.pending_gpu_buf = Some(buf);
+    0
+}
+
 fn encode_one(state: &mut MftRaw, idr: bool) -> Result<(usize, bool), ()> {
     if idr {
         set_codec_api_u32(&state.transform, &CODECAPI_AVEncVideoForceKeyFrame, 1);
     }
-    let size = state.nv12.len() as u32;
-    let in_buf: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(size) }.map_err(|_| ())?;
-    unsafe {
-        let mut p = ptr::null_mut();
-        in_buf.Lock(&mut p, None, None).map_err(|_| ())?;
-        ptr::copy_nonoverlapping(state.nv12.as_ptr(), p, size as usize);
-        in_buf.Unlock().map_err(|_| ())?;
-        in_buf.SetCurrentLength(size).map_err(|_| ())?;
-    }
+    let in_buf: IMFMediaBuffer = if let Some(gpu_buf) = state.pending_gpu_buf.take() {
+        gpu_buf
+    } else {
+        let size = state.nv12.len() as u32;
+        let buf: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(size) }.map_err(|_| ())?;
+        unsafe {
+            let mut p = ptr::null_mut();
+            buf.Lock(&mut p, None, None).map_err(|_| ())?;
+            ptr::copy_nonoverlapping(state.nv12.as_ptr(), p, size as usize);
+            buf.Unlock().map_err(|_| ())?;
+            buf.SetCurrentLength(size).map_err(|_| ())?;
+        }
+        buf
+    };
     let sample: IMFSample = unsafe { MFCreateSample() }.map_err(|_| ())?;
     let dur = 10_000_000i64 / i64::from(state.fps.max(1));
     unsafe {
@@ -313,7 +471,7 @@ pub fn open(setup: &Setup) -> *mut Raw {
 
     let (width, height) = (setup.width as usize, setup.height as usize);
     let mut state = Box::new(MftRaw {
-        base: Raw { ops: &MFT_OPS, fps: setup.fps, codec: codec as c_int },
+        base: Raw { ops: &MFT_OPS, fps: setup.fps, codec: codec as c_int, chroma444: 0 },
         transform,
         width,
         height,
@@ -329,6 +487,9 @@ pub fn open(setup: &Setup) -> *mut Raw {
         out_provides_samples,
         out_size: out_info.cbSize,
         quality: setup.quality,
+        d3d: None,
+        d3d_disabled: false,
+        pending_gpu_buf: None,
     });
 
     // Try extracting parameter sets from the negotiated output type first.
@@ -357,7 +518,6 @@ pub fn open(setup: &Setup) -> *mut Raw {
     let _ = state.out_buf.as_ref();
     let _ = state.out_size;
     let _ = state.quality;
-    let _ = std::mem::size_of::<GpuPicture>();
     Box::into_raw(state).cast::<Raw>()
 }
 

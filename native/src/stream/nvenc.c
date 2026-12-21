@@ -24,7 +24,7 @@ struct nvenc {
     NV_ENC_INPUT_PTR input;
     NV_ENC_OUTPUT_PTR output;
     uint32_t input_pitch;
-    int width, height;
+    int width, height, chroma444;
     /* The id of the last keyframe, before which nothing is kept, and of the last frame, -1 before the first;
        and how many of the last frames are kept. */
     int64_t keyframe, last;
@@ -122,20 +122,29 @@ static void configure_h264(NV_ENC_CONFIG *config)
     describe_colours(&h264->h264VUIParameters);
 }
 
-static void configure_hevc(NV_ENC_CONFIG *config, int width, int height)
+static void configure_hevc(NV_ENC_CONFIG *config, int width, int height, int chroma444)
 {
-    config->profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
+    config->profileGUID = chroma444 ? NV_ENC_HEVC_PROFILE_FREXT_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
     NV_ENC_CONFIG_HEVC *hevc = &config->encodeCodecConfig.hevcConfig;
     hevc->level = NV_ENC_LEVEL_HEVC_51;
     hevc->tier = NV_ENC_TIER_HEVC_MAIN;
     hevc->idrPeriod = NVENC_INFINITE_GOPLENGTH;
     hevc->disableSPSPPS = 1;
-    hevc->chromaFormatIDC = 1;
+    hevc->chromaFormatIDC = chroma444 ? 3 : 1;
     hevc->sliceMode = 3;
     hevc->sliceModeData = 1;
     hevc->maxNumRefFramesInDPB = hevc_kept_frames(width, height);
     hevc->numRefL0 = NV_ENC_NUM_REF_FRAMES_1;
     describe_colours(&hevc->hevcVUIParameters);
+}
+
+static int nvenc_cap(void *session, GUID codec, NV_ENC_CAPS cap)
+{
+    int value = 0;
+    NV_ENC_CAPS_PARAM param = { .version = NV_ENC_CAPS_PARAM_VER, .capsToQuery = cap };
+    if (api.nvEncGetEncodeCaps(session, codec, &param, &value) != NV_ENC_SUCCESS)
+        return 0;
+    return value;
 }
 
 /* The driver (seen with version 580) crashes, a moment later and on a thread of its own, when one of several
@@ -233,11 +242,18 @@ struct encoder *nvenc_open(const struct encoder_setup *setup)
         config->frameIntervalP = 1;
         config->rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
         config->rcParams.zeroReorderDelay = 1;
+        /* Spatial AQ sharpens flat desktop text and UI edges at identical bitrate with zero added latency. */
+        config->rcParams.enableAQ = 1;
+        config->rcParams.aqStrength = 8;
         set_rate(&config->rcParams, kbps, BUFFER_KBITS(kbps, setup->buffer), setup->quality);
+        int chroma444 = hevc && setup->chroma444
+            && nvenc_cap(encoder->session, NV_ENC_CODEC_HEVC_GUID, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE);
         if (hevc)
-            configure_hevc(config, width, height);
+            configure_hevc(config, width, height, chroma444);
         else
             configure_h264(config);
+        encoder->chroma444 = chroma444;
+        encoder->base.chroma444 = chroma444;
         encoder->base.codec = hevc ? CODEC_HEVC : CODEC_H264;
         /* Chromium can stop presenting after a gap in NVENC H.264 frame numbers,
            even if the driver invalidated the lost references. Restart at an IDR. */
@@ -257,11 +273,12 @@ struct encoder *nvenc_open(const struct encoder_setup *setup)
             .enablePTD = 1, /* the encoder decides each picture's type */
             .encodeConfig = config,
         };
+        NV_ENC_BUFFER_FORMAT fmt = encoder->chroma444 ? NV_ENC_BUFFER_FORMAT_YUV444 : NV_ENC_BUFFER_FORMAT_IYUV;
         NV_ENC_CREATE_INPUT_BUFFER input = {
             .version = NV_ENC_CREATE_INPUT_BUFFER_VER,
             .width = width,
             .height = height,
-            .bufferFmt = NV_ENC_BUFFER_FORMAT_IYUV,
+            .bufferFmt = fmt,
         };
         NV_ENC_CREATE_BITSTREAM_BUFFER output = { .version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER };
         opened = api.nvEncInitializeEncoder(encoder->session, &encoder->setup) == NV_ENC_SUCCESS
@@ -331,7 +348,7 @@ static int nvenc_encode(struct encoder *base, const struct encode_request *reque
            half that for the colour planes. */
         uint8_t *to = input.bufferDataPtr;
         for (int plane = 0; plane < 3; plane++) {
-            int divisor = plane == 0 ? 1 : 2;
+            int divisor = (plane == 0 || encoder->chroma444) ? 1 : 2;
             int width = encoder->width / divisor, height = encoder->height / divisor, pitch = (int)input.pitch / divisor;
             if (pitch == width) {
                 size_t plane_bytes = (size_t)width * height;
@@ -352,7 +369,7 @@ static int nvenc_encode(struct encoder *base, const struct encode_request *reque
         .inputPitch = encoder->input_pitch,
         .inputBuffer = encoder->input,
         .outputBitstream = encoder->output,
-        .bufferFmt = NV_ENC_BUFFER_FORMAT_IYUV,
+        .bufferFmt = encoder->chroma444 ? NV_ENC_BUFFER_FORMAT_YUV444 : NV_ENC_BUFFER_FORMAT_IYUV,
         .pictureStruct = NV_ENC_PIC_STRUCT_FRAME,
         .inputTimeStamp = (uint64_t)request->id,
         .encodePicFlags = request->kind != ENCODE_NEXT && !recover ? NV_ENC_PIC_FLAG_FORCEIDR : 0,

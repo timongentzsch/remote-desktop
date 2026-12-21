@@ -15,6 +15,7 @@ pub(super) struct Raw {
     pub(super) ops: *const Ops,
     pub(super) fps: c_int,
     pub(super) codec: c_int,
+    pub(super) chroma444: c_int,
 }
 
 /// `struct encoder_ops` in encoder.h.
@@ -87,6 +88,8 @@ pub struct Setup {
     pub hevc: c_int,
     /// For how many milliseconds of the bitrate cap one frame may take what it allows.
     pub buffer: c_int,
+    /// Request native 4:4:4 encoding (e.g. HEVC RExt) when supported by the GPU encoder.
+    pub chroma444: c_int,
 }
 
 impl Setup {
@@ -100,6 +103,7 @@ impl Setup {
             effort: effort as c_int,
             hevc: 0,
             buffer: LONGEST_BUFFER as c_int,
+            chroma444: 0,
         }
     }
 }
@@ -256,6 +260,7 @@ pub struct Encoder {
     pub gpu: bool,
     pub name: &'static str,
     pub codec: Codec,
+    pub chroma444: bool,
     pub moving_quality: u32,
 }
 
@@ -278,9 +283,9 @@ impl Encoder {
             return None;
         }
         // The encoder is open, and its table and name are static constants of the C side's.
-        let (ops, codec) = unsafe {
+        let (ops, codec, chroma444) = unsafe {
             (*raw).fps = setup.fps;
-            (&*(*raw).ops, (*raw).codec)
+            (&*(*raw).ops, (*raw).codec, (*raw).chroma444 != 0)
         };
         let name = unsafe { CStr::from_ptr(ops.name) }.to_str().unwrap_or("?");
         let codec = if codec == Codec::Hevc as c_int { Codec::Hevc } else { Codec::H264 };
@@ -296,6 +301,7 @@ impl Encoder {
             gpu,
             name,
             codec,
+            chroma444,
             moving_quality,
         })
     }
@@ -304,8 +310,9 @@ impl Encoder {
     pub fn planes(&mut self) -> [&mut [u8]; 3] {
         self.uploaded = false;
         let luma = self.width * self.height;
+        let chroma = if self.chroma444 { luma } else { luma / 4 };
         let picture = self.picture.get_or_insert_default();
-        for (plane, size) in picture.iter_mut().zip([luma, luma / 4, luma / 4]) {
+        for (plane, size) in picture.iter_mut().zip([luma, chroma, chroma]) {
             plane.resize(size, 0);
         }
         picture.each_mut().map(Vec::as_mut_slice)
@@ -324,7 +331,7 @@ impl Encoder {
         let set = |at: usize| unsafe { slice::from_raw_parts(sets[at], sizes[at] as usize) };
         match self.codec {
             Codec::H264 => record::avc(set(0), set(1)),
-            Codec::Hevc => record::hevc(set(0), set(1), set(2)),
+            Codec::Hevc => record::hevc(set(0), set(1), set(2), self.chroma444),
         }
     }
 
@@ -593,6 +600,27 @@ mod tests {
         assert_eq!((keyframe, recovered), (true, false), "{name}: frame 10 is no longer kept");
         let (_, keyframe, recovered, _) = encode(41, Want::Recover, Some(41));
         assert_eq!((keyframe, recovered), (true, false), "{name}: cannot confirm an unsent frame");
+    }
+
+    #[test]
+    fn nvenc_encodes_native_hevc_444_when_supported() {
+        let _alone = GPU.lock();
+        let setup = Setup { hevc: 1, chroma444: 1, ..setup() };
+        let Some(mut encoder) = Encoder::open_on(true, setup).filter(|e| e.name == NVENC && e.chroma444) else {
+            return; // GPU has no native NVENC HEVC 4:4:4
+        };
+        assert_eq!(encoder.codec, Codec::Hevc);
+        let record = encoder.configuration();
+        assert_eq!(record[16] & 0x03, 3, "hvcC reports native 4:4:4");
+        let (w, h) = (encoder.width, encoder.height);
+        for (idx, plane) in encoder.planes().into_iter().enumerate() {
+            assert_eq!(plane.len(), w * h, "full-res plane {idx}");
+            plane.fill(80 + (idx as u8) * 30);
+        }
+        for frame in 0..3 {
+            let encoded = encoder.encode(frame, Want::Next, None).expect("4:4:4 frame out");
+            assert_eq!(encoded.keyframe, frame == 0);
+        }
     }
 
     #[test]

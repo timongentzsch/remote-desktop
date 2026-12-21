@@ -147,7 +147,7 @@ impl Controller for Counting {
         self.counts.shortest_micros.store(shortest.as_micros() as u32, Ordering::Relaxed);
         // Only fold non-congested samples into swing so standing queues cannot masquerade as jitter.
         let swing = self.counts.swing_micros.load(Ordering::Relaxed);
-        let cap = shortest + Duration::from_micros((swing as u64 * 2).max(15_000));
+        let cap = shortest + Duration::from_micros((swing as u64 * 3).max(35_000));
         if took <= cap {
             let off = took.abs_diff(srtt).as_micros() as u32;
             self.counts.swing_micros.store(swing - swing / 8 + off / 8, Ordering::Relaxed);

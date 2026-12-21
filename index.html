@@ -379,6 +379,14 @@
           <option value="420">Reduced</option>
         </select>
       </label>
+      <label class="setting">Sharpness
+        <select name="sharpness" title="AMD FidelityFX CAS text sharpening applied on the GPU. Auto applies subtle sharpening for 4:2:0 or upscaled frames.">
+          <option value="auto">Auto</option>
+          <option value="off">Off</option>
+          <option value="subtle">Subtle</option>
+          <option value="crisp">Crisp</option>
+        </select>
+      </label>
       <label class="setting">Pointer
         <select name="cursor" aria-describedby="pointer-info">
           <option value="auto">Auto</option>
@@ -434,7 +442,7 @@
 <script>
 const $ = id => document.getElementById(id);
 const canvas = document.querySelector('canvas'), login = $('login'), settings = $('settings');
-const SAVED = ['bitrate', 'patience', 'fps', 'size', 'chroma', 'cursor', 'sound', 'pin', 'screen'];
+const SAVED = ['bitrate', 'patience', 'fps', 'size', 'chroma', 'sharpness', 'cursor', 'sound', 'pin', 'screen'];
 
 // What the host sends, as native/src/ws.rs and stream/flv.rs say: a binary message's first byte tells its kind,
 // and video goes in FLV, a header that begins with "F" and then tags of [type, size:3, time:3+1, stream:3,
@@ -504,7 +512,10 @@ function hevcCodec(record) {
 const unpacker = (() => {
   const surface = new OffscreenCanvas(2, 2), gl = surface.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false });
   if (!gl) return null;
-  if ('drawingBufferColorSpace' in gl) gl.drawingBufferColorSpace = 'srgb';
+  if ('drawingBufferColorSpace' in gl) {
+    const p3 = typeof matchMedia === 'function' && matchMedia('(color-gamut: p3)').matches;
+    try { gl.drawingBufferColorSpace = p3 ? 'display-p3' : 'srgb'; } catch { gl.drawingBufferColorSpace = 'srgb'; }
+  }
   const compiled = (type, text) => {
     const shader = gl.createShader(type);
     gl.shaderSource(shader, text);
@@ -609,7 +620,10 @@ function createDirectGL(target) {
     desynchronized: true, preserveDrawingBuffer: false, powerPreference: 'high-performance',
   });
   if (!gl) return null;
-  if ('drawingBufferColorSpace' in gl) gl.drawingBufferColorSpace = 'srgb';
+  if ('drawingBufferColorSpace' in gl) {
+    const p3 = typeof matchMedia === 'function' && matchMedia('(color-gamut: p3)').matches;
+    try { gl.drawingBufferColorSpace = p3 ? 'display-p3' : 'srgb'; } catch { gl.drawingBufferColorSpace = 'srgb'; }
+  }
   const compile = (type, src) => {
     const s = gl.createShader(type);
     gl.shaderSource(s, src);
@@ -705,8 +719,10 @@ function createDirectGL(target) {
   });
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
   let planes = new Uint8Array(0), planeCount = 0, lastRow = -1, lastLim = -1, lastW = 0, lastH = 0;
+  let lastSharp = 0;
   return {
     drawFrame(frame, w, h, sharp) {
+      lastSharp = sharp;
       if (target.width !== w || target.height !== h) {
         target.width = w; target.height = h;
         place();
@@ -720,6 +736,23 @@ function createDirectGL(target) {
       gl.uniform2f(casTexel, 1 / w, 1 / h);
       gl.uniform1f(casSharp, sharp);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
+    },
+    readPixels(x, y, rw, rh) {
+      const w = target.width, h = target.height;
+      if (!w || !h) return new ImageData(Math.max(1, rw), Math.max(1, rh));
+      gl.viewport(0, 0, w, h);
+      gl.useProgram(casProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, frameTex);
+      gl.uniform2f(casTexel, 1 / w, 1 / h);
+      gl.uniform1f(casSharp, lastSharp);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      const buf = new Uint8Array(rw * rh * 4);
+      gl.readPixels(x, h - y - rh, rw, rh, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+      // Flip rows from WebGL bottom-left origin to ImageData top-left origin.
+      const rowBytes = rw * 4, out = new Uint8ClampedArray(buf.length);
+      for (let r = 0; r < rh; r++) out.set(buf.subarray((rh - 1 - r) * rowBytes, (rh - r) * rowBytes), r * rowBytes);
+      return new ImageData(out, rw, rh);
     },
     async drawStacked(frame, onSize) {
       const started = performance.now(), [w, h] = [frame.displayWidth, frame.displayHeight / 2];
@@ -760,8 +793,15 @@ function createDirectGL(target) {
     },
   };
 }
+function casSharpness(upscaled, fullChroma) {
+  const mode = settings.sharpness?.value ?? 'auto';
+  if (mode === 'off') return 0;
+  if (mode === 'subtle') return 0.35;
+  if (mode === 'crisp') return 0.7;
+  return upscaled || !fullChroma ? 0.35 : 0;
+}
 function videoPlayer(failed) {
-  let frames = 0, decoded = 0, decodeTime = 0, codec = AVC, stacked = false, decodeErrors = 0;
+  let frames = 0, decoded = 0, decodeTime = 0, codec = AVC, stacked = false, native444 = false, decodeErrors = 0;
   const submitted = [];  // when each frame still inside the decoder was handed to it
   const directGL = typeof directGLActive !== 'undefined' && directGLActive
     ? directGLActive
@@ -772,8 +812,9 @@ function videoPlayer(failed) {
       drawImage(frame) {
         if (!frame || frame.timestamp === undefined) return;
         const upscaled = canvas.clientWidth * (typeof devicePixelRatio === 'number' ? devicePixelRatio : 1) > frame.displayWidth * 1.05;
-        directGL.drawFrame(frame, frame.displayWidth, frame.displayHeight, upscaled || !directGL.stacked ? 0.35 : 0);
+        directGL.drawFrame(frame, frame.displayWidth, frame.displayHeight, casSharpness(upscaled, directGL.fullChroma));
       },
+      getImageData: (x, y, w, h) => directGL.readPixels(x, y, w, h),
     };
   } else if (!directGL && (typeof context === 'undefined' || !context) && canvas?.getContext) {
     context = canvas.getContext('2d', { alpha: false, desynchronized: true, colorSpace: 'srgb' });
@@ -809,75 +850,76 @@ function videoPlayer(failed) {
     jitter = 0;
     lastDraw = lastStamp = -Infinity;
   }
+  async function enqueue(frame, move, cost, arrived) {
+    decodeErrors = 0;
+    decoded++;
+    decodeTime += cost;
+    // Variation in transit time, independent of the host's clock and capture cadence.
+    const transit = arrived - frame.timestamp / 1000;
+    if (previous !== undefined) jitter += (Math.min(interval, Math.abs(transit - previous)) - jitter) / JITTER_SAMPLES;
+    previous = transit;
+    // Stacked pictures already overlap unpacking with decoding. Only the newest needs unpacking.
+    if (pending.length >= (stacked ? 1 : 2)) drop();
+    pending.push({ frame, arrived, move });
+    if (presenting) return;
+    presenting = true;
+    try {
+      // A slower source has already left a refresh free. Don't add another
+      // wait unless packets caught up or the sender is running at the cap.
+      const budget = interval + Math.max(jitterFloor, jitter);
+      const lowLatency = Number(settings.patience?.value) > 0 && Number(settings.patience?.value) <= 35;
+      const spaced = arrived - lastDraw >= interval && (frame.timestamp - lastStamp) / 1000 > budget;
+      if (!stacked && !lowLatency && !dragging() && !spaced && arrived - lastDraw < 2 * interval) {
+        await new Promise(requestAnimationFrame);
+      }
+      while (pending.length) {
+        const active = dragging();
+        // After a stall the decoder may deliver widely spaced pictures together.
+        // Bound both the wait for paint and the time covered by the queue.
+        lastDraw = performance.now();
+        if (pending.length > 1) {
+          const [first, latest] = pending;
+          const span = (latest.frame.timestamp - first.frame.timestamp) / 1000;
+          if (active || Math.max(lastDraw - first.arrived, span) > budget) drop();
+        }
+        const next = pending.shift(), current = generation;
+        lastStamp = next.frame.timestamp;
+        if (stacked && directGL) {
+          const cost = await directGL.drawStacked(next.frame, (w, h) => current === generation && resizeCanvas(w, h));
+          if (current === generation && decoded) {
+            decodeTime += cost;
+            if (drag.size) followDrag(next.move);
+            frames++;
+          }
+        } else if (stacked && unpacker) {
+          const cost = await unpacker(next.frame, (...args) => current === generation && draw(next.move, ...args));
+          if (current === generation && decoded) decodeTime += cost;
+        } else if (directGL) {
+          directGL.fullChroma = stacked || native444;
+          context.drawImage(next.frame, 0, 0);
+          if (drag.size) followDrag(next.move);
+          frames++;
+          next.frame.close();
+          if (active || pending.length) await new Promise(requestAnimationFrame);
+        } else {
+          draw(next.move, next.frame, next.frame.displayWidth, next.frame.displayHeight);
+          next.frame.close();
+          if (active || pending.length) await new Promise(requestAnimationFrame);
+        }
+      }
+    } finally {
+      presenting = false;
+    }
+  }
   const decoder = new VideoDecoder({
-    async output(frame) {
-      decodeErrors = 0;
+    output(frame) {
       const arrived = performance.now();
       const entry = submitted.shift();
       if (!entry) {
         frame.close();
         return;
       }
-      decoded++;
-      const { time, move } = entry;
-      decodeTime += arrived - time;
-      // Variation in transit time, independent of the host's clock and capture cadence.
-      const transit = arrived - frame.timestamp / 1000;
-      if (previous !== undefined) jitter += (Math.min(interval, Math.abs(transit - previous)) - jitter) / JITTER_SAMPLES;
-      previous = transit;
-      // Stacked pictures already overlap unpacking with decoding. Only the newest needs unpacking.
-      if (pending.length >= (stacked ? 1 : 2)) drop();
-      pending.push({ frame, arrived, move });
-      if (presenting) return;
-      presenting = true;
-      try {
-        // A slower source has already left a refresh free. Don't add another
-        // wait unless packets caught up or the sender is running at the cap.
-        const budget = interval + Math.max(jitterFloor, jitter);
-        const lowLatency = Number(settings.patience?.value) > 0 && Number(settings.patience?.value) <= 35;
-        const spaced = arrived - lastDraw >= interval && (frame.timestamp - lastStamp) / 1000 > budget;
-        if (!stacked && !lowLatency && !dragging() && !spaced && arrived - lastDraw < 2 * interval) {
-          await new Promise(requestAnimationFrame);
-        }
-        while (pending.length) {
-          const active = dragging();
-          // After a stall the decoder may deliver widely spaced pictures together.
-          // Bound both the wait for paint and the time covered by the queue.
-          lastDraw = performance.now();
-          if (pending.length > 1) {
-            const [first, latest] = pending;
-            const span = (latest.frame.timestamp - first.frame.timestamp) / 1000;
-            if (active || Math.max(lastDraw - first.arrived, span) > budget) drop();
-          }
-          const next = pending.shift(), current = generation;
-          lastStamp = next.frame.timestamp;
-          if (stacked && directGL) {
-            const cost = await directGL.drawStacked(next.frame, (w, h) => current === generation && resizeCanvas(w, h));
-            if (current === generation && decoded) {
-              decodeTime += cost;
-              context.drawImage(canvas, 0, 0);
-              if (drag.size) followDrag(next.move);
-              frames++;
-            }
-          } else if (stacked && unpacker) {
-            const cost = await unpacker(next.frame, (...args) => current === generation && draw(next.move, ...args));
-            if (current === generation && decoded) decodeTime += cost;
-          } else if (directGL) {
-            directGL.stacked = stacked;
-            context.drawImage(next.frame, 0, 0);
-            if (drag.size) followDrag(next.move);
-            frames++;
-            next.frame.close();
-            if (active || pending.length) await new Promise(requestAnimationFrame);
-          } else {
-            draw(next.move, next.frame, next.frame.displayWidth, next.frame.displayHeight);
-            next.frame.close();
-            if (active || pending.length) await new Promise(requestAnimationFrame);
-          }
-        }
-      } finally {
-        presenting = false;
-      }
+      return enqueue(frame, entry.move, arrived - entry.time, arrived);
     },
     error: () => {
       // Transient decode errors should reset and request a keyframe before disabling HEVC.
@@ -902,9 +944,10 @@ function videoPlayer(failed) {
           if (decoder.state === 'configured') decoder.reset();
           const record = data.subarray(VIDEO_HEAD);
           codec = data[0] & 0x0F;
-          // Where a frame's tag has its composition offset, a configuration's says whether pictures are stacked.
+          // Where a frame's tag has its composition offset, a configuration's says 0=4:2:0, 1=stacked 4:4:4, 2=native 4:4:4.
           stacked = data[2] === 1;
-          colourDetail = stacked ? 'full' : 'reduced';
+          native444 = data[2] === 2;
+          colourDetail = native444 ? 'full (native)' : stacked ? 'full' : 'reduced';
           const avc = () => 'avc1.' + [...record.subarray(1, 4)].map(byte => byte.toString(16).padStart(2, '0')).join('');
           decoder.configure({
             codec: codec === HEVC ? hevcCodec(record) : avc(),
@@ -944,6 +987,14 @@ function videoPlayer(failed) {
     close() {
       discard();
       if (decoder.state !== 'closed') decoder.close();
+    },
+    presentFrame(frame, move, ms) {
+      return enqueue(frame, move, ms, performance.now());
+    },
+    noteConfig(byte) {
+      stacked = byte === 1;
+      native444 = byte === 2;
+      colourDetail = native444 ? 'full (native)' : stacked ? 'full' : 'reduced';
     },
   };
 }
@@ -1182,11 +1233,13 @@ function datagramPath(port, fingerprint, token, take, failed) {
   let transport, writer, closed = false, timer = 0;
   (async () => {
     try {
-      const pinned = {
-        serverCertificateHashes: [{ algorithm: 'sha-256', value: bytes(fingerprint) }],
-        congestionControl: 'low-latency',
-      };
-      transport = new WebTransport(`https://${location.hostname}:${port}/`, pinned);
+      const url = `https://${location.hostname}:${port}/`;
+      const hashes = [{ algorithm: 'sha-256', value: bytes(fingerprint) }];
+      try {
+        transport = new WebTransport(url, { serverCertificateHashes: hashes, congestionControl: 'low-latency' });
+      } catch {
+        transport = new WebTransport(url, { serverCertificateHashes: hashes });
+      }
       // Some failures settle only closed. Observe both promises from the start.
       const ready = await Promise.race([transport.ready.then(() => true), transport.closed.then(() => false)]);
       if (closed || !ready) throw Error();
@@ -1463,8 +1516,9 @@ function showStatistics(frames, parts, received, allowed, heldBack, way) {
     ? ` (browser requested ${Math.round(width * ratio)} × ${Math.round(height * ratio)})` : '';
   const percent = Math.round(ratio * 100);
   const scale = Number.isFinite(windowsScale) ? `, Windows scale ${windowsScale}%${windowsScale !== percent ? ` (${percent}% requested)` : ''}` : '';
+  const extra = [host.encoder, host.loss > 0 ? `loss ${host.loss.toFixed(1)}%` : '', Number.isFinite(host.rttMin) ? `RTT ${Math.round(host.rttMin)}/${Math.round(parts.network * 2)} ms` : ''].filter(Boolean).join(' · ');
   statOut.picture.textContent =
-    `${canvas.width} × ${canvas.height}${requested}${scale}, ${colourDetail} colour detail, ${way}, up to ${limit}`;
+    `${canvas.width} × ${canvas.height}${requested}${scale}, ${colourDetail} colour detail, ${way}, up to ${limit}${extra ? `, ${extra}` : ''}`;
   statOut.notice.textContent = `This connection carries about ${limit}. Moving pictures are softened so the session stays responsive.`;
   // A phone's pill is short enough to leave the trackpad's buttons beside it free; in the trackpad's column it
   // says only what the menu below it does not: no way, a state without its numbers, a transfer alone.
@@ -1895,11 +1949,14 @@ if (typeof ResizeObserver === 'function') new ResizeObserver(reportDisplay).obse
 visualViewport?.addEventListener('resize', reportDisplay);
 
 // Inline Blob Web Worker running WebTransport datagrams + Cauchy GF(256) FEC pieceJoiner off the main thread.
-function workerDatagramPath(port, fingerprint, token, onPiece, onAudio, onBytes, onFailed) {
+function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig, onAudio, onBytes, onFailed, onDecodeError) {
   if (typeof Worker !== 'function' || !window.WebTransport || typeof Blob !== 'function') return null;
   try {
     const src = `
+      const FLV_SIGNATURE = ${FLV_SIGNATURE}, FLV_HEADER = ${FLV_HEADER}, TAG_TAIL = ${TAG_TAIL};
       const VIDEO = ${VIDEO}, SOUND = ${SOUND}, TAG_HEAD = ${TAG_HEAD}, DATA = ${DATA}, VIDEO_HEAD = ${VIDEO_HEAD};
+      const AVC = ${AVC}, HEVC = ${HEVC}, MASK24 = ${MASK24};
+      const DECODE_BACKLOG = ${DECODE_BACKLOG}, DECODE_LIMIT = ${DECODE_LIMIT}, MAX_DECODE_ERRORS = ${MAX_DECODE_ERRORS};
       const PAIRED = ${PAIRED}, EXTRA_ROW = ${EXTRA_ROW}, HEAD = ${HEAD}, NOTHING = ${NOTHING};
       const DATAGRAM_BACKLOG = ${DATAGRAM_BACKLOG}, TOKEN_LENGTH = ${TOKEN_LENGTH}, STATUS_KIND = ${STATUS_KIND};
       const DATAGRAM_LENGTH = ${DATAGRAM_LENGTH}, AGAIN = ${AGAIN};
@@ -1908,6 +1965,7 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onAudio, onBytes,
       const read16 = (b, i) => b[i] << 8 | b[i + 1];
       const read24 = (b, i) => b[i] << 16 | b[i + 1] << 8 | b[i + 2];
       const read32 = (b, i) => (b[i] << 24 | b[i + 1] << 16 | b[i + 2] << 8 | b[i + 3]) >>> 0;
+      ${hevcCodec.toString()}
       const products = Array.from({ length: FIELD_SIZE }, (_, a) => {
         const row = new Uint8Array(FIELD_SIZE);
         for (let b = 1; b < FIELD_SIZE; b++) {
@@ -1924,6 +1982,89 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onAudio, onBytes,
       const after = ${after.toString()};
       ${pieceJoiner.toString()}
       let transport, writer, closed = false, timer = 0, identity, moveBuf, statusBuf;
+      let vdec = null, vActive = false, vSubmitted = [], vCodec = AVC, vErrors = 0;
+      const hasVDec = typeof VideoDecoder === 'function' && typeof EncodedVideoChunk === 'function';
+      const resetVDec = (askRefresh = false) => {
+        vActive = false;
+        vSubmitted.length = 0;
+        if (vdec && vdec.state !== 'closed') { try { vdec.close(); } catch {} }
+        vdec = null;
+        if (askRefresh && !closed) postMessage({ t: 'vr' });
+      };
+      const ensureVDec = () => {
+        if (vdec) return vdec;
+        vdec = new VideoDecoder({
+          output(frame) {
+            vErrors = 0;
+            const entry = vSubmitted.shift();
+            if (!entry || closed) { frame.close(); return; }
+            postMessage({ t: 'vf', f: frame, m: entry.m, d: performance.now() - entry.t }, [frame]);
+          },
+          error() {
+            if (++vErrors < MAX_DECODE_ERRORS) resetVDec(true);
+            else {
+              resetVDec();
+              if (!closed) postMessage({ t: 've', hevc: vCodec === HEVC });
+            }
+          },
+        });
+        return vdec;
+      };
+      const feedWorker = bytes => {
+        if (!hasVDec) return false;
+        let at = bytes[0] === FLV_SIGNATURE ? FLV_HEADER : 0;
+        if (bytes[at] !== VIDEO && bytes[at] !== DATA) return false;
+        let handled = false;
+        while (at + TAG_HEAD <= bytes.length) {
+          const size = read24(bytes, at + 1);
+          const end = at + TAG_HEAD + size;
+          if (end > bytes.length) break;
+          if (bytes[at] === VIDEO) {
+            const data = bytes.subarray(at + TAG_HEAD, end);
+            if (data[1] === 0) {
+              if (data[2] === 1) { resetVDec(); return false; } // stacked 4:4:4 stays on main thread GL unpack
+              try {
+                const record = data.subarray(VIDEO_HEAD);
+                vCodec = data[0] & 0x0F;
+                const d = ensureVDec();
+                if (d.state === 'configured') d.reset();
+                vSubmitted.length = 0;
+                vErrors = 0;
+                d.configure({
+                  codec: vCodec === HEVC ? hevcCodec(record) : 'avc1.' + [...record.subarray(1, 4)].map(b => b.toString(16).padStart(2, '0')).join(''),
+                  description: record,
+                  optimizeForLatency: true,
+                  colorSpace: { primaries: 'bt709', transfer: 'iec61966-2-1', matrix: 'bt709', fullRange: true },
+                });
+                vActive = true;
+                postMessage({ t: 'vc', c: data[2] });
+                handled = true;
+              } catch { resetVDec(); return false; }
+            } else {
+              if (!vActive || !vdec || vdec.state !== 'configured') return false;
+              const now = performance.now();
+              if (vSubmitted.length >= DECODE_BACKLOG || (vSubmitted.length && now - vSubmitted[0].t > DECODE_LIMIT)) {
+                resetVDec(true);
+                return true;
+              }
+              vSubmitted.push({ t: now, m: read24(bytes, at + 8) });
+              try {
+                vdec.decode(new EncodedVideoChunk({
+                  type: data[0] >> 4 === 1 ? 'key' : 'delta',
+                  timestamp: (bytes[at + 7] * (MASK24 + 1) + read24(bytes, at + 4)) * 1000,
+                  data: data.subarray(VIDEO_HEAD),
+                }));
+                handled = true;
+              } catch {
+                resetVDec(true);
+                return true;
+              }
+            }
+          }
+          at = end + TAG_TAIL;
+        }
+        return handled;
+      };
       const write = (buf, kind, first, second) => {
         if (!writer || closed) return;
         buf[TOKEN_LENGTH] = kind;
@@ -1934,6 +2075,7 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onAudio, onBytes,
         writer.write(buf).catch(() => {});
       };
       const joiner = pieceJoiner(bytes => {
+        if (feedWorker(bytes)) return;
         const copy = bytes.slice();
         postMessage({ t: 'v', b: copy.buffer }, [copy.buffer]);
       }, () => {
@@ -1948,10 +2090,13 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onAudio, onBytes,
           statusBuf = new Uint8Array(DATAGRAM_LENGTH); statusBuf.set(identity);
           try {
             if (typeof WebTransport === 'undefined') throw Error();
-            transport = new WebTransport('https://' + data.host + ':' + data.port + '/', {
-              serverCertificateHashes: [{ algorithm: 'sha-256', value: bytes(data.fp) }],
-              congestionControl: 'low-latency',
-            });
+            const url = 'https://' + data.host + ':' + data.port + '/';
+            const hashes = [{ algorithm: 'sha-256', value: bytes(data.fp) }];
+            try {
+              transport = new WebTransport(url, { serverCertificateHashes: hashes, congestionControl: 'low-latency' });
+            } catch {
+              transport = new WebTransport(url, { serverCertificateHashes: hashes });
+            }
             const ready = await Promise.race([transport.ready.then(() => true), transport.closed.then(() => false)]);
             if (closed || !ready) throw Error();
             const d = transport.datagrams;
@@ -1981,10 +2126,12 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onAudio, onBytes,
         } else if (data.t === 'm') {
           write(moveBuf, data.k, data.c, data.p);
         } else if (data.t === 'r') {
+          resetVDec();
           joiner.restart(data.n);
         } else if (data.t === 'c') {
           closed = true;
           clearTimeout(timer);
+          resetVDec();
           joiner.close();
           try { transport?.close(); } catch {}
         }
@@ -1995,6 +2142,10 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onAudio, onBytes,
     URL.revokeObjectURL(url);
     worker.onmessage = ({ data }) => {
       if (data.t === 'v') onPiece(new Uint8Array(data.b));
+      else if (data.t === 'vf') onFrame(data.f, data.m, data.d);
+      else if (data.t === 'vc') onConfig(data.c);
+      else if (data.t === 'vr') send('refresh');
+      else if (data.t === 've') onDecodeError(data.hevc);
       else if (data.t === 'a') onAudio(new Uint8Array(data.b));
       else if (data.t === 'b') onBytes(data.n);
       else if (data.t === 'f') onFailed();
@@ -2026,11 +2177,12 @@ function connect(retrying = false) {
   const ws = socket = openSocket();
   // Retry HEVC failures with H.264, the last available codec.
   let undecoded = false;
-  const video = videoPlayer(onHevc => {
+  const onDecodeFail = onHevc => {
     if (onHevc) decodesHevc = Promise.resolve(false);
     else undecoded = true;
     ws.close();
-  }), sound = soundPlayer();
+  };
+  const video = videoPlayer(onDecodeFail), sound = soundPlayer();
   let live = false, refused = false;
   greeted = false;
   let bytes = 0, received = 0, roundTrip = 0, quietest = Infinity;
@@ -2123,7 +2275,7 @@ function connect(retrying = false) {
       else if (transfer.late) transfer.rate = Math.max(UPLOAD_LEAST, transfer.rate * UPLOAD_CUT);
       transfer.late = late;
     },
-    stats(encode, send, kbps, heldBack) { host = { encode, send, kbps, heldBack }; },
+    stats(encode, send, kbps, heldBack, encoder = '', loss = 0) { host = { encode, send, kbps, heldBack, encoder, loss, rttMin: quietest < Infinity ? quietest : undefined }; },
     // Files copied on the host, which may be downloaded; the header of one coming down; one saved on the host
     // from an upload; and why an upload or download stopped.
     files(list) { offer = list; showTransfer(); },
@@ -2149,9 +2301,26 @@ function connect(retrying = false) {
       path?.close();
       path = workerDatagramPath(port, fingerprint, token,
         piece => { byUdp = true; show(piece); },
+        (frame, move, ms) => {
+          byUdp = true;
+          if (!live) {
+            live = true;
+            retryUntil = 0;
+            ended = '';
+            showProblems();
+            document.body.classList.remove('waiting');
+            setConnected(true);
+            if (TOUCH) place();
+            try { localStorage.password = login.password.value; } catch {}
+            if (!TOUCH) offerClipboard();
+          }
+          video.presentFrame(frame, move, ms);
+        },
+        byte => { byUdp = true; video.noteConfig(byte); },
         hear,
         n => { bytes += n; },
-        () => send('udp'));
+        () => send('udp'),
+        onDecodeFail);
       if (!path) {
         path = datagramPath(port, fingerprint, token, datagram => {
           if (datagram[0] === SOUND) return hear(datagram);
@@ -2798,6 +2967,7 @@ settings.onchange = event => {
   const { name } = event.target;
   showChoices();
   if (name === 'bitrate' || name === 'patience') send(name, +settings[name].value);  // take effect in the running stream
+  else if (name === 'sharpness') {} // applied live on the next frame in the WebGL2 CAS shader
   else if (name !== 'pin' && name !== 'shown' && connected()) connect();              // the others when the capture starts
 };
 $('pill').onclick = () => showPanel(settings.hidden);

@@ -68,6 +68,7 @@ impl Login {
             screen: login["screen"].as_str().filter(|name| !name.is_empty()).map(str::to_owned),
             virtual_window: None,
             hevc: login["hevc"] == true,
+            hevc444: login["hevc444"] == true,
         };
         Self {
             auto_cursor: login["cursor"] == "auto",

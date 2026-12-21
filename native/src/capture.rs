@@ -31,6 +31,8 @@ pub struct Settings {
     pub virtual_window: Option<crate::screen::Window>,
     /// The client decodes HEVC, which the GPU's encoder then uses where it has it.
     pub hevc: bool,
+    /// The client decodes native HEVC RExt 4:4:4 (`hvc1.4.*`).
+    pub hevc444: bool,
 }
 
 /// The heights, largest first, that the stream shrinks a picture to a step at a time while the link is weak.
@@ -117,6 +119,8 @@ pub struct Shared {
     pub coarse: AtomicU32,
     /// Dynamic client viewport cap (longer side in device pixels) updated live in Auto mode.
     pub longest: AtomicU32,
+    /// Active codec/encoder label shown in the client diagnostics panel (e.g. "HEVC 4:4:4 · nvenc").
+    pub encoder_info: std::sync::Mutex<String>,
 }
 
 /// What the pointer looks like: rows of pixels, each red, green, blue and how opaque it is, and the place in
