@@ -119,6 +119,9 @@ pub fn run(stream: &mut Stream) -> Result<(), String> {
     let mut cursor_seed: c_int = -1;
     let mut cursor_buf = vec![0u8; 128 * 128 * 4];
     while stream.wanted() {
+        if stream.sync_screen() {
+            break;
+        }
         let layout = (super::DISPLAY_REVISION.load(Ordering::Relaxed), DISPLAY.load(Ordering::SeqCst));
         if !reuse_display(checked, layout, stream.shared.granted_screen.is_some()) {
             if super::display(stream) != Ok(display) || pixels(display) != size {

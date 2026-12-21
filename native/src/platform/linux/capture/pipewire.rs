@@ -14,7 +14,12 @@ type Recast<'a> = &'a mut dyn FnMut(&Stream) -> Result<u32, String>;
 
 /// Feeds the pictures of PipeWire node `node` to the stream until the stream is no longer wanted or the
 /// desktop, named for the error message, ends the cast.
-pub fn run(mut node: u32, mut stream: Stream, desktop: &str, mut retry: Option<Recast<'_>>) -> Result<(), String> {
+pub fn run(
+    mut node: u32,
+    mut stream: Stream,
+    desktop: &str,
+    mut retry: Option<Recast<'_>>,
+) -> Result<Option<Stream>, String> {
     let size = stream.settings.virtual_window.map_or((0, 0), |window| window.pixels());
     let mut allow_dmabuf = stream.can_import_gpu();
     let open =
@@ -24,6 +29,9 @@ pub fn run(mut node: u32, mut stream: Stream, desktop: &str, mut retry: Option<R
     let started = Instant::now();
     let mut due = started;
     while stream.wanted() {
+        if stream.sync_screen() {
+            return Ok(Some(stream));
+        }
         match screen.next(stream.patience()) {
             Ok(Some(Frame::Cpu(picture))) => {
                 retry = None;
@@ -76,7 +84,10 @@ pub fn run(mut node: u32, mut stream: Stream, desktop: &str, mut retry: Option<R
             }
         }
     }
-    stream.ended.take().unwrap_or(Ok(()))
+    match stream.ended.take() {
+        Some(Err(e)) => Err(e),
+        _ => Ok(None),
+    }
 }
 
 #[repr(C)]

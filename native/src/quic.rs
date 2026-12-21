@@ -69,13 +69,16 @@ const TOLD: usize = 8;
 const STATUS: u8 = 0;
 const SCROLL: u8 = 1;
 const REL: u8 = 2;
-const FIRST_MOVE: u8 = 3;
+const GAMEPAD: u8 = 3;
+const FIRST_MOVE: u8 = 4;
 pub const NOTHING: u32 = u32::MAX;
 
 /// What a session does with a move of the pointer that came over UDP: its count, x and y.
 pub type Moved = Box<dyn Fn(u32, u16, u16) + Send + Sync>;
 /// What a session does with a scroll or relative pointer delta that came over UDP: (dx/h, dy/v).
 pub type Delta = Box<dyn Fn(i32, i32) + Send + Sync>;
+/// What a session does with a gamepad state datagram: (buttons, [lx, ly, rx, ry], [lt, rt]).
+pub type Gamepad = Box<dyn Fn(u16, [i8; 4], [u8; 2]) + Send + Sync>;
 /// A client says how it is doing many times a second. One that has said nothing for this long cannot be
 /// reached this way any more, or its page is hidden and its browser lets it do little; one whose page is in
 /// sight, as it says over its connection, cannot be reached this way after a shorter silence.
@@ -308,6 +311,7 @@ pub struct Link {
     moved: Mutex<Option<(u8, Moved)>>,
     scrolled: Mutex<Option<Delta>>,
     reled: Mutex<Option<Delta>>,
+    gamepad: Mutex<Option<Gamepad>>,
     over: AtomicBool,
 }
 
@@ -430,6 +434,10 @@ impl Link {
         *self.reled.lock().unwrap() = Some(reled);
     }
 
+    pub fn on_gamepad(&self, gamepad: Gamepad) {
+        *self.gamepad.lock().unwrap() = Some(gamepad);
+    }
+
     /// Only accept moves following this button transition once the reliable input has been injected.
     /// A premature datagram still has its ordered copy on the WebSocket.
     pub fn button(&self) {
@@ -449,6 +457,7 @@ impl Link {
         *self.moved.lock().unwrap() = None;
         *self.scrolled.lock().unwrap() = None;
         *self.reled.lock().unwrap() = None;
+        *self.gamepad.lock().unwrap() = None;
         self.over.store(true, Ordering::Relaxed);
         self.shared.links_dirty.store(true, Ordering::Relaxed);
         self.shared.waker.wake();
@@ -526,6 +535,7 @@ impl Endpoint {
             moved: None.into(),
             scrolled: None.into(),
             reled: None.into(),
+            gamepad: None.into(),
             over: false.into(),
         });
         self.shared.links.lock().unwrap().push(link.clone());
@@ -574,6 +584,14 @@ impl Client {
             REL => {
                 if let Some(reled) = &*link.reled.lock().unwrap() {
                     reled((value >> 32) as u32 as i32, value as u32 as i32);
+                }
+            }
+            GAMEPAD => {
+                if let Some(gamepad) = &*link.gamepad.lock().unwrap() {
+                    let buttons = u16::from_be_bytes([bytes[0], bytes[1]]);
+                    let axes = [bytes[2] as i8, bytes[3] as i8, bytes[4] as i8, bytes[5] as i8];
+                    let triggers = [bytes[6], bytes[7]];
+                    gamepad(buttons, axes, triggers);
                 }
             }
             kind => {

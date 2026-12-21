@@ -9,6 +9,9 @@
 #include <pthread.h>
 #include <string.h>
 #include <time.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #include "encoder.h"
 #include "nal.h"
 
@@ -24,7 +27,12 @@ struct nvenc {
     NV_ENC_INPUT_PTR input;
     NV_ENC_OUTPUT_PTR output;
     uint32_t input_pitch;
-    int width, height, chroma444;
+    int width, height, chroma444, bit10;
+    /* Direct GPU-to-NVENC zero-copy surface (CUDA ARGB registered resource). */
+    CUdeviceptr gpu_devptr;
+    size_t gpu_pitch;
+    NV_ENC_REGISTERED_PTR gpu_reg;
+    int gpu_pending;
     /* The id of the last keyframe, before which nothing is kept, and of the last frame, -1 before the first;
        and how many of the last frames are kept. */
     int64_t keyframe, last;
@@ -127,15 +135,17 @@ static void configure_h264(NV_ENC_CONFIG *config, int intra_refresh)
     describe_colours(&h264->h264VUIParameters);
 }
 
-static void configure_hevc(NV_ENC_CONFIG *config, int width, int height, int chroma444)
+static void configure_hevc(NV_ENC_CONFIG *config, int width, int height, int chroma444, int bit10)
 {
-    config->profileGUID = chroma444 ? NV_ENC_HEVC_PROFILE_FREXT_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
+    config->profileGUID = chroma444 ? NV_ENC_HEVC_PROFILE_FREXT_GUID
+                                    : (bit10 ? NV_ENC_HEVC_PROFILE_MAIN10_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID);
     NV_ENC_CONFIG_HEVC *hevc = &config->encodeCodecConfig.hevcConfig;
     hevc->level = NV_ENC_LEVEL_HEVC_51;
     hevc->tier = NV_ENC_TIER_HEVC_MAIN;
     hevc->idrPeriod = NVENC_INFINITE_GOPLENGTH;
     hevc->disableSPSPPS = 1;
     hevc->chromaFormatIDC = chroma444 ? 3 : 1;
+    hevc->pixelBitDepthMinus8 = bit10 ? 2 : 0;
     hevc->sliceMode = 3;
     hevc->sliceModeData = 1;
     hevc->maxNumRefFramesInDPB = hevc_kept_frames(width, height);
@@ -199,6 +209,10 @@ static void nvenc_close(struct encoder *base)
             NV_ENC_PIC_PARAMS end = { .version = NV_ENC_PIC_PARAMS_VER, .encodePicFlags = NV_ENC_PIC_FLAG_EOS };
             api.nvEncEncodePicture(encoder->session, &end);
         }
+        if (encoder->gpu_reg)
+            api.nvEncUnregisterResource(encoder->session, encoder->gpu_reg);
+        if (encoder->gpu_devptr)
+            cuda->cuMemFree(encoder->gpu_devptr);
         if (encoder->output)
             api.nvEncDestroyBitstreamBuffer(encoder->session, encoder->output);
         if (encoder->input)
@@ -209,6 +223,148 @@ static void nvenc_close(struct encoder *base)
     nal_units_free(&encoder->unit);
     free(encoder);
     give_turn();
+}
+
+/* Lazily allocate a CUDA device ARGB surface and register it with NVENC for zero-copy input. */
+static int nvenc_ensure_gpu_surface(struct nvenc *encoder)
+{
+    if (encoder->gpu_reg)
+        return 0;
+    CUdeviceptr dev = 0;
+    size_t pitch = 0;
+    if (cuda->cuMemAllocPitch(&dev, &pitch, (size_t)encoder->width * 4, (size_t)encoder->height, 16) != CUDA_SUCCESS)
+        return -1;
+    NV_ENC_REGISTER_RESOURCE reg = {
+        .version = NV_ENC_REGISTER_RESOURCE_VER,
+        .resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
+        .width = (uint32_t)encoder->width,
+        .height = (uint32_t)encoder->height,
+        .pitch = (uint32_t)pitch,
+        .resourceToRegister = (void *)(uintptr_t)dev,
+        .bufferFormat = NV_ENC_BUFFER_FORMAT_ARGB,
+        .bufferUsage = NV_ENC_INPUT_IMAGE,
+    };
+    if (api.nvEncRegisterResource(encoder->session, &reg) != NV_ENC_SUCCESS) {
+        cuda->cuMemFree(dev);
+        return -1;
+    }
+    encoder->gpu_devptr = dev;
+    encoder->gpu_pitch = pitch;
+    encoder->gpu_reg = reg.registeredResource;
+    return 0;
+}
+
+/* Direct GPU-to-NVENC import: D3D11 texture interop on Windows, CUDA external opaque FD on Linux. */
+static int nvenc_import_gpu_picture(struct encoder *base, const struct gpu_picture *pic)
+{
+    struct nvenc *encoder = (struct nvenc *)base;
+    if (!pic || !pic->handle || pic->stacked || pic->width != encoder->width || pic->height != encoder->height
+        || encoder->bit10)
+        return -1;
+    int rc = -1;
+    enter();
+    if (nvenc_ensure_gpu_surface(encoder) != 0)
+        goto out;
+#ifdef _WIN32
+    CUgraphicsResource res = NULL;
+    if (cuda->cuGraphicsD3D11RegisterResource(&res, pic->handle, 0) != CUDA_SUCCESS)
+        goto out;
+    if (cuda->cuGraphicsMapResources(1, &res, NULL) == CUDA_SUCCESS) {
+        CUarray arr = NULL;
+        if (cuda->cuGraphicsSubResourceGetMappedArray(&arr, res, 0, 0) == CUDA_SUCCESS) {
+            CUDA_MEMCPY2D copy = {
+                .srcMemoryType = CU_MEMORYTYPE_ARRAY,
+                .srcArray = arr,
+                .dstMemoryType = CU_MEMORYTYPE_DEVICE,
+                .dstDevice = encoder->gpu_devptr,
+                .dstPitch = encoder->gpu_pitch,
+                .WidthInBytes = (size_t)encoder->width * 4,
+                .Height = (size_t)encoder->height,
+            };
+            if (cuda->cuMemcpy2D(&copy) == CUDA_SUCCESS) {
+                encoder->gpu_pending = 1;
+                rc = 0;
+            }
+        }
+        cuda->cuGraphicsUnmapResources(1, &res, NULL);
+    }
+    cuda->cuGraphicsUnregisterResource(res);
+#else
+    if (!cuda->cuImportExternalMemory || !cuda->cuExternalMemoryGetMappedBuffer || !cuda->cuDestroyExternalMemory)
+        goto out;
+    const struct gpu_buffer *buf = (const struct gpu_buffer *)pic->handle;
+    if (buf->fd < 0 || buf->pitch == 0)
+        goto out;
+    int dup_fd = dup(buf->fd);
+    if (dup_fd < 0)
+        goto out;
+    unsigned long long total = (unsigned long long)buf->offset + (unsigned long long)buf->pitch * (unsigned long long)pic->height;
+    CUDA_EXTERNAL_MEMORY_HANDLE_DESC desc = {
+        .type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
+        .handle.fd = dup_fd,
+        .size = total,
+    };
+    CUexternalMemory ext = NULL;
+    if (cuda->cuImportExternalMemory(&ext, &desc) != CUDA_SUCCESS) {
+        close(dup_fd);
+        goto out;
+    }
+    CUDA_EXTERNAL_MEMORY_BUFFER_DESC bdesc = {
+        .offset = buf->offset,
+        .size = (unsigned long long)buf->pitch * (unsigned long long)pic->height,
+    };
+    CUdeviceptr src_ptr = 0;
+    if (cuda->cuExternalMemoryGetMappedBuffer(&src_ptr, ext, &bdesc) == CUDA_SUCCESS) {
+        CUDA_MEMCPY2D copy = {
+            .srcMemoryType = CU_MEMORYTYPE_DEVICE,
+            .srcDevice = src_ptr,
+            .srcPitch = buf->pitch,
+            .dstMemoryType = CU_MEMORYTYPE_DEVICE,
+            .dstDevice = encoder->gpu_devptr,
+            .dstPitch = encoder->gpu_pitch,
+            .WidthInBytes = (size_t)encoder->width * 4,
+            .Height = (size_t)encoder->height,
+        };
+        if (cuda->cuMemcpy2D(&copy) == CUDA_SUCCESS) {
+            encoder->gpu_pending = 1;
+            rc = 0;
+        }
+        cuda->cuMemFree(src_ptr);
+    }
+    cuda->cuDestroyExternalMemory(ext);
+#endif
+out:
+    leave();
+    return rc;
+}
+
+/* Self-test helper: upload packed ARGB host pixels directly into the registered CUDA device surface
+   so live GPU tests exercise cuMemAllocPitch + nvEncRegisterResource + nvEncMapInputResource. */
+int nvenc_stage_cuda_argb_for_test(struct encoder *base, const uint8_t *argb, int stride)
+{
+    struct nvenc *encoder = (struct nvenc *)base;
+    if (!encoder || !argb || encoder->bit10 || encoder->base.ops != &nvenc_ops)
+        return -1;
+    int rc = -1;
+    enter();
+    if (nvenc_ensure_gpu_surface(encoder) == 0) {
+        CUDA_MEMCPY2D copy = {
+            .srcMemoryType = CU_MEMORYTYPE_HOST,
+            .srcHost = argb,
+            .srcPitch = (size_t)stride,
+            .dstMemoryType = CU_MEMORYTYPE_DEVICE,
+            .dstDevice = encoder->gpu_devptr,
+            .dstPitch = encoder->gpu_pitch,
+            .WidthInBytes = (size_t)encoder->width * 4,
+            .Height = (size_t)encoder->height,
+        };
+        if (cuda->cuMemcpy2D(&copy) == CUDA_SUCCESS) {
+            encoder->gpu_pending = 1;
+            rc = 0;
+        }
+    }
+    leave();
+    return rc;
 }
 
 struct encoder *nvenc_open(const struct encoder_setup *setup)
@@ -253,14 +409,18 @@ struct encoder *nvenc_open(const struct encoder_setup *setup)
         set_rate(&config->rcParams, kbps, BUFFER_KBITS(kbps, setup->buffer), setup->quality);
         int chroma444 = hevc && setup->chroma444
             && nvenc_cap(encoder->session, NV_ENC_CODEC_HEVC_GUID, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE);
+        int bit10 = hevc && setup->bit10
+            && nvenc_cap(encoder->session, NV_ENC_CODEC_HEVC_GUID, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE);
         if (hevc)
-            configure_hevc(config, width, height, chroma444);
+            configure_hevc(config, width, height, chroma444, bit10);
         else {
             int intra_refresh = nvenc_cap(encoder->session, NV_ENC_CODEC_H264_GUID, NV_ENC_CAPS_SUPPORT_INTRA_REFRESH);
             configure_h264(config, intra_refresh);
         }
         encoder->chroma444 = chroma444;
+        encoder->bit10 = bit10;
         encoder->base.chroma444 = chroma444;
+        encoder->base.bit10 = bit10;
         encoder->base.codec = hevc ? CODEC_HEVC : CODEC_H264;
         /* Chromium can stop presenting after a gap in NVENC H.264 frame numbers,
            even if the driver invalidated the lost references. Restart at an IDR. */
@@ -280,7 +440,9 @@ struct encoder *nvenc_open(const struct encoder_setup *setup)
             .enablePTD = 1, /* the encoder decides each picture's type */
             .encodeConfig = config,
         };
-        NV_ENC_BUFFER_FORMAT fmt = encoder->chroma444 ? NV_ENC_BUFFER_FORMAT_YUV444 : NV_ENC_BUFFER_FORMAT_IYUV;
+        NV_ENC_BUFFER_FORMAT fmt = encoder->bit10
+            ? (encoder->chroma444 ? NV_ENC_BUFFER_FORMAT_YUV444_10BIT : NV_ENC_BUFFER_FORMAT_YUV420_10BIT)
+            : (encoder->chroma444 ? NV_ENC_BUFFER_FORMAT_YUV444 : NV_ENC_BUFFER_FORMAT_IYUV);
         NV_ENC_CREATE_INPUT_BUFFER input = {
             .version = NV_ENC_CREATE_INPUT_BUFFER_VER,
             .width = width,
@@ -347,44 +509,100 @@ static int nvenc_encode(struct encoder *base, const struct encode_request *reque
         recover = api.nvEncInvalidateRefFrames && api.nvEncInvalidateRefFrames(encoder->session, (uint64_t)lost) == NV_ENC_SUCCESS;
 
     if (request->planes[0]) {
+        encoder->gpu_pending = 0;
         NV_ENC_LOCK_INPUT_BUFFER input = { .version = NV_ENC_LOCK_INPUT_BUFFER_VER, .inputBuffer = encoder->input };
         if (api.nvEncLockInputBuffer(encoder->session, &input) != NV_ENC_SUCCESS)
             goto done;
         encoder->input_pitch = input.pitch;
-        /* The driver's buffer holds the planes one after another; its rows are `pitch` apart for the first plane and
-           half that for the colour planes. */
         uint8_t *to = input.bufferDataPtr;
-        for (int plane = 0; plane < 3; plane++) {
-            int divisor = (plane == 0 || encoder->chroma444) ? 1 : 2;
-            int width = encoder->width / divisor, height = encoder->height / divisor, pitch = (int)input.pitch / divisor;
-            if (pitch == width) {
-                size_t plane_bytes = (size_t)width * height;
-                memcpy(to, request->planes[plane], plane_bytes);
-                to += plane_bytes;
-            } else {
-                for (int row = 0; row < height; row++, to += pitch)
-                    memcpy(to, request->planes[plane] + (size_t)row * width, width);
+        if (encoder->bit10 && !encoder->chroma444) {
+            /* Semi-planar P010 (10-bit samples in MSBs of uint16_t): Y plane then interleaved UV plane. */
+            int w = encoder->width, h = encoder->height, pitch_u16 = (int)input.pitch / 2;
+            uint16_t *dy = (uint16_t *)to;
+            for (int y = 0; y < h; y++) {
+                const uint8_t *src = request->planes[0] + (size_t)y * w;
+                uint16_t *dst = dy + (size_t)y * pitch_u16;
+                for (int x = 0; x < w; x++)
+                    dst[x] = (uint16_t)src[x] << 8;
+            }
+            uint16_t *duv = dy + (size_t)h * pitch_u16;
+            int hw = w / 2, hh = h / 2;
+            for (int y = 0; y < hh; y++) {
+                const uint8_t *su = request->planes[1] + (size_t)y * hw;
+                const uint8_t *sv = request->planes[2] + (size_t)y * hw;
+                uint16_t *dst = duv + (size_t)y * pitch_u16;
+                for (int x = 0; x < hw; x++) {
+                    dst[x * 2] = (uint16_t)su[x] << 8;
+                    dst[x * 2 + 1] = (uint16_t)sv[x] << 8;
+                }
+            }
+        } else if (encoder->bit10) {
+            /* Planar YUV444 10-bit (10-bit samples in MSBs of uint16_t). */
+            int w = encoder->width, h = encoder->height, pitch_u16 = (int)input.pitch / 2;
+            for (int plane = 0; plane < 3; plane++) {
+                uint16_t *dp = (uint16_t *)(to + (size_t)plane * h * input.pitch);
+                for (int y = 0; y < h; y++) {
+                    const uint8_t *src = request->planes[plane] + (size_t)y * w;
+                    uint16_t *dst = dp + (size_t)y * pitch_u16;
+                    for (int x = 0; x < w; x++)
+                        dst[x] = (uint16_t)src[x] << 8;
+                }
+            }
+        } else {
+            /* The driver's buffer holds the planes one after another; its rows are `pitch` apart for the first plane and
+               half that for the colour planes. */
+            for (int plane = 0; plane < 3; plane++) {
+                int divisor = (plane == 0 || encoder->chroma444) ? 1 : 2;
+                int width = encoder->width / divisor, height = encoder->height / divisor, pitch = (int)input.pitch / divisor;
+                if (pitch == width) {
+                    size_t plane_bytes = (size_t)width * height;
+                    memcpy(to, request->planes[plane], plane_bytes);
+                    to += plane_bytes;
+                } else {
+                    for (int row = 0; row < height; row++, to += pitch)
+                        memcpy(to, request->planes[plane] + (size_t)row * width, width);
+                }
             }
         }
         api.nvEncUnlockInputBuffer(encoder->session, encoder->input);
+    }
+
+    NV_ENC_INPUT_PTR enc_in = encoder->input;
+    uint32_t enc_pitch = encoder->input_pitch;
+    NV_ENC_BUFFER_FORMAT enc_fmt = encoder->bit10
+        ? (encoder->chroma444 ? NV_ENC_BUFFER_FORMAT_YUV444_10BIT : NV_ENC_BUFFER_FORMAT_YUV420_10BIT)
+        : (encoder->chroma444 ? NV_ENC_BUFFER_FORMAT_YUV444 : NV_ENC_BUFFER_FORMAT_IYUV);
+    NV_ENC_MAP_INPUT_RESOURCE mapped = { .version = NV_ENC_MAP_INPUT_RESOURCE_VER };
+    int unmap = 0;
+    if (encoder->gpu_pending && encoder->gpu_reg) {
+        mapped.registeredResource = encoder->gpu_reg;
+        if (api.nvEncMapInputResource(encoder->session, &mapped) != NV_ENC_SUCCESS)
+            goto done;
+        enc_in = mapped.mappedResource;
+        enc_fmt = mapped.mappedBufferFmt;
+        enc_pitch = (uint32_t)encoder->gpu_pitch;
+        unmap = 1;
     }
 
     NV_ENC_PIC_PARAMS picture = {
         .version = NV_ENC_PIC_PARAMS_VER,
         .inputWidth = encoder->width,
         .inputHeight = encoder->height,
-        .inputPitch = encoder->input_pitch,
-        .inputBuffer = encoder->input,
+        .inputPitch = enc_pitch,
+        .inputBuffer = enc_in,
         .outputBitstream = encoder->output,
-        .bufferFmt = encoder->chroma444 ? NV_ENC_BUFFER_FORMAT_YUV444 : NV_ENC_BUFFER_FORMAT_IYUV,
+        .bufferFmt = enc_fmt,
         .pictureStruct = NV_ENC_PIC_STRUCT_FRAME,
         .inputTimeStamp = (uint64_t)request->id,
         .encodePicFlags = request->kind != ENCODE_NEXT && !recover ? NV_ENC_PIC_FLAG_FORCEIDR : 0,
     };
     NV_ENC_LOCK_BITSTREAM stream = { .version = NV_ENC_LOCK_BITSTREAM_VER, .outputBitstream = encoder->output };
     /* Locking the output waits until the frame is encoded. */
-    if (api.nvEncEncodePicture(encoder->session, &picture) != NV_ENC_SUCCESS || api.nvEncLockBitstream(encoder->session, &stream) != NV_ENC_SUCCESS)
+    if (api.nvEncEncodePicture(encoder->session, &picture) != NV_ENC_SUCCESS || api.nvEncLockBitstream(encoder->session, &stream) != NV_ENC_SUCCESS) {
+        if (unmap)
+            api.nvEncUnmapInputResource(encoder->session, mapped.mappedResource);
         goto done;
+    }
     size = nal_length_prefixed(&encoder->unit, stream.bitstreamBufferPtr, stream.bitstreamSizeInBytes, encoder->base.codec);
     *data = encoder->unit.bytes;
     *keyframe = stream.pictureType == NV_ENC_PIC_TYPE_IDR;
@@ -396,6 +614,8 @@ static int nvenc_encode(struct encoder *base, const struct encode_request *reque
         encoder->keyframe = request->id;
     encoder->last = request->id;
     api.nvEncUnlockBitstream(encoder->session, encoder->output);
+    if (unmap)
+        api.nvEncUnmapInputResource(encoder->session, mapped.mappedResource);
 done:
     leave();
     return size;
@@ -417,5 +637,5 @@ static int nvenc_set_rate(struct encoder *base, int kbps, int buffer_kbits, int 
 
 /* Pictures come in its planes only. */
 static const struct encoder_ops nvenc_ops = {
-    "nvenc", nvenc_headers, nvenc_encode, nvenc_set_rate, nvenc_close, NULL, NULL, NULL,
+    "nvenc", nvenc_headers, nvenc_encode, nvenc_set_rate, nvenc_close, NULL, NULL, nvenc_import_gpu_picture,
 };

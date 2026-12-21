@@ -151,6 +151,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
         patience: login.patience.into(),
         display_hz: login.display_hz.into(),
         screens: host.screens.clone(),
+        wanted_screen: Mutex::new(selected.clone()),
         ..Shared::default()
     });
     let told = Arc::new(FromClient {
@@ -176,9 +177,10 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
             let (outbox, shared) = (outbox.clone(), shared.clone());
             move || {
                 let sink = Box::new({
-                    let (outbox, layout, wanted) = (outbox.clone(), shared.screens.clone(), settings.screen.clone());
+                    let (outbox, layout, shared) = (outbox.clone(), shared.screens.clone(), shared.clone());
                     move |output: Output| match output {
                         Output::ScreenSize(width, height) => {
+                            let wanted = shared.wanted_screen.lock().ok().and_then(|g| g.clone());
                             if let Some((names, shown)) = screens(&layout, wanted.as_deref()) {
                                 outbox.push_json(&json!(["screens", names, shown]));
                             }
@@ -263,7 +265,8 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
             let screens = host.screens.current.lock().unwrap();
             if last.fetch_max(count, Ordering::Relaxed) < count {
                 mcp::take_over(&host);
-                let shown = screen::choose(&screens, selected.as_deref());
+                let wanted = shared.wanted_screen.lock().ok().and_then(|g| g.clone());
+                let shown = screen::choose(&screens, wanted.as_deref());
                 let (x, y) = shown.map_or((x, y), |screen| screen::place(screen, &screens, x, y));
                 let inject = || host.input.move_to(x, y);
                 if touch {
@@ -288,6 +291,12 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
             mcp::take_over(&host_r);
             host_r.input.move_rel(dx, dy);
             shared_r.wake_capture();
+        }));
+        let (host_g, shared_g) = (host.clone(), shared.clone());
+        link.on_gamepad(Box::new(move |buttons, axes, triggers| {
+            mcp::take_over(&host_g);
+            host_g.input.gamepad(buttons, axes, triggers);
+            shared_g.wake_capture();
         }));
     }
     let (mut held, mut pasted) = (HashSet::new(), Incoming::default());
@@ -327,7 +336,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
         }
         let Ok(Value::Array(parts)) = serde_json::from_slice(&message) else { continue };
         let number = |index: usize| parts.get(index).and_then(Value::as_i64).unwrap_or(0);
-        if matches!(parts.first().and_then(Value::as_str), Some("key" | "text" | "scroll" | "rel")) {
+        if matches!(parts.first().and_then(Value::as_str), Some("key" | "text" | "scroll" | "rel" | "gamepad")) {
             mcp::take_over(host);
         }
         match parts.first().and_then(Value::as_str) {
@@ -339,6 +348,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
                     held.remove(&code)
                 };
                 host.input.key(code, down);
+                shared.button_held.store(held.iter().any(|&c| typing::button(c)), Ordering::Relaxed);
                 shared.wake_capture();
                 if let Some(link) = &link
                     && typing::button(code)
@@ -357,6 +367,23 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
             }
             Some("scroll") => {
                 host.input.scroll(number(1) as i32, number(2) as i32);
+                shared.wake_capture();
+            }
+            Some("gamepad") => {
+                let buttons = number(1) as u16;
+                let axes = [number(2) as i8, number(3) as i8, number(4) as i8, number(5) as i8];
+                let triggers = [number(6).clamp(0, 255) as u8, number(7).clamp(0, 255) as u8];
+                host.input.gamepad(buttons, axes, triggers);
+                shared.wake_capture();
+            }
+            Some("screen") => {
+                let name = parts.get(1).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+                if let Ok(mut wanted) = shared.wanted_screen.lock() {
+                    *wanted = name.clone();
+                }
+                if let Some((names, shown)) = screens(&host.screens, name.as_deref()) {
+                    outbox.push_json(&json!(["screens", names, shown]));
+                }
                 shared.wake_capture();
             }
             Some("bitrate") => {

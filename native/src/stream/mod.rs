@@ -107,9 +107,10 @@ pub struct Stream {
     encoder: Option<Encoder>,
     adapt: Adapter,
     /// Whether the open encoder's pictures carry full colour detail stacked in twice the height, or natively
-    /// as 4:4:4 (e.g. HEVC RExt on Turing+ NVENC), and the scratch buffer for stacking.
+    /// as 4:4:4 (e.g. HEVC RExt on Turing+ NVENC), or 10-bit depth, and the scratch buffer for stacking.
     stacked: bool,
     native_444: bool,
+    bit10: bool,
     colour: Vec<u8>,
     /// Applied frame rate, quality and buffer. The active bitrate lives in settings.
     tuning: (u32, u32, u32),
@@ -148,6 +149,7 @@ impl Stream {
             adapt,
             stacked: false,
             native_444: false,
+            bit10: false,
             colour: Vec::new(),
             tuning: (0, 0, 0),
             refinements_left: 0,
@@ -167,6 +169,20 @@ impl Stream {
         if self.adapt.sync_priority(&mut self.settings, &self.shared, h, (w & !1, h & !1), now) {
             self.reopen = true;
         }
+    }
+
+    /// Picks up live monitor changes sent via `["screen", name]` without reconnecting.
+    pub fn sync_screen(&mut self) -> bool {
+        let Ok(wanted) = self.shared.wanted_screen.lock() else { return false };
+        if let Some(ref name) = *wanted {
+            let next = (!name.is_empty()).then(|| name.clone());
+            if next != self.settings.screen {
+                self.settings.screen = next;
+                self.reopen = true;
+                return true;
+            }
+        }
+        false
     }
 
     /// An agent may only see the display the user selected. Interactive viewers can fall back.
@@ -464,10 +480,26 @@ impl Stream {
         let mut encoder = None;
         self.native_444 = false;
         self.stacked = false;
-        if want_444 && self.settings.hevc && self.settings.hevc444 {
+        self.bit10 = false;
+        let want_10 = self.settings.hevc && self.settings.hevc10 && self.settings.bit10;
+        if !want_444 && self.settings.av1 {
+            let setup = Setup {
+                av1: 1,
+                hevc: self.settings.hevc as c_int,
+                buffer: buffer as c_int,
+                ..Setup::new(width, height, fps, kbps, self.adapt.effort)
+            };
+            if let Some(opened) = Encoder::open(setup)
+                && opened.codec == encode::Codec::Av1
+            {
+                encoder = Some(opened);
+            }
+        }
+        if encoder.is_none() && want_444 && self.settings.hevc && self.settings.hevc444 {
             let setup = Setup {
                 hevc: 1,
                 chroma444: 1,
+                bit10: want_10 as c_int,
                 buffer: buffer as c_int,
                 ..Setup::new(width, height, fps, kbps, self.adapt.effort)
             };
@@ -475,6 +507,7 @@ impl Stream {
                 && opened.chroma444
             {
                 self.native_444 = true;
+                self.bit10 = opened.bit10;
                 encoder = Some(opened);
             }
         }
@@ -485,10 +518,13 @@ impl Stream {
                 let encoded_height = if self.stacked { 2 * height } else { height };
                 let setup = Setup {
                     hevc: self.settings.hevc as c_int,
+                    bit10: (!self.stacked && want_10) as c_int,
                     buffer: buffer as c_int,
                     ..Setup::new(width, encoded_height, fps, kbps, self.adapt.effort)
                 };
-                Encoder::open(setup).ok_or("could not open the encoder")?
+                let opened = Encoder::open(setup).ok_or("could not open the encoder")?;
+                self.bit10 = opened.bit10;
+                opened
             }
         };
         let now = Instant::now();
@@ -503,15 +539,20 @@ impl Stream {
             (true, _) => format!("as {} on the GPU with {}", encoder.codec.name(), encoder.name),
             (false, effort) => format!("with x264, effort {effort} of {}", EFFORTS - 1),
         };
-        let colour = if self.native_444 {
-            "4:4:4 (native)"
-        } else if self.stacked {
-            "4:4:4, stacked in 4:2:0,"
-        } else {
-            "4:2:0"
+        let colour = match (self.native_444, self.stacked, self.bit10) {
+            (true, _, true) => "4:4:4 10-bit (native)",
+            (true, _, false) => "4:4:4 (native)",
+            (false, true, _) => "4:4:4, stacked in 4:2:0,",
+            (false, false, true) => "4:2:0 10-bit",
+            (false, false, false) => "4:2:0",
         };
-        let label =
-            format!("{}{} · {}", encoder.codec.name(), if self.native_444 { " 4:4:4" } else { "" }, encoder.name);
+        let label = format!(
+            "{}{}{} · {}",
+            encoder.codec.name(),
+            if self.native_444 { " 4:4:4" } else { "" },
+            if self.bit10 { " 10-bit" } else { "" },
+            encoder.name
+        );
         if let Ok(mut info) = self.shared.encoder_info.lock() {
             *info = label;
         }
@@ -519,11 +560,21 @@ impl Stream {
         if self.opened == 1 {
             self.put_out(Output::Video(flv::HEADER.to_vec(), None));
         }
-        let chroma_mode = if self.native_444 { 2 } else { u8::from(self.stacked) };
+        let chroma_mode = self.chroma_mode();
         let configuration = flv::configuration(&mut encoder, chroma_mode, self.started);
         self.put_out(Output::Video(configuration, None));
         self.encoder = Some(encoder);
         Ok(())
+    }
+
+    fn chroma_mode(&self) -> u8 {
+        match (self.native_444, self.stacked, self.bit10) {
+            (true, _, true) => 4,
+            (false, false, true) => 3,
+            (true, _, false) => 2,
+            (false, true, _) => 1,
+            (false, false, false) => 0,
+        }
     }
 
     /// Encodes the picture currently in the encoder's planes, as `frame` says to, and sends it.
@@ -570,7 +621,8 @@ impl Stream {
         // A client that lost its place in the stream is told again how to decode, and begins anew with this frame,
         // unless the frame goes on from one it has.
         if want != Want::Next && !recovered {
-            let chroma_mode = if self.native_444 { 2 } else { u8::from(self.stacked) };
+            let chroma_mode = self.chroma_mode();
+            let encoder = self.encoder.as_mut()?;
             let configuration = flv::configuration(encoder, chroma_mode, self.started);
             self.put_out(Output::Video(configuration, None));
         }
@@ -626,6 +678,9 @@ mod tests {
             virtual_window: None,
             hevc: false,
             hevc444: false,
+            hevc10: false,
+            av1: false,
+            bit10: false,
         }
     }
 
@@ -1171,15 +1226,13 @@ mod tests {
             test_stream(Settings { auto_chroma: true, full_chroma: true, kbps: 4000, ..auto_size_settings() }, 0);
         feed_picture(&mut stream, 128, 128);
         assert!(stream.stacked);
-        for _ in 0..3 {
+        for _ in 1..adapt::CHROMA_EXIT_STREAK {
             stream.adapt.last_picture = Some(Instant::now() - Duration::from_millis(20));
             feed_picture(&mut stream, 128, 128);
         }
         assert!(stream.stacked);
-        for _ in 0..adapt::CHROMA_EXIT_STREAK {
-            stream.adapt.last_picture = Some(Instant::now() - Duration::from_millis(20));
-            feed_picture(&mut stream, 128, 128);
-        }
+        stream.adapt.last_picture = Some(Instant::now() - Duration::from_millis(20));
+        feed_picture(&mut stream, 128, 128);
         assert!(!stream.stacked);
         stream.reopen = false;
         stream.adapt.last_motion = Instant::now() - Duration::from_secs(6);

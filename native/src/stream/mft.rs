@@ -26,7 +26,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFMediaType_Video, MFSTARTUP_LITE, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
     MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
     MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_LowDelayVBR,
 };
 use windows::Win32::System::Com::{CoIncrementMTAUsage, CoTaskMemFree};
@@ -112,6 +112,66 @@ fn set_codec_api_bool(transform: &IMFTransform, api: &GUID, val: bool) {
     }
 }
 
+/// Reads an unsigned LEB128 integer from an AV1 OBU stream.
+fn read_leb128(data: &[u8], mut pos: usize) -> Option<(usize, usize)> {
+    let mut value = 0usize;
+    for shift in (0..56).step_by(7) {
+        let byte = *data.get(pos)?;
+        pos += 1;
+        value |= usize::from(byte & 0x7F) << shift;
+        if byte & 0x80 == 0 {
+            return Some((value, pos));
+        }
+    }
+    None
+}
+
+/// Parses raw AV1 OBU bytes, extracting the first Sequence Header OBU for av1C and dropping Temporal Delimiters.
+fn av1_obus_parse(src: &[u8], out: &mut Vec<u8>, headers: &mut Vec<Vec<u8>>) -> bool {
+    out.clear();
+    let capture = headers.is_empty();
+    let mut saw_key = false;
+    let mut pos = 0usize;
+    while pos < src.len() {
+        let hdr = src[pos];
+        let obu_type = (hdr >> 3) & 0x0F;
+        let has_ext = (hdr & 0x04) != 0;
+        let has_size = (hdr & 0x02) != 0;
+        let mut cursor = pos + 1 + usize::from(has_ext);
+        if cursor > src.len() {
+            break;
+        }
+        let end = if has_size {
+            let Some((len, next)) = read_leb128(src, cursor) else { break };
+            cursor = next;
+            cursor.saturating_add(len).min(src.len())
+        } else {
+            src.len()
+        };
+        let obu = &src[pos..end];
+        if obu_type == 1 {
+            saw_key = true;
+            if capture && headers.is_empty() {
+                headers.push(obu.to_vec());
+            }
+        } else if (obu_type == 3 || obu_type == 6) && cursor < end {
+            // Frame header / Frame OBU: show_existing_frame == 0 and frame_type == KEY_FRAME (0).
+            let b = src[cursor];
+            if (b & 0x80) == 0 && ((b >> 5) & 0x03) == 0 {
+                saw_key = true;
+            }
+        }
+        if obu_type != 2 {
+            out.extend_from_slice(obu);
+        }
+        if end <= pos {
+            break;
+        }
+        pos = end;
+    }
+    saw_key
+}
+
 /// Parses Annex-B byte stream into length-prefixed NALs, skipping SPS/PPS/VPS/AUD for streaming.
 fn annex_b_to_length_prefixed(src: &[u8], codec: Codec, out: &mut Vec<u8>, headers: &mut Vec<Vec<u8>>) {
     out.clear();
@@ -147,10 +207,12 @@ fn annex_b_to_length_prefixed(src: &[u8], codec: Codec, out: &mut Vec<u8>, heade
                     let t = (nal[0] >> 1) & 0x3F;
                     t == 32 || t == 33 || t == 34
                 }
+                Codec::Av1 => false,
             };
             let is_aud = match codec {
                 Codec::H264 => (nal[0] & 0x1F) == 9,
                 Codec::Hevc => ((nal[0] >> 1) & 0x3F) == 35,
+                Codec::Av1 => false,
             };
             if is_param {
                 if capture_headers {
@@ -402,26 +464,32 @@ fn encode_one(state: &mut MftRaw, idr: bool) -> Result<(usize, bool), ()> {
     let mut cur_len = 0u32;
     unsafe { out_b.Lock(&mut ptr_out, None, Some(&mut cur_len)) }.map_err(|_| ())?;
     let slice = unsafe { std::slice::from_raw_parts(ptr_out, cur_len as usize) };
-    annex_b_to_length_prefixed(slice, state.codec, &mut state.unit, &mut state.headers);
-    let _ = unsafe { out_b.Unlock() };
     let mut is_key = idr;
-    if !is_key {
-        let mut at = 0;
-        while at + 4 < state.unit.len() {
-            let n = u32::from_be_bytes(state.unit[at..at + 4].try_into().unwrap()) as usize;
-            let nal = state.unit[at + 4];
-            let k = match state.codec {
-                Codec::H264 => (nal & 0x1F) == 5,
-                Codec::Hevc => {
-                    let t = (nal >> 1) & 0x3F;
-                    t == 19 || t == 20
+    if state.codec == Codec::Av1 {
+        is_key |= av1_obus_parse(slice, &mut state.unit, &mut state.headers);
+        let _ = unsafe { out_b.Unlock() };
+    } else {
+        annex_b_to_length_prefixed(slice, state.codec, &mut state.unit, &mut state.headers);
+        let _ = unsafe { out_b.Unlock() };
+        if !is_key {
+            let mut at = 0;
+            while at + 4 < state.unit.len() {
+                let n = u32::from_be_bytes(state.unit[at..at + 4].try_into().unwrap()) as usize;
+                let nal = state.unit[at + 4];
+                let k = match state.codec {
+                    Codec::H264 => (nal & 0x1F) == 5,
+                    Codec::Hevc => {
+                        let t = (nal >> 1) & 0x3F;
+                        t == 19 || t == 20
+                    }
+                    Codec::Av1 => false,
+                };
+                if k {
+                    is_key = true;
+                    break;
                 }
-            };
-            if k {
-                is_key = true;
-                break;
+                at += 4 + n;
             }
-            at += 4 + n;
         }
     }
     if state.out_provides_samples {
@@ -433,9 +501,16 @@ fn encode_one(state: &mut MftRaw, idr: bool) -> Result<(usize, bool), ()> {
 /// Opens a hardware Media Foundation encoder, or returns null when unavailable.
 pub fn open(setup: &Setup) -> *mut Raw {
     ensure_mf();
-    let codec = if setup.hevc != 0 { Codec::Hevc } else { Codec::H264 };
-    let subtype = if codec == Codec::Hevc { MFVideoFormat_HEVC } else { MFVideoFormat_H264 };
-    let Some(transform) = activate_encoder(subtype) else { return ptr::null_mut() };
+    let (codec, subtype, transform) = if setup.av1 != 0
+        && let Some(t) = activate_encoder(MFVideoFormat_AV1)
+    {
+        (Codec::Av1, MFVideoFormat_AV1, t)
+    } else {
+        let codec = if setup.hevc != 0 { Codec::Hevc } else { Codec::H264 };
+        let subtype = if codec == Codec::Hevc { MFVideoFormat_HEVC } else { MFVideoFormat_H264 };
+        let Some(t) = activate_encoder(subtype) else { return ptr::null_mut() };
+        (codec, subtype, t)
+    };
 
     set_codec_api_bool(&transform, &CODECAPI_AVLowLatencyMode, true);
     set_codec_api_u32(
@@ -474,7 +549,7 @@ pub fn open(setup: &Setup) -> *mut Raw {
 
     let (width, height) = (setup.width as usize, setup.height as usize);
     let mut state = Box::new(MftRaw {
-        base: Raw { ops: &MFT_OPS, fps: setup.fps, codec: codec as c_int, chroma444: 0 },
+        base: Raw { ops: &MFT_OPS, fps: setup.fps, codec: codec as c_int, chroma444: 0, bit10: 0 },
         transform,
         width,
         height,
@@ -506,8 +581,13 @@ pub fn open(setup: &Setup) -> *mut Raw {
         }) {
             let mut blob = vec![0u8; blob_len as usize];
             if unsafe { mt.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut blob, None) }.is_ok() {
-                let mut ignored = Vec::new();
-                annex_b_to_length_prefixed(&blob, codec, &mut ignored, &mut state.headers);
+                if codec == Codec::Av1 {
+                    let mut ignored = Vec::new();
+                    av1_obus_parse(&blob, &mut ignored, &mut state.headers);
+                } else {
+                    let mut ignored = Vec::new();
+                    annex_b_to_length_prefixed(&blob, codec, &mut ignored, &mut state.headers);
+                }
             }
         }
     }
@@ -515,7 +595,11 @@ pub fn open(setup: &Setup) -> *mut Raw {
     if state.headers.is_empty() {
         let _ = encode_one(&mut state, true);
     }
-    let expected = if codec == Codec::Hevc { 3 } else { 2 };
+    let expected = match codec {
+        Codec::Av1 => 1,
+        Codec::Hevc => 3,
+        Codec::H264 => 2,
+    };
     if state.headers.len() < expected {
         return ptr::null_mut();
     }
@@ -528,7 +612,11 @@ pub fn open(setup: &Setup) -> *mut Raw {
 
 unsafe extern "C" fn mft_headers(raw: *mut Raw, sets: *mut *mut u8, sizes: *mut c_int) -> c_int {
     let state = unsafe { &mut *raw.cast::<MftRaw>() };
-    let expected = if state.codec == Codec::Hevc { 3 } else { 2 };
+    let expected = match state.codec {
+        Codec::Av1 => 1,
+        Codec::Hevc => 3,
+        Codec::H264 => 2,
+    };
     if state.headers.len() < expected {
         return -1;
     }

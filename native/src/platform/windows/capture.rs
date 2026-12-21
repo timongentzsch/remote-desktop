@@ -262,6 +262,9 @@ fn capture(
     let mut movement = 0;
     let mut cursor = LocalCursor::default();
     while stream.wanted() && !closed.load(Ordering::Relaxed) {
+        if stream.sync_screen() {
+            break;
+        }
         let now = Instant::now();
         if now >= check_displays {
             if !same_display(stream, screen)? {

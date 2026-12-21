@@ -24,20 +24,26 @@ const CURSOR_HIDDEN: u32 = 0;
 const CURSOR_EMBEDDED: u32 = 1;
 const CURSOR_METADATA: u32 = 2;
 
-pub fn run(stream: Stream) -> Result<(), String> {
-    let screens = if stream.settings.virtual_window.is_some() { Vec::new() } else { screen::list() };
-    let connector = stream.choose(&screens)?.map_or("", |screen| screen.name.as_str());
-    let cursor = if stream.settings.cursor { CURSOR_EMBEDDED } else { CURSOR_METADATA };
-    let (mut service, node) = cast(&stream, connector, cursor)?;
-    // Mutter can send only pointer metadata on an idle output. Retry that same named
-    // display without shape updates. Never recreate a virtual monitor or change displays.
-    let mut retry = |stream: &Stream| {
-        let (next, node) = cast(stream, connector, CURSOR_HIDDEN)?;
-        service = next;
-        Ok(node)
-    };
-    let fallback = cursor == CURSOR_METADATA && !connector.is_empty();
-    pipewire::run(node, stream, "GNOME", fallback.then_some(&mut retry))
+pub fn run(mut stream: Stream) -> Result<(), String> {
+    while stream.wanted() {
+        let screens = if stream.settings.virtual_window.is_some() { Vec::new() } else { screen::list() };
+        let connector = stream.choose(&screens)?.map_or("", |screen| screen.name.as_str());
+        let cursor = if stream.settings.cursor { CURSOR_EMBEDDED } else { CURSOR_METADATA };
+        let (mut service, node) = cast(&stream, connector, cursor)?;
+        // Mutter can send only pointer metadata on an idle output. Retry that same named
+        // display without shape updates. Never recreate a virtual monitor or change displays.
+        let mut retry = |stream: &Stream| {
+            let (next, node) = cast(stream, connector, CURSOR_HIDDEN)?;
+            service = next;
+            Ok(node)
+        };
+        let fallback = cursor == CURSOR_METADATA && !connector.is_empty();
+        match pipewire::run(node, stream, "GNOME", fallback.then_some(&mut retry))? {
+            Some(next) => stream = next,
+            None => return Ok(()),
+        }
+    }
+    Ok(())
 }
 
 fn cast(stream: &Stream, connector: &str, cursor: u32) -> Result<(Service, u32), String> {

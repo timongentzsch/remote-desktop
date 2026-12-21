@@ -72,6 +72,9 @@ fn capture(stream: Stream) -> Result<Stream, String> {
     };
     capture.request_frame(&queue);
     while capture.stream.wanted() {
+        if capture.stream.sync_screen() {
+            break;
+        }
         capture.request_frame(&queue);
         let limit = capture.wait_limit();
         compositor::turn(&mut events, &mut capture, None, limit)?;
@@ -229,7 +232,7 @@ impl Capture {
             return;
         }
         let now = Instant::now();
-        if now < self.due {
+        if now + Duration::from_micros(1500) < self.due {
             return;
         }
         let interval = self.stream.frame_interval();

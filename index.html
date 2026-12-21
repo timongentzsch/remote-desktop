@@ -464,8 +464,8 @@ const MASK24 = 0xFFFFFF;
 const read16 = (bytes, at) => bytes[at] << 8 | bytes[at + 1];
 const read24 = (bytes, at) => bytes[at] << 16 | bytes[at + 1] << 8 | bytes[at + 2];
 const read32 = (bytes, at) => (bytes[at] << 24 | bytes[at + 1] << 16 | bytes[at + 2] << 8 | bytes[at + 3]) >>> 0;
-// A video tag's codec, in its first byte's low four bits: H.264, or HEVC (stream/flv.rs).
-const AVC = 7, HEVC = 12;
+// A video tag's codec, in its first byte's low four bits: H.264, HEVC, or AV1 (stream/flv.rs).
+const AVC = 7, HEVC = 12, AV1 = 13;
 // Sound as audio.rs encodes it, and the range pointer positions are told in (screen.rs's POINTER_RANGE).
 const SOUND_RATE = 48000, SOUND_CHANNELS = 2;
 const POINTER_RANGE = 65535;
@@ -496,10 +496,25 @@ let directGLActive = null;
 // asks for it REDUCED.
 const HEVC_PROBE = 'hvc1.1.6.L150.B0';
 const HEVC_REXT_PROBE = 'hvc1.4.10.L150.B0';
+const HEVC_10BIT_PROBE = 'hvc1.2.4.L150.B0';
+const AV1_PROBE = 'av01.0.08M.08';
 const REDUCED = '420';  // the colour detail every decoder takes, as the setting names it
 // A browser without WebCodecs throws here, in the promise, and still reaches the login.
 let decodesHevc = (async () => (await VideoDecoder.isConfigSupported({ codec: HEVC_PROBE, optimizeForLatency: true })).supported === true)().catch(() => false);
 let decodesHevc444 = (async () => (await VideoDecoder.isConfigSupported({ codec: HEVC_REXT_PROBE, optimizeForLatency: true })).supported === true)().catch(() => false);
+let decodesHevc10 = (async () => (await VideoDecoder.isConfigSupported({ codec: HEVC_10BIT_PROBE, optimizeForLatency: true })).supported === true)().catch(() => false);
+let decodesAv1 = (async () => (await VideoDecoder.isConfigSupported({ codec: AV1_PROBE, optimizeForLatency: true })).supported === true)().catch(() => false);
+
+function av1Codec(record) {
+  if (!record || record.length < 4) return AV1_PROBE;
+  const profile = (record[1] >> 5) & 0x07;
+  const level = (record[1] & 0x1F).toString().padStart(2, '0');
+  const tier = record[2] & 0x80 ? 'H' : 'M';
+  const high = record[2] & 0x40 ? 1 : 0;
+  const twelve = record[2] & 0x20 ? 1 : 0;
+  const depth = high ? (twelve ? '12' : '10') : '08';
+  return `av01.${profile}.${level}${tier}.${depth}`;
+}
 
 // The codec string of an HEVC stream, from its hvcC record (stream/record.rs): the profile, the compatibility
 // flags in reverse bit order, the tier and level, and the constraint flags without the zero bytes at their end.
@@ -812,8 +827,8 @@ function casSharpness(upscaled, fullChroma) {
   return upscaled || !fullChroma ? 0.35 : 0;
 }
 function videoPlayer(failed) {
-  let frames = 0, decoded = 0, decodeTime = 0, codec = AVC, stacked = false, native444 = false, decodeErrors = 0;
-  const submitted = [];  // when each frame still inside the decoder was handed to it
+  let frames = 0, decoded = 0, decodeTime = 0, codec = AVC, stacked = false, native444 = false, bit10 = false, decodeErrors = 0;
+  const submitted = [];  // when each frame still inside the decoder was handed to it, plus format snapshot
   const directGL = typeof directGLActive !== 'undefined' && directGLActive
     ? directGLActive
     : (typeof context === 'undefined' || !context) ? createDirectGL(canvas) : null;
@@ -858,6 +873,7 @@ function videoPlayer(failed) {
     prevDraw = now;
   };
   let presenting = false, generation = 0, lastDraw = -Infinity, lastStamp = -Infinity;
+  const touchDrag = () => drag.size > 0;
   const dragging = () => drag.size || buttonHeld();
   const drop = () => { drops++; pending.shift().frame.close(); };
   function discard() {
@@ -871,7 +887,12 @@ function videoPlayer(failed) {
     jitter = 0;
     lastDraw = lastStamp = prevDraw = -Infinity;
   }
-  async function enqueue(frame, move, cost, arrived) {
+  async function enqueue(frame, move, cost, arrived, frameStacked = stacked, frameNative444 = native444, frameGen = generation) {
+    if (frameGen !== generation) { frame.close(); return; }
+    // Never draw an un-unpacked double-height stacked frame through the non-stacked path.
+    if (!frameStacked && typeof sourceSize !== 'undefined' && sourceSize?.height > 0 && frame.displayHeight >= sourceSize.height * 1.9) {
+      frameStacked = true;
+    }
     decodeErrors = 0;
     decoded++;
     decodeTime += cost;
@@ -883,17 +904,16 @@ function videoPlayer(failed) {
     }
     previous = transit;
     // Stacked pictures already overlap unpacking with decoding. Only the newest needs unpacking.
-    if (pending.length >= (stacked ? 1 : 2)) drop();
-    pending.push({ frame, arrived, move });
+    if (pending.length >= (frameStacked ? 1 : 2)) drop();
+    pending.push({ frame, arrived, move, stacked: frameStacked, native444: frameNative444, gen: frameGen });
     if (presenting) return;
     presenting = true;
     try {
-      // A slower source has already left a refresh free. Don't add another
-      // wait unless packets caught up or the sender is running at the cap.
+      // Keep smooth VSync rAF pacing during desktop window drags; only touch drags bypass rAF for local cursor sync.
       const budget = interval + Math.max(jitterFloor, jitter);
       const lowLatency = Number(settings.patience?.value) > 0 && Number(settings.patience?.value) <= 35;
       const spaced = arrived - lastDraw >= interval && (frame.timestamp - lastStamp) / 1000 > budget;
-      if (!stacked && !lowLatency && !dragging() && !spaced && arrived - lastDraw < 2 * interval) {
+      if (!frameStacked && !lowLatency && !touchDrag() && !spaced && arrived - lastDraw < 2 * interval) {
         await new Promise(requestAnimationFrame);
       }
       while (pending.length) {
@@ -908,8 +928,9 @@ function videoPlayer(failed) {
           if (active || Math.max(lastDraw - first.arrived, span) > dropBudget) drop();
         }
         const next = pending.shift(), current = generation;
+        if (next.gen !== current) { next.frame.close(); continue; }
         lastStamp = next.frame.timestamp;
-        if (stacked && directGL) {
+        if (next.stacked && directGL) {
           const cost = await directGL.drawStacked(next.frame, (w, h) => current === generation && resizeCanvas(w, h));
           if (current === generation && decoded) {
             decodeTime += cost;
@@ -917,13 +938,13 @@ function videoPlayer(failed) {
             frames++;
             noteDraw(performance.now());
           }
-        } else if (stacked && unpacker) {
+        } else if (next.stacked && unpacker) {
           const cost = await unpacker(next.frame, (...args) => {
             if (current === generation) { draw(next.move, ...args); noteDraw(performance.now()); }
           });
           if (current === generation && decoded) decodeTime += cost;
         } else if (directGL) {
-          directGL.fullChroma = stacked || native444;
+          directGL.fullChroma = next.stacked || next.native444;
           context.drawImage(next.frame, 0, 0);
           if (drag.size) followDrag(next.move);
           frames++;
@@ -945,21 +966,21 @@ function videoPlayer(failed) {
     output(frame) {
       const arrived = performance.now();
       const entry = submitted.shift();
-      if (!entry) {
+      if (!entry || entry.gen !== generation) {
         frame.close();
         return;
       }
-      return enqueue(frame, entry.move, arrived - entry.time, arrived);
+      return enqueue(frame, entry.move, arrived - entry.time, arrived, entry.stacked, entry.native444, entry.gen);
     },
     error: () => {
-      // Transient decode errors should reset and request a keyframe before disabling HEVC.
+      // Transient decode errors should reset and request a keyframe before disabling HEVC/AV1.
       if (++decodeErrors < MAX_DECODE_ERRORS && decoder.state !== 'closed') {
         discard();
         try { decoder.reset(); } catch {}
         send('refresh');
         return;
       }
-      failed(codec === HEVC);
+      failed(codec === HEVC ? 'hevc' : codec === AV1 ? 'av1' : false);
     },
   });
   return {
@@ -969,18 +990,20 @@ function videoPlayer(failed) {
       for (let at = stream[0] === FLV_SIGNATURE ? FLV_HEADER : 0; at < stream.length;) {
         const end = at + TAG_HEAD + read24(stream, at + 1);
         const data = stream.subarray(at + TAG_HEAD, end);
-        if (stream[at] === VIDEO && data[1] === 0) {         // the decoder configuration: avcC or hvcC
+        if (stream[at] === VIDEO && data[1] === 0) {         // the decoder configuration: avcC, hvcC or av1C
           discard();
           if (decoder.state === 'configured') decoder.reset();
           const record = data.subarray(VIDEO_HEAD);
           codec = data[0] & 0x0F;
-          // Where a frame's tag has its composition offset, a configuration's says 0=4:2:0, 1=stacked 4:4:4, 2=native 4:4:4.
-          stacked = data[2] === 1;
-          native444 = data[2] === 2;
-          colourDetail = native444 ? 'full (native)' : stacked ? 'full' : 'reduced';
+          // Configuration byte 2: 0=4:2:0 8-bit, 1=stacked 4:4:4 8-bit, 2=native 4:4:4 8-bit, 3=4:2:0 10-bit, 4=native 4:4:4 10-bit.
+          const mode = data[2];
+          stacked = mode === 1;
+          native444 = mode === 2 || mode === 4;
+          bit10 = mode === 3 || mode === 4;
+          colourDetail = (native444 ? 'full (native)' : stacked ? 'full' : 'reduced') + (bit10 ? ' 10-bit' : '');
           const avc = () => 'avc1.' + [...record.subarray(1, 4)].map(byte => byte.toString(16).padStart(2, '0')).join('');
           decoder.configure({
-            codec: codec === HEVC ? hevcCodec(record) : avc(),
+            codec: codec === HEVC ? hevcCodec(record) : codec === AV1 ? av1Codec(record) : avc(),
             description: record,
             optimizeForLatency: true,
             colorSpace: { primaries: 'bt709', transfer: 'iec61966-2-1', matrix: 'bt709', fullRange: true },
@@ -998,7 +1021,7 @@ function videoPlayer(failed) {
             return;
           }
           // A touch session carries the last injected move in the tag's three stream ID bytes.
-          submitted.push({ time: now, move: read24(stream, at + 8) });
+          submitted.push({ time: now, move: read24(stream, at + 8), stacked, native444, gen: generation });
           decoder.decode(new EncodedVideoChunk({
             type: data[0] >> 4 === 1 ? 'key' : 'delta',
             timestamp: (stream[at + 7] * (MASK24 + 1) + read24(stream, at + 4)) * 1000,
@@ -1033,13 +1056,17 @@ function videoPlayer(failed) {
       discard();
       if (decoder.state !== 'closed') decoder.close();
     },
-    presentFrame(frame, move, ms) {
-      return enqueue(frame, move, ms, performance.now());
+    presentFrame(frame, move, ms, mode) {
+      const fStacked = mode === undefined ? false : mode === 1;
+      const fNative444 = mode === 2 || mode === 4;
+      return enqueue(frame, move, ms, performance.now(), fStacked, fNative444, generation);
     },
     noteConfig(byte) {
+      discard();
       stacked = byte === 1;
-      native444 = byte === 2;
-      colourDetail = native444 ? 'full (native)' : stacked ? 'full' : 'reduced';
+      native444 = byte === 2 || byte === 4;
+      bit10 = byte === 3 || byte === 4;
+      colourDetail = (native444 ? 'full (native)' : stacked ? 'full' : 'reduced') + (bit10 ? ' 10-bit' : '');
     },
   };
 }
@@ -1056,7 +1083,7 @@ function videoPlayer(failed) {
 const PAIRED = 0x80, EXTRA_ROW = 64;
 const HEAD = 13, NOTHING = 0xFFFFFFFF, DATAGRAM_BACKLOG = 4096;
 // Datagrams to the host, as quic.rs reads them: the token, a kind, and 8 bytes for what that kind tells.
-const TOKEN_LENGTH = 16, STATUS_KIND = 0, SCROLL_KIND = 1, REL_KIND = 2, FIRST_MOVE = 3, DATAGRAM_LENGTH = TOKEN_LENGTH + 1 + 8;
+const TOKEN_LENGTH = 16, STATUS_KIND = 0, SCROLL_KIND = 1, REL_KIND = 2, GAMEPAD_KIND = 3, FIRST_MOVE = 4, DATAGRAM_LENGTH = TOKEN_LENGTH + 1 + 8;
 
 // Change the kind on each button event so UDP moves cannot overtake a press or release on the WebSocket.
 let moveKind = FIRST_MOVE;
@@ -1324,9 +1351,10 @@ function datagramPath(port, fingerprint, token, take, failed) {
     buf[TOKEN_LENGTH + 8] = second;
     writer.write(buf).catch(() => {});
   };
-  const scrollBuf = new Uint8Array(DATAGRAM_LENGTH), relBuf = new Uint8Array(DATAGRAM_LENGTH);
+  const scrollBuf = new Uint8Array(DATAGRAM_LENGTH), relBuf = new Uint8Array(DATAGRAM_LENGTH), padBuf = new Uint8Array(DATAGRAM_LENGTH);
   scrollBuf.set(identity);
   relBuf.set(identity);
+  padBuf.set(identity);
   return {
     // How the video fares: the last piece used and the first missing.
     say: (used, missing) => write(statusBuf, STATUS_KIND, used, missing),
@@ -1334,6 +1362,19 @@ function datagramPath(port, fingerprint, token, take, failed) {
     move: (count, x, y) => write(moveBuf, moveKind, count, x << 16 | (y & 0xFFFF)),
     scroll: (h, v) => write(scrollBuf, SCROLL_KIND, h | 0, v | 0),
     rel: (dx, dy) => write(relBuf, REL_KIND, dx | 0, dy | 0),
+    gamepad: (buttons, axes, triggers) => {
+      if (!writer || closed) return;
+      padBuf[TOKEN_LENGTH] = GAMEPAD_KIND;
+      padBuf[TOKEN_LENGTH + 1] = (buttons >>> 8) & 0xFF;
+      padBuf[TOKEN_LENGTH + 2] = buttons & 0xFF;
+      padBuf[TOKEN_LENGTH + 3] = axes[0] & 0xFF;
+      padBuf[TOKEN_LENGTH + 4] = axes[1] & 0xFF;
+      padBuf[TOKEN_LENGTH + 5] = axes[2] & 0xFF;
+      padBuf[TOKEN_LENGTH + 6] = axes[3] & 0xFF;
+      padBuf[TOKEN_LENGTH + 7] = triggers[0] & 0xFF;
+      padBuf[TOKEN_LENGTH + 8] = triggers[1] & 0xFF;
+      writer.write(padBuf).catch(() => {});
+    },
     close() {
       closed = true;
       clearTimeout(timer);
@@ -2082,11 +2123,12 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig
     const src = `
       const FLV_SIGNATURE = ${FLV_SIGNATURE}, FLV_HEADER = ${FLV_HEADER}, TAG_TAIL = ${TAG_TAIL};
       const VIDEO = ${VIDEO}, SOUND = ${SOUND}, TAG_HEAD = ${TAG_HEAD}, DATA = ${DATA}, VIDEO_HEAD = ${VIDEO_HEAD};
-      const AVC = ${AVC}, HEVC = ${HEVC}, MASK24 = ${MASK24};
+      const AVC = ${AVC}, HEVC = ${HEVC}, AV1 = ${AV1}, MASK24 = ${MASK24};
       const DECODE_BACKLOG = ${DECODE_BACKLOG}, DECODE_LIMIT = ${DECODE_LIMIT}, MAX_DECODE_ERRORS = ${MAX_DECODE_ERRORS};
       const PAIRED = ${PAIRED}, EXTRA_ROW = ${EXTRA_ROW}, HEAD = ${HEAD}, NOTHING = ${NOTHING};
       const DATAGRAM_BACKLOG = ${DATAGRAM_BACKLOG}, TOKEN_LENGTH = ${TOKEN_LENGTH}, STATUS_KIND = ${STATUS_KIND};
-      const SCROLL_KIND = ${SCROLL_KIND}, REL_KIND = ${REL_KIND};
+      const SCROLL_KIND = ${SCROLL_KIND}, REL_KIND = ${REL_KIND}, GAMEPAD_KIND = ${GAMEPAD_KIND};
+      const AV1_PROBE = '${AV1_PROBE}';
       const DATAGRAM_LENGTH = ${DATAGRAM_LENGTH}, AGAIN = ${AGAIN};
       const MIN_GRACE = ${MIN_GRACE}, MAX_GRACE = ${MAX_GRACE}, GRACE_DECAY = ${GRACE_DECAY}, MOST_OPEN = ${MOST_OPEN};
       const FIELD_SIZE = ${FIELD_SIZE}, POLYNOMIAL = ${POLYNOMIAL};
@@ -2094,6 +2136,7 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig
       const read24 = (b, i) => b[i] << 16 | b[i + 1] << 8 | b[i + 2];
       const read32 = (b, i) => (b[i] << 24 | b[i + 1] << 16 | b[i + 2] << 8 | b[i + 3]) >>> 0;
       ${hevcCodec.toString()}
+      ${av1Codec.toString()}
       const products = Array.from({ length: FIELD_SIZE }, (_, a) => {
         const row = new Uint8Array(FIELD_SIZE);
         for (let b = 1; b < FIELD_SIZE; b++) {
@@ -2109,8 +2152,8 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig
       const begins = ${begins.toString()};
       const after = ${after.toString()};
       ${pieceJoiner.toString()}
-      let transport, writer, closed = false, timer = 0, identity, moveBuf, statusBuf, scrollBuf, relBuf;
-      let vdec = null, vActive = false, vSubmitted = [], vCodec = AVC, vErrors = 0;
+      let transport, writer, closed = false, timer = 0, identity, moveBuf, statusBuf, scrollBuf, relBuf, padBuf;
+      let vdec = null, vActive = false, vSubmitted = [], vCodec = AVC, vChroma = 0, vErrors = 0;
       let glCanvas = null, gl = null, glTex = null, glProg = null, glTexel = null, glSharp = null, wPending = null, wRaf = 0, wHidden = false, wSharpVal = 0.35;
       const drawWorkerFrame = () => {
         wRaf = 0;
@@ -2171,13 +2214,13 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig
               if (!wRaf) wRaf = (!wHidden && typeof requestAnimationFrame === 'function') ? requestAnimationFrame(drawWorkerFrame) : setTimeout(drawWorkerFrame, 16);
               return;
             }
-            postMessage({ t: 'vf', f: frame, m: entry.m, d }, [frame]);
+            postMessage({ t: 'vf', f: frame, m: entry.m, d, c: entry.c }, [frame]);
           },
           error() {
             if (++vErrors < MAX_DECODE_ERRORS) resetVDec(true);
             else {
               resetVDec();
-              if (!closed) postMessage({ t: 've', hevc: vCodec === HEVC });
+              if (!closed) postMessage({ t: 've', hevc: vCodec === HEVC ? 'hevc' : vCodec === AV1 ? 'av1' : false });
             }
           },
         });
@@ -2199,12 +2242,13 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig
               try {
                 const record = data.subarray(VIDEO_HEAD);
                 vCodec = data[0] & 0x0F;
+                vChroma = data[2];
                 const d = ensureVDec();
                 if (d.state === 'configured') d.reset();
                 vSubmitted.length = 0;
                 vErrors = 0;
                 d.configure({
-                  codec: vCodec === HEVC ? hevcCodec(record) : 'avc1.' + [...record.subarray(1, 4)].map(b => b.toString(16).padStart(2, '0')).join(''),
+                  codec: vCodec === HEVC ? hevcCodec(record) : vCodec === AV1 ? av1Codec(record) : 'avc1.' + [...record.subarray(1, 4)].map(b => b.toString(16).padStart(2, '0')).join(''),
                   description: record,
                   optimizeForLatency: true,
                   colorSpace: { primaries: 'bt709', transfer: 'iec61966-2-1', matrix: 'bt709', fullRange: true },
@@ -2220,7 +2264,7 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig
                 resetVDec(true);
                 return true;
               }
-              vSubmitted.push({ t: now, m: read24(bytes, at + 8) });
+              vSubmitted.push({ t: now, m: read24(bytes, at + 8), c: vChroma });
               try {
                 vdec.decode(new EncodedVideoChunk({
                   type: data[0] >> 4 === 1 ? 'key' : 'delta',
@@ -2263,6 +2307,7 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig
           statusBuf = new Uint8Array(DATAGRAM_LENGTH); statusBuf.set(identity);
           scrollBuf = new Uint8Array(DATAGRAM_LENGTH); scrollBuf.set(identity);
           relBuf = new Uint8Array(DATAGRAM_LENGTH); relBuf.set(identity);
+          padBuf = new Uint8Array(DATAGRAM_LENGTH); padBuf.set(identity);
           if (data.offscreen) initGL(data.offscreen);
           if (typeof data.sharp === 'number') wSharpVal = data.sharp;
           try {
@@ -2306,6 +2351,19 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig
           write(scrollBuf, SCROLL_KIND, data.h, data.v);
         } else if (data.t === 'rl') {
           write(relBuf, REL_KIND, data.x, data.y);
+        } else if (data.t === 'gp') {
+          if (writer && !closed) {
+            padBuf[TOKEN_LENGTH] = GAMEPAD_KIND;
+            padBuf[TOKEN_LENGTH + 1] = (data.b >>> 8) & 0xFF;
+            padBuf[TOKEN_LENGTH + 2] = data.b & 0xFF;
+            padBuf[TOKEN_LENGTH + 3] = data.a[0] & 0xFF;
+            padBuf[TOKEN_LENGTH + 4] = data.a[1] & 0xFF;
+            padBuf[TOKEN_LENGTH + 5] = data.a[2] & 0xFF;
+            padBuf[TOKEN_LENGTH + 6] = data.a[3] & 0xFF;
+            padBuf[TOKEN_LENGTH + 7] = data.tr[0] & 0xFF;
+            padBuf[TOKEN_LENGTH + 8] = data.tr[1] & 0xFF;
+            writer.write(padBuf).catch(() => {});
+          }
         } else if (data.t === 'sh') {
           wSharpVal = data.v;
         } else if (data.t === 'vis') {
@@ -2327,7 +2385,7 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig
     URL.revokeObjectURL(url);
     worker.onmessage = ({ data }) => {
       if (data.t === 'v') onPiece(new Uint8Array(data.b));
-      else if (data.t === 'vf') onFrame(data.f, data.m, data.d);
+      else if (data.t === 'vf') onFrame(data.f, data.m, data.d, data.c);
       else if (data.t === 'wd') onWorkerDraw?.(data.m, data.d);
       else if (data.t === 'vc') onConfig(data.c);
       else if (data.t === 'vr') send('refresh');
@@ -2345,6 +2403,7 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig
       move: (count, x, y) => worker.postMessage({ t: 'm', k: moveKind, c: count, p: x << 16 | (y & 0xFFFF) }),
       scroll: (h, v) => worker.postMessage({ t: 'sc', h: h | 0, v: v | 0 }),
       rel: (dx, dy) => worker.postMessage({ t: 'rl', x: dx | 0, y: dy | 0 }),
+      gamepad: (buttons, axes, triggers) => worker.postMessage({ t: 'gp', b: buttons, a: axes, tr: triggers }),
       sharp: v => worker.postMessage({ t: 'sh', v }),
       vis: h => worker.postMessage({ t: 'vis', h }),
       restart: number => worker.postMessage({ t: 'r', n: number }),
@@ -2369,8 +2428,9 @@ function connect(retrying = false) {
   const ws = socket = openSocket();
   // Retry HEVC failures with H.264, the last available codec.
   let undecoded = false;
-  const onDecodeFail = onHevc => {
-    if (onHevc) decodesHevc = Promise.resolve(false);
+  const onDecodeFail = failedCodec => {
+    if (failedCodec === 'hevc' || failedCodec === true) decodesHevc = Promise.resolve(false);
+    else if (failedCodec === 'av1') decodesAv1 = Promise.resolve(false);
     else undecoded = true;
     ws.close();
   };
@@ -2494,7 +2554,7 @@ function connect(retrying = false) {
       path?.close();
       path = workerDatagramPath(port, fingerprint, token,
         piece => { byUdp = udpReady = true; show(piece); },
-        (frame, move, ms) => {
+        (frame, move, ms, mode) => {
           byUdp = udpReady = true;
           if (!live) {
             live = true;
@@ -2507,7 +2567,7 @@ function connect(retrying = false) {
             try { localStorage.password = login.password.value; } catch {}
             if (!TOUCH) offerClipboard();
           }
-          video.presentFrame(frame, move, ms);
+          video.presentFrame(frame, move, ms, mode);
         },
         byte => { byUdp = udpReady = true; video.noteConfig(byte); },
         hear,
@@ -2556,10 +2616,10 @@ function connect(retrying = false) {
   };
   ws.binaryType = 'arraybuffer';
   ws.onopen = async () => {
-    const hevc = await decodesHevc, hevc444 = await decodesHevc444;
+    const hevc = await decodesHevc, hevc444 = await decodesHevc444, hevc10 = await decodesHevc10, av1 = await decodesAv1;
     if (socket !== ws || ws.readyState !== WebSocket.OPEN) return;
     const hello = {
-      password: login.password.value, window: windowSize(), hevc, hevc444, touch: TOUCH, displayHz,
+      password: login.password.value, window: windowSize(), hevc, hevc444, hevc10, av1, touch: TOUCH, displayHz,
       ...Object.fromEntries(new FormData(settings)), ...videoSize(),
     };
     if (!unpacker) hello.chroma = REDUCED;
@@ -2672,12 +2732,23 @@ function key(code, down) {
       if (!positioned && pointer.local) touchPosition();
     }
     moveKind = moveKind === 0xff ? FIRST_MOVE : moveKind + 1;
+    if (typeof lastMoveX === 'number' && lastMoveX >= 0 && lastMoveY >= 0) send('move', lastMoveX, lastMoveY, moves);
   }
   send('key', code, +down);
 }
 const releaseAll = () => held.forEach(code => key(code, false));
 
 function onKey(event) {
+  if (connected() && event.type === 'keydown' && event.ctrlKey && event.altKey && /^Digit[1-9]$/.test(event.code)) {
+    const idx = Number(event.code.slice(5)) - 1;
+    const opt = settings.screen?.options?.[idx];
+    if (opt && !virtualDisplay()) {
+      event.preventDefault();
+      settings.screen.value = opt.value;
+      send('screen', opt.value);
+      return;
+    }
+  }
   const code = KEYS[event.code];
   if (!connected() || !code) return;
   event.preventDefault();
@@ -2690,7 +2761,7 @@ addEventListener('keydown', onKey);
 addEventListener('keyup', onKey);
 addEventListener('blur', releaseAll);
 
-// Send moves over UDP immediately; dedup unchanged coordinates and throttle redundant TCP backup to ~60 Hz when UDP is healthy.
+// Send moves over UDP immediately; dedup unchanged coordinates and only send a slow TCP keepalive when UDP is healthy.
 let lastMoveX = -1, lastMoveY = -1, lastTcpMove = 0;
 function moveTo(x, y, forceTcp = false) {
   if (!forceTcp && x === lastMoveX && y === lastMoveY) return;
@@ -2698,7 +2769,7 @@ function moveTo(x, y, forceTcp = false) {
   const now = performance.now();
   moves++;
   path?.move(moves, x, y);
-  if (forceTcp || !udpReady || !path || now - lastTcpMove >= 16) {
+  if (forceTcp || !udpReady || !path || now - lastTcpMove >= 120) {
     lastTcpMove = now;
     send('move', x, y, moves);
   }
@@ -2776,6 +2847,33 @@ if (lockBtn) {
   }
 }
 document.addEventListener('visibilitychange', () => path?.vis?.(document.hidden));
+
+// Gamepad passthrough: poll standard Xbox-layout controllers only while one is connected and state changes.
+let padRaf = 0, lastPadKey = '';
+function pollGamepad() {
+  padRaf = 0;
+  if (!connected() || typeof navigator.getGamepads !== 'function') return;
+  const pad = [...(navigator.getGamepads() || [])].find(Boolean);
+  if (!pad) return;
+  let buttons = 0;
+  for (let i = 0; i < Math.min(16, pad.buttons.length); i++) {
+    if (i === 6 || i === 7) continue; // triggers sent as analog bytes
+    const bit = i < 6 ? i : i - 2;
+    if (pad.buttons[i]?.pressed) buttons |= (1 << bit);
+  }
+  const toI8 = v => Math.max(-127, Math.min(127, Math.round((Math.abs(v || 0) < 0.05 ? 0 : v) * 127)));
+  const axes = [toI8(pad.axes[0]), toI8(pad.axes[1]), toI8(pad.axes[2]), toI8(pad.axes[3])];
+  const triggers = [Math.round((pad.buttons[6]?.value || 0) * 255), Math.round((pad.buttons[7]?.value || 0) * 255)];
+  const keyStr = `${buttons}:${axes.join(',')}:${triggers.join(',')}`;
+  if (keyStr !== lastPadKey) {
+    lastPadKey = keyStr;
+    if (udpReady && path?.gamepad) path.gamepad(buttons, axes, triggers);
+    else send('gamepad', buttons, ...axes, ...triggers);
+  }
+  padRaf = requestAnimationFrame(pollGamepad);
+}
+addEventListener('gamepadconnected', () => { if (!padRaf) padRaf = requestAnimationFrame(pollGamepad); });
+addEventListener('gamepaddisconnected', () => { lastPadKey = ''; });
 
 // ---- Fingers ----
 
@@ -3249,6 +3347,7 @@ settings.onchange = event => {
   const { name } = event.target;
   showChoices();
   if (name === 'bitrate' || name === 'patience') send(name, +settings[name].value);  // take effect in the running stream
+  else if (name === 'screen' && connected() && !virtualDisplay()) send('screen', settings.screen.value); // live zero-reconnect switch
   else if (name === 'sharpness') { path?.sharp?.(casSharpness(false, false)); } // applied live on the next frame in WebGL2 CAS shader
   else if (name !== 'pin' && name !== 'shown' && connected()) connect();              // the others when the capture starts
 };

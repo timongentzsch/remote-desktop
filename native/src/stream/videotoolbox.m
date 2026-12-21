@@ -58,6 +58,28 @@ static NSString *const kBgRaToNv12MSL = @
     "    dstY.write(float4(p10.z, 0, 0, 1), uint2(gid.x, h + hh + gid.y));\n"
     "    dstY.write(float4(p01.z, 0, 0, 1), uint2(hw + gid.x, h + hh + gid.y));\n"
     "  }\n"
+    "}\n"
+    "kernel void bgra_to_p010(\n"
+    "  texture2d<float, access::sample> src [[texture(0)]],\n"
+    "  texture2d<float, access::write> dstY [[texture(1)]],\n"
+    "  texture2d<float, access::write> dstUV [[texture(2)]],\n"
+    "  uint2 gid [[thread_position_in_grid]])\n"
+    "{\n"
+    "  uint w = dstY.get_width(), h = dstY.get_height();\n"
+    "  if (gid.x >= w / 2 || gid.y >= h / 2) return;\n"
+    "  constexpr sampler s(coord::normalized, filter::linear, address::clamp_to_edge);\n"
+    "  float2 inv = float2(1.0 / float(w), 1.0 / float(h));\n"
+    "  uint bx = gid.x * 2, by = gid.y * 2;\n"
+    "  float3 p00 = rgb_to_yuv709(src.sample(s, (float2(bx, by) + 0.5) * inv).rgb);\n"
+    "  float3 p10 = rgb_to_yuv709(src.sample(s, (float2(bx + 1, by) + 0.5) * inv).rgb);\n"
+    "  float3 p01 = rgb_to_yuv709(src.sample(s, (float2(bx, by + 1) + 0.5) * inv).rgb);\n"
+    "  float3 p11 = rgb_to_yuv709(src.sample(s, (float2(bx + 1, by + 1) + 0.5) * inv).rgb);\n"
+    "  dstY.write(float4(p00.x, 0, 0, 1), uint2(bx, by));\n"
+    "  dstY.write(float4(p10.x, 0, 0, 1), uint2(bx + 1, by));\n"
+    "  dstY.write(float4(p01.x, 0, 0, 1), uint2(bx, by + 1));\n"
+    "  dstY.write(float4(p11.x, 0, 0, 1), uint2(bx + 1, by + 1));\n"
+    "  float2 uv = (p00.yz + p10.yz + p01.yz + p11.yz) * 0.25;\n"
+    "  dstUV.write(float4(uv.x, uv.y, 0, 1), gid);\n"
     "}\n";
 
 struct ltr_entry {
@@ -74,7 +96,7 @@ struct vt_encoder {
     CVPixelBufferRef last_input;
     int pending_stacked;
     int64_t pts_seq;
-    int width, height;
+    int width, height, bit10;
     int supports_base_qp;
     int supports_ltr;
     int first_real_frame;
@@ -91,6 +113,7 @@ struct vt_encoder {
     id<MTLDevice> mtl_device;
     id<MTLCommandQueue> mtl_queue;
     id<MTLComputePipelineState> mtl_pipe;
+    id<MTLComputePipelineState> mtl_pipe_p010;
     CVMetalTextureCacheRef tex_cache;
     /* Temporary output capture inside synchronous callback. */
     CMSampleBufferRef out_sample;
@@ -239,15 +262,44 @@ static void vt_fill_cpu_planes(CVPixelBufferRef dst, int w, int h, uint8_t *cons
     CVPixelBufferUnlockBaseAddress(dst, 0);
 }
 
+static void vt_fill_cpu_planes_p010(CVPixelBufferRef dst, int w, int h, uint8_t *const planes[3])
+{
+    CVPixelBufferLockBaseAddress(dst, 0);
+    uint8_t *dy = CVPixelBufferGetBaseAddressOfPlane(dst, 0);
+    size_t sy = CVPixelBufferGetBytesPerRowOfPlane(dst, 0);
+    for (int y = 0; y < h; y++) {
+        uint16_t *row = (uint16_t *)(dy + (size_t)y * sy);
+        const uint8_t *src = planes[0] + (size_t)y * w;
+        for (int x = 0; x < w; x++)
+            row[x] = (uint16_t)src[x] << 8;
+    }
+    uint8_t *duv = CVPixelBufferGetBaseAddressOfPlane(dst, 1);
+    size_t suv = CVPixelBufferGetBytesPerRowOfPlane(dst, 1);
+    int hw = w / 2, hh = h / 2;
+    for (int y = 0; y < hh; y++) {
+        uint16_t *row = (uint16_t *)(duv + (size_t)y * suv);
+        const uint8_t *u = planes[1] + (size_t)y * hw;
+        const uint8_t *v = planes[2] + (size_t)y * hw;
+        for (int x = 0; x < hw; x++) {
+            row[x * 2] = (uint16_t)u[x] << 8;
+            row[x * 2 + 1] = (uint16_t)v[x] << 8;
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(dst, 0);
+}
+
 static int vt_metal_convert(struct vt_encoder *enc, CVPixelBufferRef src, CVPixelBufferRef dst, int stacked)
 {
-    if (!enc->mtl_pipe || !enc->tex_cache)
+    id<MTLComputePipelineState> pipe = enc->bit10 ? enc->mtl_pipe_p010 : enc->mtl_pipe;
+    if (!pipe || !enc->tex_cache)
         return -1;
     size_t sw = CVPixelBufferGetWidth(src), sh = CVPixelBufferGetHeight(src);
     CVMetalTextureRef ts = NULL, ty = NULL, tuv = NULL;
+    MTLPixelFormat fy = enc->bit10 ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
+    MTLPixelFormat fuv = enc->bit10 ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
     if (CVMetalTextureCacheCreateTextureFromImage(NULL, enc->tex_cache, src, NULL, MTLPixelFormatBGRA8Unorm, sw, sh, 0, &ts) != kCVReturnSuccess
-        || CVMetalTextureCacheCreateTextureFromImage(NULL, enc->tex_cache, dst, NULL, MTLPixelFormatR8Unorm, enc->width, enc->height, 0, &ty) != kCVReturnSuccess
-        || CVMetalTextureCacheCreateTextureFromImage(NULL, enc->tex_cache, dst, NULL, MTLPixelFormatRG8Unorm, enc->width / 2, enc->height / 2, 1, &tuv) != kCVReturnSuccess) {
+        || CVMetalTextureCacheCreateTextureFromImage(NULL, enc->tex_cache, dst, NULL, fy, enc->width, enc->height, 0, &ty) != kCVReturnSuccess
+        || CVMetalTextureCacheCreateTextureFromImage(NULL, enc->tex_cache, dst, NULL, fuv, enc->width / 2, enc->height / 2, 1, &tuv) != kCVReturnSuccess) {
         if (ts) CFRelease(ts);
         if (ty) CFRelease(ty);
         if (tuv) CFRelease(tuv);
@@ -255,14 +307,15 @@ static int vt_metal_convert(struct vt_encoder *enc, CVPixelBufferRef src, CVPixe
     }
     id<MTLCommandBuffer> cmd = [enc->mtl_queue commandBuffer];
     id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
-    [ce setComputePipelineState:enc->mtl_pipe];
+    [ce setComputePipelineState:pipe];
     [ce setTexture:CVMetalTextureGetTexture(ts) atIndex:0];
     [ce setTexture:CVMetalTextureGetTexture(ty) atIndex:1];
     [ce setTexture:CVMetalTextureGetTexture(tuv) atIndex:2];
-    uint32_t stk = stacked ? 1 : 0;
-    [ce setBytes:&stk length:sizeof stk atIndex:0];
+    uint32_t stk = (!enc->bit10 && stacked) ? 1 : 0;
+    if (!enc->bit10)
+        [ce setBytes:&stk length:sizeof stk atIndex:0];
     uint32_t gw = (uint32_t)(enc->width / 2);
-    uint32_t gh = (uint32_t)((stacked ? enc->height / 2 : enc->height) / 2);
+    uint32_t gh = (uint32_t)((stk ? enc->height / 2 : enc->height) / 2);
     MTLSize grid = MTLSizeMake(gw, gh, 1);
     MTLSize tg = MTLSizeMake(16, 16, 1);
     [ce dispatchThreads:grid threadsPerThreadgroup:tg];
@@ -380,7 +433,10 @@ static int vt_encode(struct encoder *base, const struct encode_request *request,
         buf = vt_alloc_buf(enc);
         if (!buf)
             return -1;
-        vt_fill_cpu_planes(buf, enc->width, enc->height, request->planes);
+        if (enc->bit10)
+            vt_fill_cpu_planes_p010(buf, enc->width, enc->height, request->planes);
+        else
+            vt_fill_cpu_planes(buf, enc->width, enc->height, request->planes);
         if (enc->last_input)
             CVPixelBufferRelease(enc->last_input);
         enc->last_input = buf;
@@ -495,8 +551,12 @@ struct encoder *videotoolbox_open(const struct encoder_setup *setup)
     if (@available(macOS 11.3, *)) {
         spec[(__bridge NSString *)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
     }
+    int want10 = setup->hevc && setup->bit10;
+    enc->bit10 = want10;
+    enc->base.bit10 = want10;
+    OSType pixfmt = want10 ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
     NSDictionary *srcAttrs = @{
-        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey : @(pixfmt),
         (__bridge NSString *)kCVPixelBufferWidthKey : @(enc->width),
         (__bridge NSString *)kCVPixelBufferHeightKey : @(enc->height),
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{},
@@ -505,6 +565,21 @@ struct encoder *videotoolbox_open(const struct encoder_setup *setup)
     CMVideoCodecType ctype = enc->base.codec == CODEC_HEVC ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
     OSStatus st = VTCompressionSessionCreate(NULL, enc->width, enc->height, ctype, (__bridge CFDictionaryRef)spec,
                                              (__bridge CFDictionaryRef)srcAttrs, NULL, vt_output, enc, &enc->session);
+    if ((st != noErr || !enc->session) && want10) {
+        /* Fall back cleanly to 8-bit HEVC if hardware lacks 10-bit Main10. */
+        want10 = 0;
+        enc->bit10 = 0;
+        enc->base.bit10 = 0;
+        srcAttrs = @{
+            (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
+            (__bridge NSString *)kCVPixelBufferWidthKey : @(enc->width),
+            (__bridge NSString *)kCVPixelBufferHeightKey : @(enc->height),
+            (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{},
+            (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey : @YES,
+        };
+        st = VTCompressionSessionCreate(NULL, enc->width, enc->height, ctype, (__bridge CFDictionaryRef)spec,
+                                        (__bridge CFDictionaryRef)srcAttrs, NULL, vt_output, enc, &enc->session);
+    }
     if (st != noErr || !enc->session) {
         vt_close(&enc->base);
         return NULL;
@@ -514,8 +589,10 @@ struct encoder *videotoolbox_open(const struct encoder_setup *setup)
     VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_MaxFrameDelayCount, (__bridge CFNumberRef) @0);
     VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef) @0);
     VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFNumberRef) @(enc->base.fps));
-    VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_ProfileLevel,
-                         enc->base.codec == CODEC_HEVC ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel);
+    CFStringRef profile = enc->base.codec == CODEC_HEVC
+        ? (want10 ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel)
+        : kVTProfileLevel_H264_High_AutoLevel;
+    VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_ProfileLevel, profile);
     VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
     VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
     if (VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_sRGB) != noErr) {
@@ -552,6 +629,9 @@ struct encoder *videotoolbox_open(const struct encoder_setup *setup)
         id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"bgra_to_420f"] : nil;
         if (fn)
             enc->mtl_pipe = [enc->mtl_device newComputePipelineStateWithFunction:fn error:&err];
+        id<MTLFunction> fn10 = lib ? [lib newFunctionWithName:@"bgra_to_p010"] : nil;
+        if (fn10)
+            enc->mtl_pipe_p010 = [enc->mtl_device newComputePipelineStateWithFunction:fn10 error:&err];
         enc->mtl_queue = [enc->mtl_device newCommandQueue];
         CVMetalTextureCacheCreate(NULL, NULL, enc->mtl_device, NULL, &enc->tex_cache);
     }
@@ -560,8 +640,16 @@ struct encoder *videotoolbox_open(const struct encoder_setup *setup)
     CVPixelBufferRef warm = vt_alloc_buf(enc);
     if (warm) {
         CVPixelBufferLockBaseAddress(warm, 0);
-        memset(CVPixelBufferGetBaseAddressOfPlane(warm, 0), 0, CVPixelBufferGetBytesPerRowOfPlane(warm, 0) * enc->height);
-        memset(CVPixelBufferGetBaseAddressOfPlane(warm, 1), 128, CVPixelBufferGetBytesPerRowOfPlane(warm, 1) * (enc->height / 2));
+        size_t ybytes = CVPixelBufferGetBytesPerRowOfPlane(warm, 0) * enc->height;
+        size_t uvbytes = CVPixelBufferGetBytesPerRowOfPlane(warm, 1) * (enc->height / 2);
+        memset(CVPixelBufferGetBaseAddressOfPlane(warm, 0), 0, ybytes);
+        if (enc->bit10) {
+            uint16_t *uv = (uint16_t *)CVPixelBufferGetBaseAddressOfPlane(warm, 1);
+            for (size_t i = 0; i < uvbytes / 2; i++)
+                uv[i] = 0x8000;
+        } else {
+            memset(CVPixelBufferGetBaseAddressOfPlane(warm, 1), 128, uvbytes);
+        }
         CVPixelBufferUnlockBaseAddress(warm, 0);
         int k = 0, s = 0;
         vt_encode_one(enc, warm, -1, 1, enc->cqp.quality, -1, -1, &k, &s, NULL);

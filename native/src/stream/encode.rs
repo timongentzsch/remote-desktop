@@ -16,6 +16,7 @@ pub(super) struct Raw {
     pub(super) fps: c_int,
     pub(super) codec: c_int,
     pub(super) chroma444: c_int,
+    pub(super) bit10: c_int,
 }
 
 /// `struct encoder_ops` in encoder.h.
@@ -45,6 +46,8 @@ unsafe extern "C" {
     fn software_open(setup: *const Setup) -> *mut Raw;
     #[cfg(not(target_os = "macos"))]
     fn nvenc_open(setup: *const Setup) -> *mut Raw;
+    #[cfg(all(test, not(target_os = "macos")))]
+    fn nvenc_stage_cuda_argb_for_test(raw: *mut Raw, argb: *const u8, stride: c_int) -> c_int;
     #[cfg(target_os = "linux")]
     fn vaapi_open(setup: *const Setup, codec: Codec) -> *mut Raw;
     #[cfg(target_os = "macos")]
@@ -90,6 +93,10 @@ pub struct Setup {
     pub buffer: c_int,
     /// Request native 4:4:4 encoding (e.g. HEVC RExt) when supported by the GPU encoder.
     pub chroma444: c_int,
+    /// Request 10-bit HEVC encoding when supported by the GPU encoder and client.
+    pub bit10: c_int,
+    /// Request AV1 encoding when supported by the GPU encoder and client.
+    pub av1: c_int,
 }
 
 impl Setup {
@@ -104,6 +111,8 @@ impl Setup {
             hevc: 0,
             buffer: LONGEST_BUFFER as c_int,
             chroma444: 0,
+            bit10: 0,
+            av1: 0,
         }
     }
 }
@@ -143,6 +152,7 @@ pub(super) struct Request {
 pub enum Codec {
     H264 = 0,
     Hevc = 1,
+    Av1 = 2,
 }
 
 impl Codec {
@@ -150,6 +160,7 @@ impl Codec {
         match self {
             Self::H264 => "H.264",
             Self::Hevc => "HEVC",
+            Self::Av1 => "AV1",
         }
     }
 }
@@ -261,6 +272,7 @@ pub struct Encoder {
     pub name: &'static str,
     pub codec: Codec,
     pub chroma444: bool,
+    pub bit10: bool,
     pub moving_quality: u32,
 }
 
@@ -283,12 +295,16 @@ impl Encoder {
             return None;
         }
         // The encoder is open, and its table and name are static constants of the C side's.
-        let (ops, codec, chroma444) = unsafe {
+        let (ops, codec, chroma444, bit10) = unsafe {
             (*raw).fps = setup.fps;
-            (&*(*raw).ops, (*raw).codec, (*raw).chroma444 != 0)
+            (&*(*raw).ops, (*raw).codec, (*raw).chroma444 != 0, (*raw).bit10 != 0)
         };
         let name = unsafe { CStr::from_ptr(ops.name) }.to_str().unwrap_or("?");
-        let codec = if codec == Codec::Hevc as c_int { Codec::Hevc } else { Codec::H264 };
+        let codec = match codec {
+            c if c == Codec::Hevc as c_int => Codec::Hevc,
+            c if c == Codec::Av1 as c_int => Codec::Av1,
+            _ => Codec::H264,
+        };
         let (width, height) = (setup.width as usize, setup.height as usize);
         let moving_quality = setup.quality as u32;
         Some(Self {
@@ -302,6 +318,7 @@ impl Encoder {
             name,
             codec,
             chroma444,
+            bit10,
             moving_quality,
         })
     }
@@ -322,7 +339,11 @@ impl Encoder {
     pub fn configuration(&mut self) -> Vec<u8> {
         let (mut sets, mut sizes) = ([ptr::null_mut(); MOST_PARAMETER_SETS], [0; MOST_PARAMETER_SETS]);
         let count = unsafe { (self.ops.headers)(self.raw, sets.as_mut_ptr(), sizes.as_mut_ptr()) };
-        let expected: usize = if self.codec == Codec::Hevc { 3 } else { 2 };
+        let expected: usize = match self.codec {
+            Codec::Av1 => 1,
+            Codec::Hevc => 3,
+            Codec::H264 => 2,
+        };
         assert!(
             count == expected as c_int && sets[..expected].iter().all(|set| !set.is_null()),
             "the encoder returned no parameter sets"
@@ -331,7 +352,8 @@ impl Encoder {
         let set = |at: usize| unsafe { slice::from_raw_parts(sets[at], sizes[at] as usize) };
         match self.codec {
             Codec::H264 => record::avc(set(0), set(1)),
-            Codec::Hevc => record::hevc(set(0), set(1), set(2), self.chroma444),
+            Codec::Hevc => record::hevc(set(0), set(1), set(2), self.chroma444, self.bit10),
+            Codec::Av1 => record::av1(set(0)),
         }
     }
 
@@ -623,6 +645,60 @@ mod tests {
         }
         for frame in 0..3 {
             let encoded = encoder.encode(frame, Want::Next, None).expect("4:4:4 frame out");
+            assert_eq!(encoded.keyframe, frame == 0);
+        }
+    }
+
+    #[test]
+    fn nvenc_encodes_10bit_hevc_when_supported() {
+        let _alone = GPU.lock();
+        let setup = Setup { hevc: 1, bit10: 1, ..setup() };
+        let Some(mut encoder) = Encoder::open_on(true, setup).filter(|e| e.name == NVENC && e.bit10) else {
+            return; // GPU has no NVENC HEVC 10-bit
+        };
+        assert_eq!(encoder.codec, Codec::Hevc);
+        let record = encoder.configuration();
+        assert_eq!(&record[17..19], &[0xFA, 0xFA], "hvcC reports 10-bit luma and chroma");
+        draw_detail(&mut encoder);
+        for frame in 0..3 {
+            let encoded = encoder.encode(frame, Want::Next, None).expect("10-bit HEVC frame out");
+            assert_eq!(encoded.keyframe, frame == 0);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn nvenc_encodes_cuda_argb_zerocopy_when_supported() {
+        let _alone = GPU.lock();
+        let setup = Setup { hevc: 1, ..setup() };
+        let Some(mut encoder) = Encoder::open_on(true, setup).filter(|e| e.name == NVENC) else {
+            return; // GPU has no NVENC
+        };
+        let (w, h) = (encoder.width, encoder.height);
+        let argb = vec![0xFF4080C0u32; w * h];
+        let staged = unsafe { nvenc_stage_cuda_argb_for_test(encoder.raw, argb.as_ptr().cast(), (w * 4) as c_int) };
+        assert_eq!(staged, 0, "CUDA ARGB surface registered and staged");
+        encoder.picture = None;
+        let encoded = encoder.encode(0, Want::Next, None).expect("CUDA ARGB zero-copy frame 0");
+        assert!(encoded.keyframe);
+        let next = encoder.encode(1, Want::Next, None).expect("CUDA ARGB zero-copy frame 1");
+        assert!(!next.keyframe);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vt_encodes_10bit_hevc_when_supported() {
+        let _alone = GPU.lock();
+        let setup = Setup { hevc: 1, bit10: 1, ..setup() };
+        let Some(mut encoder) = Encoder::open_on(true, setup).filter(|e| e.bit10) else {
+            return; // Mac lacks hardware 10-bit HEVC
+        };
+        assert_eq!(encoder.codec, Codec::Hevc);
+        let record = encoder.configuration();
+        assert_eq!(&record[17..19], &[0xFA, 0xFA], "hvcC reports 10-bit luma and chroma");
+        draw_detail(&mut encoder);
+        for frame in 0..3 {
+            let encoded = encoder.encode(frame, Want::Next, None).expect("VT 10-bit HEVC frame out");
             assert_eq!(encoded.keyframe, frame == 0);
         }
     }

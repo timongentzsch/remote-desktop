@@ -240,4 +240,6 @@ impl Input {
         }
         post(event, held.flags);
     }
+
+    pub fn gamepad(&self, _buttons: u16, _axes: [i8; 4], _triggers: [u8; 2]) {}
 }

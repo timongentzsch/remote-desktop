@@ -33,6 +33,12 @@ pub struct Settings {
     pub hevc: bool,
     /// The client decodes native HEVC RExt 4:4:4 (`hvc1.4.*`).
     pub hevc444: bool,
+    /// The client decodes 10-bit HEVC (`hvc1.2.4.*`).
+    pub hevc10: bool,
+    /// The client decodes AV1 (`av01.*`).
+    pub av1: bool,
+    /// Prefer 10-bit output when both client and hardware encoder support it.
+    pub bit10: bool,
 }
 
 /// The heights, largest first, that the stream shrinks a picture to a step at a time while the link is weak.
@@ -136,6 +142,10 @@ pub struct Shared {
     pub input_wake: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     /// Active codec/encoder label shown in the client diagnostics panel (e.g. "HEVC 4:4:4 · nvenc").
     pub encoder_info: std::sync::Mutex<String>,
+    /// Live target screen name updated by `["screen", name]` for zero-reconnect monitor switching.
+    pub wanted_screen: std::sync::Mutex<Option<String>>,
+    /// True while a mouse button is held down on the remote desktop (active drag).
+    pub button_held: AtomicBool,
 }
 
 /// What the pointer looks like: rows of pixels, each red, green, blue and how opaque it is, and the place in

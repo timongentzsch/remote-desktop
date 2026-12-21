@@ -68,8 +68,11 @@ impl Login {
                 .filter(|&pixels| auto_size && pixels >= HEIGHTS[HEIGHTS.len() - 1]),
             screen: login["screen"].as_str().filter(|name| !name.is_empty()).map(str::to_owned),
             virtual_window: None,
-            hevc: login["hevc"] == true,
-            hevc444: login["hevc444"] == true,
+            hevc: login["hevc"] == true && login["codec"].as_str() != Some("h264"),
+            hevc444: login["hevc444"] == true && login["codec"].as_str() != Some("h264"),
+            hevc10: login["hevc10"] == true && login["codec"].as_str() != Some("h264"),
+            av1: login["av1"] == true && matches!(login["codec"].as_str(), None | Some("auto" | "av1")),
+            bit10: matches!(login["depth"].as_str(), Some("10" | "auto")) || login["hevc10"] == true,
         };
         Self {
             auto_cursor: login["cursor"] == "auto",

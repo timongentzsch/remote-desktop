@@ -17,6 +17,7 @@ const KEYFRAME: u8 = 0x10;
 const INTERFRAME: u8 = 0x20;
 const AVC: u8 = 7;
 const HEVC: u8 = 12;
+const AV1: u8 = 13;
 /// The bytes of a tag before its data, and of the size that follows it.
 const TAG_HEAD: u32 = 11;
 const VIDEO_HEAD: u32 = 5;
@@ -24,8 +25,9 @@ const VIDEO_HEAD: u32 = 5;
 /// What a video tag carries.
 #[derive(Clone, Copy)]
 pub enum Packet {
-    /// How to decode what follows (an avcC or hvcC record); counts as a keyframe. Byte 13 carries the colour
-    /// layout: 0 = 4:2:0, 1 = stacked 4:4:4 in twice-height 4:2:0 (stream/convert.rs), 2 = native 4:4:4.
+    /// How to decode what follows (an avcC, hvcC or av1C record); counts as a keyframe. Byte 13 carries the
+    /// colour/depth layout: 0 = 4:2:0 8-bit, 1 = stacked 4:4:4 8-bit, 2 = native 4:4:4 8-bit,
+    /// 3 = 4:2:0 10-bit, 4 = native 4:4:4 10-bit.
     Configuration { chroma_mode: u8 },
     /// One frame, and whether it is a keyframe.
     Frame { keyframe: bool, movement: u32 },
@@ -54,7 +56,12 @@ pub fn tag(packet: Packet, codec: Codec, time: u32, payload: &[u8]) -> Vec<u8> {
         Packet::Configuration { chroma_mode } => (KEYFRAME, 0, chroma_mode, 0),
         Packet::Frame { keyframe, movement } => (if keyframe { KEYFRAME } else { INTERFRAME }, 1, 0, movement),
     };
-    let kind = kind | if codec == Codec::Hevc { HEVC } else { AVC };
+    let kind = kind
+        | match codec {
+            Codec::H264 => AVC,
+            Codec::Hevc => HEVC,
+            Codec::Av1 => AV1,
+        };
     let size = payload.len() as u32 + VIDEO_HEAD;
     let time = time.to_be_bytes();
     let mov = movement.to_be_bytes();
@@ -98,6 +105,9 @@ mod tests {
         assert_eq!(super::tag(Packet::Configuration { chroma_mode: 0 }, Codec::H264, 0, b"")[11..14], [0x17, 0, 0]);
         assert_eq!(super::tag(Packet::Configuration { chroma_mode: 1 }, Codec::H264, 0, b"")[11..14], [0x17, 0, 1]);
         assert_eq!(super::tag(Packet::Configuration { chroma_mode: 2 }, Codec::Hevc, 0, b"")[11..14], [0x1C, 0, 2]);
+        assert_eq!(super::tag(Packet::Configuration { chroma_mode: 3 }, Codec::Hevc, 0, b"")[11..14], [0x1C, 0, 3]);
+        assert_eq!(super::tag(Packet::Configuration { chroma_mode: 4 }, Codec::Hevc, 0, b"")[11..14], [0x1C, 0, 4]);
+        assert_eq!(super::tag(Packet::Configuration { chroma_mode: 0 }, Codec::Av1, 0, b"")[11..14], [0x1D, 0, 0]);
         assert_eq!(
             super::tag(Packet::Frame { keyframe: true, movement: 0x1234_5678 }, Codec::Hevc, 0, b"")[8..13],
             [0x34, 0x56, 0x78, 0x1C, 1],

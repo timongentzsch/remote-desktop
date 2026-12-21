@@ -23,6 +23,45 @@ const REL_WHEEL_HI_RES: u16 = 11;
 const REL_HWHEEL_HI_RES: u16 = 12;
 const ABS_X: u16 = 0;
 const ABS_Y: u16 = 1;
+const ABS_Z: u16 = 2;
+const ABS_RX: u16 = 3;
+const ABS_RY: u16 = 4;
+const ABS_RZ: u16 = 5;
+const ABS_HAT0X: u16 = 16;
+const ABS_HAT0Y: u16 = 17;
+// Xbox 360 gamepad button codes (linux/input-event-codes.h)
+const BTN_SOUTH: u16 = 0x130;
+const BTN_EAST: u16 = 0x131;
+const BTN_NORTH: u16 = 0x133;
+const BTN_WEST: u16 = 0x134;
+const BTN_TL: u16 = 0x136;
+const BTN_TR: u16 = 0x137;
+const BTN_SELECT: u16 = 0x13A;
+const BTN_START: u16 = 0x13B;
+const BTN_MODE: u16 = 0x13C;
+const BTN_THUMBL: u16 = 0x13D;
+const BTN_THUMBR: u16 = 0x13E;
+const BTN_DPAD_UP: u16 = 0x220;
+const BTN_DPAD_DOWN: u16 = 0x221;
+const BTN_DPAD_LEFT: u16 = 0x222;
+const BTN_DPAD_RIGHT: u16 = 0x223;
+const GAMEPAD_BUTTONS: [u16; 15] = [
+    BTN_SOUTH,
+    BTN_EAST,
+    BTN_WEST,
+    BTN_NORTH,
+    BTN_TL,
+    BTN_TR,
+    BTN_SELECT,
+    BTN_START,
+    BTN_THUMBL,
+    BTN_THUMBR,
+    BTN_DPAD_UP,
+    BTN_DPAD_DOWN,
+    BTN_DPAD_LEFT,
+    BTN_DPAD_RIGHT,
+    BTN_MODE,
+];
 /// Keyboard codes below KEY_MICMUTE.
 const KEYS: u16 = 248;
 /// Pointer positions arrive normalised to this range.
@@ -58,6 +97,7 @@ const NO_DEVICES: &str =
 
 struct Devices {
     devices: OnceLock<[File; 2]>,
+    gamepad: OnceLock<File>,
     modifiers: AtomicU8,
 }
 
@@ -85,7 +125,11 @@ impl Input {
     /// the desktop without controlling it, says so to its clients (`problems`), and makes them once it may.
     pub fn open() -> Self {
         let input = Self {
-            inner: Arc::new(Devices { devices: OnceLock::new(), modifiers: AtomicU8::new(0) }),
+            inner: Arc::new(Devices {
+                devices: OnceLock::new(),
+                gamepad: OnceLock::new(),
+                modifiers: AtomicU8::new(0),
+            }),
             typing_tx: OnceLock::new(),
         };
         if let Err(error) = input.make() {
@@ -155,6 +199,69 @@ impl Input {
     pub fn scroll(&self, horizontal: i32, vertical: i32) {
         self.inner.emit(true, &[(EV_REL, REL_HWHEEL_HI_RES, horizontal), (EV_REL, REL_WHEEL_HI_RES, vertical)]);
     }
+
+    /// Injects Xbox 360 gamepad state through a lazily created uinput device.
+    pub fn gamepad(&self, buttons: u16, axes: [i8; 4], triggers: [u8; 2]) {
+        let pad = match self.inner.gamepad.get() {
+            Some(file) => file,
+            None => {
+                let Ok(file) = gamepad_device() else { return };
+                let _ = self.inner.gamepad.set(file);
+                let Some(file) = self.inner.gamepad.get() else { return };
+                file
+            }
+        };
+        let mut events = Vec::with_capacity(GAMEPAD_BUTTONS.len() + 8);
+        for (bit, &code) in GAMEPAD_BUTTONS.iter().enumerate() {
+            events.push((EV_KEY, code, i32::from((buttons >> bit) & 1)));
+        }
+        let hat_x = i32::from((buttons >> 13) & 1) - i32::from((buttons >> 12) & 1);
+        let hat_y = i32::from((buttons >> 11) & 1) - i32::from((buttons >> 10) & 1);
+        events.push((EV_ABS, ABS_X, i32::from(axes[0]) * 256));
+        events.push((EV_ABS, ABS_Y, i32::from(axes[1]) * 256));
+        events.push((EV_ABS, ABS_RX, i32::from(axes[2]) * 256));
+        events.push((EV_ABS, ABS_RY, i32::from(axes[3]) * 256));
+        events.push((EV_ABS, ABS_Z, i32::from(triggers[0])));
+        events.push((EV_ABS, ABS_RZ, i32::from(triggers[1])));
+        events.push((EV_ABS, ABS_HAT0X, hat_x));
+        events.push((EV_ABS, ABS_HAT0Y, hat_y));
+        emit(pad, &events);
+    }
+}
+
+fn gamepad_device() -> io::Result<File> {
+    let file = OpenOptions::new().write(true).open(DEVICE)?;
+    let control = |request: u32, argument: usize| match unsafe { libc::ioctl(file.as_raw_fd(), request as _, argument) }
+    {
+        -1 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    };
+    control(UI_SET_EVBIT, EV_KEY as usize)?;
+    for &code in &GAMEPAD_BUTTONS {
+        control(UI_SET_KEYBIT, code as usize)?;
+    }
+    control(UI_SET_EVBIT, EV_ABS as usize)?;
+    let axes = [
+        (ABS_X, -32768, 32767),
+        (ABS_Y, -32768, 32767),
+        (ABS_RX, -32768, 32767),
+        (ABS_RY, -32768, 32767),
+        (ABS_Z, 0, 255),
+        (ABS_RZ, 0, 255),
+        (ABS_HAT0X, -1, 1),
+        (ABS_HAT0Y, -1, 1),
+    ];
+    for (code, min, max) in axes {
+        control(UI_SET_ABSBIT, code as usize)?;
+        let axis = AbsoluteSetup { code, info: [0, min, max, 0, 0, 0] };
+        control(UI_ABS_SETUP, &raw const axis as usize)?;
+    }
+    let name = b"Remote desktop Xbox 360 gamepad";
+    let mut setup = Setup { id: [3, 0x045E, 0x028E, 0x0110], name: [0; 80], effects: 0 };
+    setup.name[..name.len()].copy_from_slice(name);
+    control(UI_DEV_SETUP, &raw const setup as usize)?;
+    control(UI_DEV_CREATE, 0)?;
+    Ok(file)
 }
 
 fn device(name: &str, keys: &[u16], relative: &[u16], absolute: &[u16]) -> io::Result<File> {

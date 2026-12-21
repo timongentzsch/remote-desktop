@@ -106,6 +106,9 @@ fn capture(stream: &mut Stream) -> Result<Ended, Box<dyn std::error::Error>> {
     let mut pointer = None;
     let mut events = Events::default();
     while stream.wanted() {
+        if stream.sync_screen() {
+            return Ok(Ended::Resized);
+        }
         while let Some(event) = events.next(&x)? {
             match event {
                 Event::DamageNotify(_) => stale = true,

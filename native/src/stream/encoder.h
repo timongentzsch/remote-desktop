@@ -62,8 +62,9 @@ struct encoder_ops {
 struct encoder {
     const struct encoder_ops *ops;
     int fps; /* as it was opened; it goes on being told a rate for this many frames a second */
-    int codec; /* CODEC_H264 or CODEC_HEVC, as nal.h names them */
+    int codec; /* CODEC_H264, CODEC_HEVC or CODEC_AV1, as nal.h names them */
     int chroma444; /* 1 when the encoder natively encodes 4:4:4 (no stacking) */
+    int bit10; /* 1 when the encoder outputs 10-bit samples (e.g. Main10 / RExt 10-bit) */
 };
 
 /* A frame counts as coarse when the cap made it this much worse than the quality target, in quantiser steps. */
@@ -96,6 +97,10 @@ struct encoder_setup {
     int buffer;
     /* Request native 4:4:4 encoding (e.g. HEVC RExt) when supported by the GPU encoder. */
     int chroma444;
+    /* Request 10-bit HEVC encoding when supported by the GPU encoder and client. */
+    int bit10;
+    /* Request AV1 encoding when supported by the GPU encoder and client. */
+    int av1;
 };
 
 /* How many of the last frames an H.264 encoder keeps, to refer to instead for a client that lost the frames

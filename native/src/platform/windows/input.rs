@@ -177,6 +177,8 @@ impl Input {
             send(&wheels[..n]);
         }
     }
+
+    pub fn gamepad(&self, _buttons: u16, _axes: [i8; 4], _triggers: [u8; 2]) {}
 }
 
 #[cfg(test)]

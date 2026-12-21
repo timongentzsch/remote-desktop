@@ -14,7 +14,7 @@ pub(super) const MILLIS_PER_SECOND: u32 = 1000;
 pub(super) const EFFORT_FRAMES: u32 = 60;
 pub(super) const STEADY_FPS: u32 = 60;
 pub(super) const IDR_WARMUP_FRAMES: u32 = 10;
-pub(super) const CHROMA_EXIT_STREAK: u32 = 5;
+pub(super) const CHROMA_EXIT_STREAK: u32 = 2;
 
 const FIRST_EFFORT: u32 = 1;
 const STEP_COST: u32 = 2;
@@ -461,6 +461,9 @@ impl Adapter {
         idle: bool,
         now: Instant,
     ) -> bool {
+        if cx.shared.button_held.load(Ordering::Relaxed) {
+            return false;
+        }
         let pol = policy(priority_of(cx.shared));
         let still = self.last_picture.map_or(Duration::ZERO, |source| now.saturating_duration_since(source));
         let climbing = cx.shared.climbing.load(Ordering::Relaxed);
@@ -572,10 +575,11 @@ impl Adapter {
         if gap.is_some_and(|g| g <= exit_threshold) {
             self.last_motion = started;
             self.motion_streak = self.motion_streak.saturating_add(1);
+            let exit_streak = if shared.button_held.load(Ordering::Relaxed) { 1 } else { CHROMA_EXIT_STREAK };
             if stacked
                 && settings.auto_chroma
                 && policy(priority_of(shared)).auto_chroma == AutoChroma::IdleOnly
-                && self.motion_streak >= CHROMA_EXIT_STREAK
+                && self.motion_streak >= exit_streak
             {
                 reopen = self.drop_chroma(settings, started);
             }
