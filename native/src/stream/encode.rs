@@ -239,11 +239,15 @@ fn gpu_open(setup: &mut Setup) -> *mut Raw {
     #[cfg(not(target_os = "macos"))]
     {
         let mut raw: *mut Raw = ptr::null_mut();
+        // When AV1 is explicitly requested, prefer NVENC (Ada+) before falling back to VA-API HEVC.
+        if setup.av1 != 0 {
+            raw = unsafe { nvenc_open(setup) };
+        }
         #[cfg(target_os = "linux")]
-        if setup.hevc != 0 {
+        if raw.is_null() && setup.hevc != 0 {
             raw = unsafe { vaapi_open(setup, Codec::Hevc) };
         }
-        if raw.is_null() {
+        if raw.is_null() && setup.av1 == 0 {
             raw = unsafe { nvenc_open(setup) };
         }
         #[cfg(target_os = "windows")]
@@ -662,6 +666,42 @@ mod tests {
         draw_detail(&mut encoder);
         for frame in 0..3 {
             let encoded = encoder.encode(frame, Want::Next, None).expect("10-bit HEVC frame out");
+            assert_eq!(encoded.keyframe, frame == 0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vaapi_encodes_10bit_hevc_when_supported() {
+        let _alone = GPU.lock();
+        let setup = Setup { hevc: 1, bit10: 1, ..setup() };
+        let Some(mut encoder) = Encoder::open_on(true, setup).filter(|e| e.name == VAAPI && e.bit10) else {
+            return; // GPU has no VA-API HEVC Main10
+        };
+        assert_eq!(encoder.codec, Codec::Hevc);
+        let record = encoder.configuration();
+        assert_eq!(&record[17..19], &[0xFA, 0xFA], "hvcC reports 10-bit luma and chroma");
+        draw_detail(&mut encoder);
+        for frame in 0..3 {
+            let encoded = encoder.encode(frame, Want::Next, None).expect("VA-API 10-bit HEVC frame out");
+            assert_eq!(encoded.keyframe, frame == 0);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn nvenc_encodes_av1_when_supported() {
+        let _alone = GPU.lock();
+        let setup = Setup { av1: 1, ..setup() };
+        let Some(mut encoder) = Encoder::open_on(true, setup).filter(|e| e.name == NVENC && e.codec == Codec::Av1)
+        else {
+            return; // GPU has no NVENC AV1
+        };
+        let record = encoder.configuration();
+        assert_eq!(record[0], 0x81, "av1C marker and version");
+        draw_detail(&mut encoder);
+        for frame in 0..3 {
+            let encoded = encoder.encode(frame, Want::Next, None).expect("NVENC AV1 frame out");
             assert_eq!(encoded.keyframe, frame == 0);
         }
     }

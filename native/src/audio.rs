@@ -2,8 +2,9 @@
 //! records it is the platform's (see `platform::record_sound`); silence is not sent.
 
 use unsafe_libopus::{
-    OPUS_APPLICATION_RESTRICTED_LOWDELAY, OPUS_OK, OPUS_SET_BITRATE_REQUEST, OPUS_SET_DTX_REQUEST, OpusEncoder,
-    opus_encode, opus_encoder_create, opus_encoder_ctl, opus_encoder_destroy,
+    OPUS_APPLICATION_RESTRICTED_LOWDELAY, OPUS_OK, OPUS_SET_BITRATE_REQUEST, OPUS_SET_COMPLEXITY_REQUEST,
+    OPUS_SET_DTX_REQUEST, OPUS_SET_INBAND_FEC_REQUEST, OPUS_SET_PACKET_LOSS_PERC_REQUEST, OpusEncoder, opus_encode,
+    opus_encoder_create, opus_encoder_ctl, opus_encoder_destroy,
 };
 
 /// The sound as it is recorded: samples a second, and channels, interleaved as 16-bit integers. The client
@@ -14,7 +15,9 @@ pub const CHANNELS: usize = 2;
 pub const FRAME_SAMPLES: usize = RATE as usize / 100;
 #[cfg(target_os = "linux")]
 pub const FRAME_BYTES: usize = FRAME_SAMPLES * CHANNELS * 2;
-const BITRATE: i32 = 96_000;
+const BITRATE: i32 = 128_000;
+const COMPLEXITY: i32 = 6;
+const EXPECTED_LOSS_PERC: i32 = 5;
 /// Ignore ±2 LSB mixer/dither floor noise (~-84 dBFS) rather than streaming silent frames continuously.
 const SILENCE_FLOOR: u16 = 2;
 /// The most an encoded packet of sound may take, in bytes, as Opus recommends.
@@ -75,6 +78,9 @@ impl Encoder {
         unsafe {
             opus_encoder_ctl!(raw, OPUS_SET_BITRATE_REQUEST, BITRATE);
             opus_encoder_ctl!(raw, OPUS_SET_DTX_REQUEST, 1i32);
+            opus_encoder_ctl!(raw, OPUS_SET_COMPLEXITY_REQUEST, COMPLEXITY);
+            opus_encoder_ctl!(raw, OPUS_SET_INBAND_FEC_REQUEST, 1i32);
+            opus_encoder_ctl!(raw, OPUS_SET_PACKET_LOSS_PERC_REQUEST, EXPECTED_LOSS_PERC);
         }
         Ok(Self(raw))
     }
@@ -114,8 +120,8 @@ mod tests {
                 .collect();
             total += encoder.encode(&frame, &mut out).unwrap();
         }
-        // About 96 kbit/s at most; a pure tone needs less.
-        assert!((500..=13_000).contains(&total), "one second took {total} bytes");
+        // About 128 kbit/s at most; a pure tone needs less.
+        assert!((500..=17_000).contains(&total), "one second took {total} bytes");
     }
 
     #[test]

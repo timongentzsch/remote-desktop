@@ -104,6 +104,18 @@ fn capture(stream: &mut Stream) -> Result<Ended, Box<dyn std::error::Error>> {
     let mut stale = true;
     let mut due = Instant::now();
     let mut pointer = None;
+    let wake = crate::platform::unix::fd::Waker::new().ok().map(std::sync::Arc::new);
+    struct ClearWake(std::sync::Arc<Shared>);
+    impl Drop for ClearWake {
+        fn drop(&mut self) {
+            self.0.set_input_wake(None);
+        }
+    }
+    let _clear_wake = wake.as_ref().map(|w| {
+        let w = w.clone();
+        stream.shared.set_input_wake(Some(std::sync::Arc::new(move || w.wake())));
+        ClearWake(stream.shared.clone())
+    });
     let mut events = Events::default();
     while stream.wanted() {
         if stream.sync_screen() {
@@ -163,7 +175,10 @@ fn capture(stream: &mut Stream) -> Result<Ended, Box<dyn std::error::Error>> {
             let next = if stale { due } else { cursor_poll(due, started, stream.frame_interval()) };
             wait = wait.min(next.saturating_duration_since(Instant::now()));
         }
-        events.wait(&x, None, wait)?;
+        events.wait(&x, wake.as_ref().map(|w| w.fd()), wait)?;
+        if let Some(w) = &wake {
+            w.settle();
+        }
     }
     Ok(Ended::Unwanted)
 }

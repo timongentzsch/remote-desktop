@@ -211,20 +211,21 @@ impl Input {
                 file
             }
         };
-        let mut events = Vec::with_capacity(GAMEPAD_BUTTONS.len() + 8);
+        let mut events = [(0u16, 0u16, 0i32); GAMEPAD_BUTTONS.len() + 8];
         for (bit, &code) in GAMEPAD_BUTTONS.iter().enumerate() {
-            events.push((EV_KEY, code, i32::from((buttons >> bit) & 1)));
+            events[bit] = (EV_KEY, code, i32::from((buttons >> bit) & 1));
         }
         let hat_x = i32::from((buttons >> 13) & 1) - i32::from((buttons >> 12) & 1);
         let hat_y = i32::from((buttons >> 11) & 1) - i32::from((buttons >> 10) & 1);
-        events.push((EV_ABS, ABS_X, i32::from(axes[0]) * 256));
-        events.push((EV_ABS, ABS_Y, i32::from(axes[1]) * 256));
-        events.push((EV_ABS, ABS_RX, i32::from(axes[2]) * 256));
-        events.push((EV_ABS, ABS_RY, i32::from(axes[3]) * 256));
-        events.push((EV_ABS, ABS_Z, i32::from(triggers[0])));
-        events.push((EV_ABS, ABS_RZ, i32::from(triggers[1])));
-        events.push((EV_ABS, ABS_HAT0X, hat_x));
-        events.push((EV_ABS, ABS_HAT0Y, hat_y));
+        let base = GAMEPAD_BUTTONS.len();
+        events[base] = (EV_ABS, ABS_X, i32::from(axes[0]) * 256);
+        events[base + 1] = (EV_ABS, ABS_Y, i32::from(axes[1]) * 256);
+        events[base + 2] = (EV_ABS, ABS_RX, i32::from(axes[2]) * 256);
+        events[base + 3] = (EV_ABS, ABS_RY, i32::from(axes[3]) * 256);
+        events[base + 4] = (EV_ABS, ABS_Z, i32::from(triggers[0]));
+        events[base + 5] = (EV_ABS, ABS_RZ, i32::from(triggers[1]));
+        events[base + 6] = (EV_ABS, ABS_HAT0X, hat_x);
+        events[base + 7] = (EV_ABS, ABS_HAT0Y, hat_y);
         emit(pad, &events);
     }
 }
@@ -294,17 +295,22 @@ fn device(name: &str, keys: &[u16], relative: &[u16], absolute: &[u16]) -> io::R
 
 /// Writes (type, code, value) events followed by a sync report, as one write so they arrive together.
 fn emit(mut device: &File, events: &[(u16, u16, i32)]) {
-    let batch: Vec<libc::input_event> = events
-        .iter()
-        .chain([&(EV_SYN, 0, 0)])
-        .map(|&(type_, code, value)| libc::input_event {
-            time: libc::timeval { tv_sec: 0, tv_usec: 0 },
-            type_,
-            code,
-            value,
-        })
-        .collect();
-    let bytes = unsafe { std::slice::from_raw_parts(batch.as_ptr().cast::<u8>(), size_of_val(&batch[..])) };
+    let to_ev =
+        |&(type_, code, value)| libc::input_event { time: libc::timeval { tv_sec: 0, tv_usec: 0 }, type_, code, value };
+    let mut stack =
+        [libc::input_event { time: libc::timeval { tv_sec: 0, tv_usec: 0 }, type_: 0, code: 0, value: 0 }; 32];
+    let overflow;
+    let batch: &[libc::input_event] = if events.len() < stack.len() {
+        for (dst, ev) in stack.iter_mut().zip(events.iter()) {
+            *dst = to_ev(ev);
+        }
+        stack[events.len()] = to_ev(&(EV_SYN, 0, 0));
+        &stack[..=events.len()]
+    } else {
+        overflow = events.iter().chain([&(EV_SYN, 0, 0)]).map(to_ev).collect::<Vec<_>>();
+        &overflow
+    };
+    let bytes = unsafe { std::slice::from_raw_parts(batch.as_ptr().cast::<u8>(), size_of_val(batch)) };
     // An event the kernel refuses (an out-of-range code from the client) is simply not injected.
     let _ = device.write_all(bytes);
 }

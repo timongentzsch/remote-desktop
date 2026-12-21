@@ -57,6 +57,8 @@ extern const struct vaapi_codec vaapi_h264, vaapi_hevc;
 struct vaapi {
     struct encoder base;
     const struct vaapi_codec *codec;
+    VAProfile profile;
+    int bit10;
     VAConfigID config;
     VAContextID context;
     VAEntrypoint entrypoint;

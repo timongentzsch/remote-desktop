@@ -72,7 +72,11 @@ impl Login {
             hevc444: login["hevc444"] == true && login["codec"].as_str() != Some("h264"),
             hevc10: login["hevc10"] == true && login["codec"].as_str() != Some("h264"),
             av1: login["av1"] == true && matches!(login["codec"].as_str(), None | Some("auto" | "av1")),
-            bit10: matches!(login["depth"].as_str(), Some("10" | "auto")) || login["hevc10"] == true,
+            bit10: match login["depth"].as_str() {
+                Some("8") => false,
+                Some("10" | "auto") | None => login["hevc10"] == true,
+                _ => login["hevc10"] == true,
+            },
         };
         Self {
             auto_cursor: login["cursor"] == "auto",
@@ -190,5 +194,45 @@ mod tests {
         assert_eq!(Login::read(&serde_json::json!({"display": 2532, "size": "host"})).settings.longest, None);
         assert_eq!(defaults.settings.longest, None);
         assert_eq!(Login::read(&serde_json::json!({"display": 0})).settings.longest, None);
+    }
+
+    #[test]
+    fn login_respects_codec_and_depth_preferences() {
+        let auto = Login::read(
+            &serde_json::json!({ "hevc": true, "hevc444": true, "hevc10": true, "av1": true, "codec": "auto", "depth": "auto" }),
+        );
+        assert!(
+            auto.settings.hevc
+                && auto.settings.hevc444
+                && auto.settings.hevc10
+                && auto.settings.av1
+                && auto.settings.bit10
+        );
+
+        let av1 = Login::read(
+            &serde_json::json!({ "hevc": true, "hevc10": true, "av1": true, "codec": "av1", "depth": "auto" }),
+        );
+        assert!(av1.settings.av1 && av1.settings.hevc && av1.settings.bit10);
+
+        let hevc = Login::read(
+            &serde_json::json!({ "hevc": true, "hevc10": true, "av1": true, "codec": "hevc", "depth": "10" }),
+        );
+        assert!(!hevc.settings.av1 && hevc.settings.hevc && hevc.settings.bit10);
+
+        let hevc8 = Login::read(
+            &serde_json::json!({ "hevc": true, "hevc10": true, "av1": true, "codec": "hevc", "depth": "8" }),
+        );
+        assert!(!hevc8.settings.av1 && hevc8.settings.hevc && !hevc8.settings.bit10);
+
+        let h264 = Login::read(
+            &serde_json::json!({ "hevc": true, "hevc444": true, "hevc10": true, "av1": true, "codec": "h264", "depth": "8" }),
+        );
+        assert!(
+            !h264.settings.hevc
+                && !h264.settings.hevc444
+                && !h264.settings.hevc10
+                && !h264.settings.av1
+                && !h264.settings.bit10
+        );
     }
 }
