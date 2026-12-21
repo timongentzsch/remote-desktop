@@ -57,8 +57,11 @@ extern const struct vaapi_codec vaapi_h264, vaapi_hevc;
 struct vaapi {
     struct encoder base;
     const struct vaapi_codec *codec;
+    VAProfile profile;
+    int bit10;
     VAConfigID config;
     VAContextID context;
+    VAEntrypoint entrypoint;
     /* The headers the driver is given (see vaapi_codec.packed_headers). */
     unsigned packed;
     VASurfaceID surfaces[SURFACES];

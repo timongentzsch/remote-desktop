@@ -9,6 +9,7 @@
 /* The codecs, as encoders say which they encode (encoder.h) and stream/encode.rs takes it. */
 #define CODEC_H264 0
 #define CODEC_HEVC 1
+#define CODEC_AV1 2
 
 /* NAL unit types: H.264's (table 7-1) and HEVC's (table 7-1). */
 #define NAL_SPS 7

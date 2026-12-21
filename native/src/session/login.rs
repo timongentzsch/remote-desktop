@@ -13,9 +13,9 @@ use crate::screen::Window;
 /// How long after a wrong password no login is accepted, which limits guessing to this pace overall.
 const GUESS_INTERVAL: Duration = Duration::from_secs(1);
 /// The frame rates the panel offers; anything else means the first.
-const FRAME_RATES: [u32; 4] = [60, 120, 30, 15];
+const FRAME_RATES: [u32; 6] = [60, 120, 144, 90, 30, 15];
 /// The bitrate a client may ask for at most, in kbit/s.
-const CEILING_LIMIT: i64 = 50000;
+const CEILING_LIMIT: i64 = 100_000;
 /// The patience the panel's middle stands for, and the ends of its range, in milliseconds.
 const PATIENCE: i64 = rate::DEFAULT_PATIENCE as i64;
 const PATIENCES: (i64, i64) = (25, 400);
@@ -38,6 +38,7 @@ pub struct Login {
     /// the picture made coarser, in milliseconds.
     pub ceiling: u32,
     pub patience: u32,
+    pub display_hz: u32,
     pub sound: bool,
     /// Its window, when it asked for a screen of that size (see each platform's virtual_screen.rs).
     pub device: Option<Window>,
@@ -67,7 +68,15 @@ impl Login {
                 .filter(|&pixels| auto_size && pixels >= HEIGHTS[HEIGHTS.len() - 1]),
             screen: login["screen"].as_str().filter(|name| !name.is_empty()).map(str::to_owned),
             virtual_window: None,
-            hevc: login["hevc"] == true,
+            hevc: login["hevc"] == true && login["codec"].as_str() != Some("h264"),
+            hevc444: login["hevc444"] == true && login["codec"].as_str() != Some("h264"),
+            hevc10: login["hevc10"] == true && login["codec"].as_str() != Some("h264"),
+            av1: login["av1"] == true && matches!(login["codec"].as_str(), None | Some("auto" | "av1")),
+            bit10: match login["depth"].as_str() {
+                Some("8") => false,
+                Some("10" | "auto") | None => login["hevc10"] == true,
+                _ => login["hevc10"] == true,
+            },
         };
         Self {
             auto_cursor: login["cursor"] == "auto",
@@ -75,6 +84,7 @@ impl Login {
             settings,
             ceiling,
             patience: patience(&login["patience"]),
+            display_hz: number(&login["displayHz"]).map_or(0, |hz| hz.clamp(0, 480) as u32),
             sound: login["sound"] == SOUND_ON,
             device: (login["size"] == SIZE_CLIENT).then(|| window(&login["window"])).flatten(),
         }
@@ -184,5 +194,45 @@ mod tests {
         assert_eq!(Login::read(&serde_json::json!({"display": 2532, "size": "host"})).settings.longest, None);
         assert_eq!(defaults.settings.longest, None);
         assert_eq!(Login::read(&serde_json::json!({"display": 0})).settings.longest, None);
+    }
+
+    #[test]
+    fn login_respects_codec_and_depth_preferences() {
+        let auto = Login::read(
+            &serde_json::json!({ "hevc": true, "hevc444": true, "hevc10": true, "av1": true, "codec": "auto", "depth": "auto" }),
+        );
+        assert!(
+            auto.settings.hevc
+                && auto.settings.hevc444
+                && auto.settings.hevc10
+                && auto.settings.av1
+                && auto.settings.bit10
+        );
+
+        let av1 = Login::read(
+            &serde_json::json!({ "hevc": true, "hevc10": true, "av1": true, "codec": "av1", "depth": "auto" }),
+        );
+        assert!(av1.settings.av1 && av1.settings.hevc && av1.settings.bit10);
+
+        let hevc = Login::read(
+            &serde_json::json!({ "hevc": true, "hevc10": true, "av1": true, "codec": "hevc", "depth": "10" }),
+        );
+        assert!(!hevc.settings.av1 && hevc.settings.hevc && hevc.settings.bit10);
+
+        let hevc8 = Login::read(
+            &serde_json::json!({ "hevc": true, "hevc10": true, "av1": true, "codec": "hevc", "depth": "8" }),
+        );
+        assert!(!hevc8.settings.av1 && hevc8.settings.hevc && !hevc8.settings.bit10);
+
+        let h264 = Login::read(
+            &serde_json::json!({ "hevc": true, "hevc444": true, "hevc10": true, "av1": true, "codec": "h264", "depth": "8" }),
+        );
+        assert!(
+            !h264.settings.hevc
+                && !h264.settings.hevc444
+                && !h264.settings.hevc10
+                && !h264.settings.av1
+                && !h264.settings.bit10
+        );
     }
 }

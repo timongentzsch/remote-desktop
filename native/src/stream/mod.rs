@@ -10,9 +10,13 @@ mod adapt;
 mod convert;
 mod encode;
 mod flv;
+#[cfg(target_os = "windows")]
+mod mft;
 mod record;
 pub mod snapshot;
 
+#[cfg(target_os = "linux")]
+pub use encode::GpuBuffer;
 pub use encode::{PROBE, probe};
 pub use flv::resume;
 
@@ -33,7 +37,9 @@ const LONGEST_WAIT: Duration = Duration::from_millis(250);
 const REFINE_INTERVAL: Duration = Duration::from_millis((MILLIS_PER_SECOND / REFINE_FPS) as u64);
 
 /// Ignore small fluctuations in repair overhead, which otherwise reconfigure the encoder every frame.
-const RATE_GRANULARITY: u32 = 64;
+const RATE_GRANULARITY: u32 = 32;
+/// Cap still-picture refinement bursts below the full 200 ms ceiling to prevent QP breathing/queue spikes.
+const REFINE_BUFFER: u32 = 80;
 
 /// Tells when refining a still picture has stopped paying. An encoder goes on spending a little on a picture
 /// that does not change, and how much depends on its settings, the picture's size and the machine's cores, so
@@ -100,9 +106,11 @@ pub struct Stream {
     asked: bool,
     encoder: Option<Encoder>,
     adapt: Adapter,
-    /// Whether the open encoder's pictures carry full colour detail stacked in twice the height, and the
-    /// full-size colour planes they are packed from (see convert.rs).
+    /// Whether the open encoder's pictures carry full colour detail stacked in twice the height, or natively
+    /// as 4:4:4 (e.g. HEVC RExt on Turing+ NVENC), or 10-bit depth, and the scratch buffer for stacking.
     stacked: bool,
+    native_444: bool,
+    bit10: bool,
     colour: Vec<u8>,
     /// Applied frame rate, quality and buffer. The active bitrate lives in settings.
     tuning: (u32, u32, u32),
@@ -119,7 +127,6 @@ pub struct Stream {
     opened: u64,
     started: Instant,
     /// The pointer's shape as the session last heard of it.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pointer: Option<Shape>,
     /// Set once the stream is over: Ok when the sink went away, Err with the reason otherwise.
     pub ended: Option<Result<(), String>>,
@@ -141,6 +148,8 @@ impl Stream {
             encoder: None,
             adapt,
             stacked: false,
+            native_444: false,
+            bit10: false,
             colour: Vec::new(),
             tuning: (0, 0, 0),
             refinements_left: 0,
@@ -160,6 +169,20 @@ impl Stream {
         if self.adapt.sync_priority(&mut self.settings, &self.shared, h, (w & !1, h & !1), now) {
             self.reopen = true;
         }
+    }
+
+    /// Picks up live monitor changes sent via `["screen", name]` without reconnecting.
+    pub fn sync_screen(&mut self) -> bool {
+        let Ok(wanted) = self.shared.wanted_screen.lock() else { return false };
+        if let Some(ref name) = *wanted {
+            let next = (!name.is_empty()).then(|| name.clone());
+            if next != self.settings.screen {
+                self.settings.screen = next;
+                self.reopen = true;
+                return true;
+            }
+        }
+        false
     }
 
     /// An agent may only see the display the user selected. Interactive viewers can fall back.
@@ -230,10 +253,28 @@ impl Stream {
             return;
         }
         let Some(encoder) = &mut self.encoder else { return };
-        let (source, stride) = self.shrinker.as_mut().map_or((pixels, stride), |plan| plan.shrink(pixels, stride));
         let size = (encoder.width, if self.stacked { encoder.height / 2 } else { encoder.height });
-        let stacked = self.stacked.then_some(&mut self.colour);
-        convert::bgrx_to_yuv(source, stride, size, encoder.planes(), stacked, self.red_first);
+        let (source, stride) = if (width, height) == size {
+            self.shrinker = None;
+            (pixels, stride)
+        } else {
+            if !self.shrinker.as_ref().is_some_and(|s| s.matches((width, height), size)) {
+                match Shrinker::new((width, height), size) {
+                    Ok(plan) => self.shrinker = Some(plan),
+                    Err(reason) => {
+                        self.ended = Some(Err(reason));
+                        return;
+                    }
+                }
+            }
+            self.shrinker.as_mut().unwrap().shrink(pixels, stride)
+        };
+        if self.native_444 {
+            convert::bgrx_to_yuv444(source, stride, size, encoder.planes(), self.red_first);
+        } else {
+            let stacked = self.stacked.then_some(&mut self.colour);
+            convert::bgrx_to_yuv(source, stride, size, encoder.planes(), stacked, self.red_first);
+        }
         self.encode_picture(started, gap, movement);
     }
 
@@ -243,7 +284,21 @@ impl Stream {
 
     /// Open the encoder on the first frame or after a change of size or settings.
     fn ready(&mut self, width: usize, height: usize) -> bool {
-        self.sync_priority(Instant::now());
+        let now = Instant::now();
+        self.sync_priority(now);
+        // Apply live viewport updates in Auto mode without reconnecting.
+        if self.settings.auto_size {
+            let live_longest = self.shared.longest.load(Ordering::Relaxed) as usize;
+            if live_longest >= crate::capture::HEIGHTS[crate::capture::HEIGHTS.len() - 1]
+                && self.settings.longest != Some(live_longest)
+            {
+                let prev = self.settings.longest.unwrap_or(width.max(height));
+                self.settings.longest = Some(live_longest);
+                if prev.abs_diff(live_longest) * 100 >= prev.max(1) * 8 {
+                    self.reopen = true;
+                }
+            }
+        }
         if self.encoder.is_some() {
             let h264_vaapi =
                 self.encoder.as_ref().is_some_and(|e| e.name == encode::VAAPI && e.codec == encode::Codec::H264);
@@ -254,7 +309,7 @@ impl Stream {
                 native_height: native,
                 stacked: self.stacked,
             };
-            self.reopen |= self.adapt.fit_cut(&mut cx, h264_vaapi, self.shared.kbps.load(Ordering::Relaxed));
+            self.reopen |= self.adapt.fit_cut(&mut cx, h264_vaapi, self.shared.kbps.load(Ordering::Relaxed), now);
         }
         if (self.encoder.is_none() || self.screen != (width, height) || self.reopen)
             && let Err(reason) = self.open(width, height)
@@ -278,6 +333,41 @@ impl Stream {
         }
         let buffer = self.encoder.as_mut()?.gpu_buffer(width, height)?;
         Some((buffer, self.opened))
+    }
+
+    /// Whether the current encoder accepts external GPU frames without stacked colour.
+    #[cfg(not(target_os = "macos"))]
+    pub fn can_import_gpu(&self) -> bool {
+        self.shared.snapshot.is_none() && !self.stacked && self.encoder.as_ref().is_some_and(Encoder::can_import_gpu)
+    }
+
+    /// Zero-copy import path for capture-owned GPU frames (macOS CVPixelBufferRef, Linux gpu_buffer*, Windows ID3D11Texture2D*).
+    pub fn gpu_import_picture(
+        &mut self,
+        handle: *mut std::ffi::c_void,
+        width: usize,
+        height: usize,
+        movement: u32,
+    ) -> bool {
+        if self.shared.snapshot.is_some() || !self.ready(width, height) {
+            return false;
+        }
+        let started = Instant::now();
+        let (gap, reopen) = self.adapt.note_motion(&mut self.settings, &self.shared, self.stacked, started);
+        self.reopen |= reopen;
+        if self.reopen && !self.ready(width, height) {
+            return false;
+        }
+        let stacked = self.stacked;
+        let imported = self
+            .encoder
+            .as_mut()
+            .is_some_and(|e| e.can_import_gpu() && e.import_gpu_picture(handle, width, height, stacked));
+        if !imported {
+            return false;
+        }
+        self.encode_picture(started, gap, movement);
+        true
     }
 
     /// Return false if capture must request a fresh buffer after a resize or encoder change.
@@ -307,7 +397,7 @@ impl Stream {
                     native_height: native,
                     stacked: self.stacked,
                 };
-                self.reopen |= self.adapt.weigh_effort(&mut cx, is_gpu, gap, took, coarse, poor);
+                self.reopen |= self.adapt.weigh_effort(&mut cx, is_gpu, gap, (took, coarse, poor), Instant::now());
             }
         }
     }
@@ -344,7 +434,7 @@ impl Stream {
         if self.repair_requested() {
             self.refine_anew();
             self.encode(Instant::now(), Frame::New);
-        } else if self.refinements_left > 0 && idle {
+        } else if self.refinements_left > 0 && idle && !self.shared.held_back.load(Ordering::Relaxed) {
             self.refinements_left -= 1;
             self.encode(Instant::now(), Frame::Refined);
         }
@@ -380,24 +470,66 @@ impl Stream {
             _ => (width, height),
         };
         let (width, height) = self.fit_display((width, height));
-        let shrinking = (width, height) != self.screen;
         // 4:2:0 needs even dimensions; an odd last row or column is dropped.
         let (width, height) = (width & !1, height & !1);
-        self.shrinker = if shrinking { Some(Shrinker::new(self.screen, (width, height))?) } else { None };
+        self.shrinker = None; // allocated lazily on CPU path only
         let (fps, kbps) = (self.settings.fps, self.settings.kbps);
         let priority = priority_of(&self.shared);
-        self.stacked = self.adapt.apply_open_chroma(&mut self.settings, &self.shared, width, height);
+        let want_444 = self.adapt.apply_open_chroma(&mut self.settings, &self.shared, width, height);
         let buffer = moving_buffer(moving_patience(&self.shared), fps);
-        let encoded_height = if self.stacked { 2 * height } else { height };
-        let setup = Setup {
-            hevc: self.settings.hevc as c_int,
-            buffer: buffer as c_int,
-            ..Setup::new(width, encoded_height, fps, kbps, self.adapt.effort)
+        let mut encoder = None;
+        self.native_444 = false;
+        self.stacked = false;
+        self.bit10 = false;
+        let want_10 = self.settings.hevc && self.settings.hevc10 && self.settings.bit10;
+        if !want_444 && self.settings.av1 {
+            let setup = Setup {
+                av1: 1,
+                hevc: self.settings.hevc as c_int,
+                buffer: buffer as c_int,
+                ..Setup::new(width, height, fps, kbps, self.adapt.effort)
+            };
+            if let Some(opened) = Encoder::open(setup)
+                && opened.codec == encode::Codec::Av1
+            {
+                encoder = Some(opened);
+            }
+        }
+        if encoder.is_none() && want_444 && self.settings.hevc && self.settings.hevc444 {
+            let setup = Setup {
+                hevc: 1,
+                chroma444: 1,
+                bit10: want_10 as c_int,
+                buffer: buffer as c_int,
+                ..Setup::new(width, height, fps, kbps, self.adapt.effort)
+            };
+            if let Some(opened) = Encoder::open(setup)
+                && opened.chroma444
+            {
+                self.native_444 = true;
+                self.bit10 = opened.bit10;
+                encoder = Some(opened);
+            }
+        }
+        let mut encoder = match encoder {
+            Some(opened) => opened,
+            None => {
+                self.stacked = want_444;
+                let encoded_height = if self.stacked { 2 * height } else { height };
+                let setup = Setup {
+                    hevc: self.settings.hevc as c_int,
+                    bit10: (!self.stacked && want_10) as c_int,
+                    buffer: buffer as c_int,
+                    ..Setup::new(width, encoded_height, fps, kbps, self.adapt.effort)
+                };
+                let opened = Encoder::open(setup).ok_or("could not open the encoder")?;
+                self.bit10 = opened.bit10;
+                opened
+            }
         };
-        let mut encoder = Encoder::open(setup).ok_or("could not open the encoder")?;
         let now = Instant::now();
         self.opened += 1;
-        self.adapt.reset_on_open(fps, self.stacked, now);
+        self.adapt.reset_on_open(fps, self.stacked || self.native_444, now);
         let quality = target_quality(encoder.moving_quality, priority);
         if quality != encoder.moving_quality {
             let _ = encoder.set_rate(kbps, fps, quality, buffer);
@@ -407,15 +539,42 @@ impl Stream {
             (true, _) => format!("as {} on the GPU with {}", encoder.codec.name(), encoder.name),
             (false, effort) => format!("with x264, effort {effort} of {}", EFFORTS - 1),
         };
-        let colour = if self.stacked { "4:4:4, stacked in 4:2:0," } else { "4:2:0" };
+        let colour = match (self.native_444, self.stacked, self.bit10) {
+            (true, _, true) => "4:4:4 10-bit (native)",
+            (true, _, false) => "4:4:4 (native)",
+            (false, true, _) => "4:4:4, stacked in 4:2:0,",
+            (false, false, true) => "4:2:0 10-bit",
+            (false, false, false) => "4:2:0",
+        };
+        let label = format!(
+            "{}{}{} · {}",
+            encoder.codec.name(),
+            if self.native_444 { " 4:4:4" } else { "" },
+            if self.bit10 { " 10-bit" } else { "" },
+            encoder.name
+        );
+        if let Ok(mut info) = self.shared.encoder_info.lock() {
+            *info = label;
+        }
         warn!("encoding {width}x{height} {colour} {how}");
         if self.opened == 1 {
             self.put_out(Output::Video(flv::HEADER.to_vec(), None));
         }
-        let configuration = flv::configuration(&mut encoder, self.stacked, self.started);
+        let chroma_mode = self.chroma_mode();
+        let configuration = flv::configuration(&mut encoder, chroma_mode, self.started);
         self.put_out(Output::Video(configuration, None));
         self.encoder = Some(encoder);
         Ok(())
+    }
+
+    fn chroma_mode(&self) -> u8 {
+        match (self.native_444, self.stacked, self.bit10) {
+            (true, _, true) => 4,
+            (false, false, true) => 3,
+            (true, _, false) => 2,
+            (false, true, _) => 1,
+            (false, false, false) => 0,
+        }
     }
 
     /// Encodes the picture currently in the encoder's planes, as `frame` says to, and sends it.
@@ -444,7 +603,7 @@ impl Stream {
                 let fps = self.adapt.motion_fps;
                 (fps, target_quality(encoder.moving_quality, priority), moving_buffer(patience_ms, fps))
             }
-            Frame::Refined => (REFINE_FPS, policy(priority).still_quality, LONGEST_BUFFER),
+            Frame::Refined => (REFINE_FPS, policy(priority).still_quality, REFINE_BUFFER.min(LONGEST_BUFFER)),
         };
         let retune =
             self.tuning != (fps, quality, buffer) || self.settings.kbps.abs_diff(wanted) > wanted / RATE_GRANULARITY;
@@ -457,12 +616,14 @@ impl Stream {
         let codec = encoder.codec;
         let Encoded { unit, keyframe, coarse, held_back, poor, recovered } = encoder.encode(id, want, confirmed)?;
         let size = unit.len();
-        let time = self.started.elapsed().as_millis() as u32;
+        let time = started.saturating_duration_since(self.started).as_millis() as u32;
         let tag = flv::tag(Packet::Frame { keyframe, movement: self.touch_move }, codec, time, unit);
         // A client that lost its place in the stream is told again how to decode, and begins anew with this frame,
         // unless the frame goes on from one it has.
         if want != Want::Next && !recovered {
-            let configuration = flv::configuration(encoder, self.stacked, self.started);
+            let chroma_mode = self.chroma_mode();
+            let encoder = self.encoder.as_mut()?;
+            let configuration = flv::configuration(encoder, chroma_mode, self.started);
             self.put_out(Output::Video(configuration, None));
         }
         let took = started.elapsed();
@@ -481,7 +642,6 @@ impl Stream {
     }
 
     /// Passes the pointer's shape on, unless it is the one passed on last.
-    #[cfg_attr(target_os = "macos", allow(dead_code))] // macOS tells the client no pointer shapes yet
     pub fn pointer(&mut self, shape: &Shape) {
         if !self.settings.cursor && self.pointer.as_ref() != Some(shape) {
             self.put_out(Output::Pointer(shape));
@@ -517,6 +677,10 @@ mod tests {
             screen: None,
             virtual_window: None,
             hevc: false,
+            hevc444: false,
+            hevc10: false,
+            av1: false,
+            bit10: false,
         }
     }
 
@@ -548,7 +712,7 @@ mod tests {
         }
         let is_gpu = stream.encoder.as_ref().is_none_or(|e| e.gpu);
         let mut cx = adapt_cx!(stream);
-        stream.reopen |= stream.adapt.weigh_effort(&mut cx, is_gpu, Some(gap), time, coarse, poor);
+        stream.reopen |= stream.adapt.weigh_effort(&mut cx, is_gpu, Some(gap), (time, coarse, poor), Instant::now());
     }
 
     fn run_adapt(stream: &mut Stream, now: Instant, sample: &Weighed, cost: Duration, coarse: bool) -> bool {
@@ -563,7 +727,7 @@ mod tests {
         let h264_vaapi =
             stream.encoder.as_ref().is_some_and(|e| e.name == encode::VAAPI && e.codec == encode::Codec::H264);
         let mut cx = adapt_cx!(stream);
-        stream.reopen |= stream.adapt.fit_cut(&mut cx, h264_vaapi, rate);
+        stream.reopen |= stream.adapt.fit_cut(&mut cx, h264_vaapi, rate, Instant::now());
     }
 
     #[test]
@@ -1062,15 +1226,13 @@ mod tests {
             test_stream(Settings { auto_chroma: true, full_chroma: true, kbps: 4000, ..auto_size_settings() }, 0);
         feed_picture(&mut stream, 128, 128);
         assert!(stream.stacked);
-        for _ in 0..3 {
+        for _ in 1..adapt::CHROMA_EXIT_STREAK {
             stream.adapt.last_picture = Some(Instant::now() - Duration::from_millis(20));
             feed_picture(&mut stream, 128, 128);
         }
         assert!(stream.stacked);
-        for _ in 0..adapt::CHROMA_EXIT_STREAK {
-            stream.adapt.last_picture = Some(Instant::now() - Duration::from_millis(20));
-            feed_picture(&mut stream, 128, 128);
-        }
+        stream.adapt.last_picture = Some(Instant::now() - Duration::from_millis(20));
+        feed_picture(&mut stream, 128, 128);
         assert!(!stream.stacked);
         stream.reopen = false;
         stream.adapt.last_motion = Instant::now() - Duration::from_secs(6);

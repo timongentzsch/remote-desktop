@@ -26,14 +26,23 @@ const VAAPI: [&str; 3] = ["src/stream/vaapi.c", "src/stream/vaapi_h264.c", "src/
 const LIBVA: &str = "libva";
 const PIPEWIRE: &str = "src/platform/linux/capture/pipewire_stream.c";
 /// macOS's screen capture, sound, clipboard and virtual display, and the frameworks they use.
-const OBJECTIVE_C: [&str; 4] = [
+const OBJECTIVE_C: [&str; 5] = [
     "src/platform/macos/capture.m",
     "src/platform/macos/sound.m",
     "src/platform/macos/pasteboard.m",
     "src/platform/macos/virtual_screen.m",
+    "src/stream/videotoolbox.m",
 ];
-const FRAMEWORKS: [&str; 6] =
-    ["ScreenCaptureKit", "CoreMedia", "CoreVideo", "Foundation", "ApplicationServices", "AppKit"];
+const FRAMEWORKS: [&str; 8] = [
+    "ScreenCaptureKit",
+    "CoreMedia",
+    "CoreVideo",
+    "Foundation",
+    "ApplicationServices",
+    "AppKit",
+    "VideoToolbox",
+    "Metal",
+];
 
 /// Makes va/va_version.h from libva's template and the VA-API version in its meson.build; returns the directory
 /// to add to the include path for it.
@@ -72,7 +81,13 @@ fn run(command: &mut Command) {
 }
 
 fn main() {
-    let headers = ["src/stream/encoder.h", "src/stream/nal.h", "src/stream/vaapi.h", "src/platform/macos/recording.h"];
+    let headers = [
+        "src/stream/encoder.h",
+        "src/stream/cqp.h",
+        "src/stream/nal.h",
+        "src/stream/vaapi.h",
+        "src/platform/macos/recording.h",
+    ];
     for file in ENCODERS.iter().chain(&VAAPI).chain(&OBJECTIVE_C).chain(&headers).chain(&[PIPEWIRE]) {
         println!("cargo:rerun-if-changed={file}");
     }
@@ -123,7 +138,7 @@ fn main() {
             .compile("pipewire_stream");
     }
     if system == "macos" {
-        cc::Build::new().files(OBJECTIVE_C).flag("-fobjc-arc").compile("macos");
+        cc::Build::new().files(OBJECTIVE_C).include("src/stream").flag("-fobjc-arc").compile("macos");
         for framework in FRAMEWORKS {
             println!("cargo:rustc-link-lib=framework={framework}");
         }

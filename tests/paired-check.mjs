@@ -28,7 +28,7 @@ function fixtures() {
                 let mut data: Vec<_> = (0..len).map(|i| (i * 73 + n) as u8).collect();
                 data[0] = ws::VIDEO;
                 data[12] = u8::from(n != 0);
-                let mut packets = fec::cut(n as u32, &data, fec::HEAD + 40, 0.02, 0.);
+                let mut packets = fec::cut_uep(n as u32, &data, fec::HEAD + 40, 0.02, 0., 1);
                 fec::pair(&mut prev, &mut packets);
                 println!("[{:?},{:?}]", data, packets);
             }

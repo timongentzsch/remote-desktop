@@ -225,9 +225,14 @@
   .actions { display: flex; border-bottom: 0; }
   .actions button { flex: 1 1 0; height: var(--control); border: 0; background: var(--ground); }
   .actions button + button { border-left: 1px solid var(--text); }
+  .hud { position: fixed; top: 10px; left: 10px; z-index: 4; pointer-events: none; padding: 4px 10px; border: 1px solid var(--line); background: rgb(0 0 0 / .72); backdrop-filter: blur(8px); font: 11px/1.4 var(--mono); font-variant-numeric: tabular-nums; color: var(--text); display: flex; align-items: center; gap: 7px; white-space: nowrap; }
+  .hud .dot { width: 6px; height: 6px; flex: none; background: var(--newer); }
+  .hud.warn .dot { background: var(--warn); }
+  .hud.bad .dot { background: #ff453a; }
 </style>
 
 <canvas></canvas>
+<div class="hud" id="hud" hidden aria-live="off"></div>
 <div class="point" id="point"></div>
 <div class="pad" id="pad">
   <button type="button" id="keys" aria-pressed="false" aria-label="Keyboard">
@@ -358,9 +363,11 @@
         </select>
       </label>
       <label class="setting">Frame rate
-        <select name="fps" title="120 fps where the host's screen changes that often and its encoder keeps up; 60 otherwise.">
+        <select name="fps" title="120/144 fps where the host's screen changes that often and its encoder keeps up; 60 otherwise.">
           <option value="60">60 fps</option>
+          <option value="90">90 fps</option>
           <option value="120">120 fps</option>
+          <option value="144">144 fps</option>
           <option value="30">30 fps</option>
           <option value="15">15 fps</option>
         </select>
@@ -372,12 +379,44 @@
           <option value="client">Client</option>
         </select>
       </label>
+      <label class="setting">Codec
+        <select name="codec" title="Auto selects the best codec supported by both ends (AV1, HEVC, or H.264).">
+          <option value="auto">Auto</option>
+          <option value="av1">AV1</option>
+          <option value="hevc">HEVC</option>
+          <option value="h264">H.264</option>
+        </select>
+      </label>
+      <label class="setting">Colour depth
+        <select name="depth" title="10-bit reduces banding on gradients and dark UIs when supported by both ends.">
+          <option value="auto">Auto</option>
+          <option value="10">10-bit</option>
+          <option value="8">8-bit</option>
+        </select>
+      </label>
       <label class="setting">Colour detail
         <select name="chroma" title="Full keeps coloured text and thin lines crisp, for more work on both ends and more data. Reduced halves colour detail. Auto reduces colour during motion and sharpens stationary text.">
           <option value="auto">Auto</option>
           <option value="444">Full</option>
           <option value="420">Reduced</option>
         </select>
+      </label>
+      <label class="setting">Sharpness
+        <select name="sharpness" title="AMD FidelityFX CAS text sharpening applied on the GPU. Auto applies subtle sharpening for 4:2:0 or upscaled frames.">
+          <option value="auto">Auto</option>
+          <option value="off">Off</option>
+          <option value="subtle">Subtle</option>
+          <option value="crisp">Crisp</option>
+        </select>
+      </label>
+      <label class="setting">Render
+        <select name="render" title="Main WebGL2 works everywhere. Worker OffscreenCanvas isolates video decode and render from main-thread jank.">
+          <option value="auto">Main WebGL2</option>
+          <option value="worker">Worker OffscreenCanvas</option>
+        </select>
+      </label>
+      <label class="setting">Pointer lock
+        <button type="button" id="lock-pointer" title="Capture relative mouse movement for 3D, CAD, or games (Esc to release).">Lock</button>
       </label>
       <label class="setting">Pointer
         <select name="cursor" aria-describedby="pointer-info">
@@ -404,9 +443,12 @@
       <label class="setting" title="Keeps the frame rate, delay and bitrate in view. Otherwise they slide in when the pointer comes near.">Always shown
         <input type="checkbox" name="shown">
       </label>
+      <label class="setting" title="Show a compact live performance overlay in the corner (Ctrl+Alt+S).">Stats HUD
+        <input type="checkbox" name="hud">
+      </label>
       <div class="setting wide" id="screens">
         <label for="screen">Screen</label>
-        <select name="screen" id="screen"><option value="">First available</option></select>
+        <select name="screen" id="screen" title="Switch monitors live with Ctrl+Alt+1..9"><option value="">First available</option></select>
         <button type="button" id="list-screens">List screens</button>
       </div>
     </div>
@@ -434,7 +476,7 @@
 <script>
 const $ = id => document.getElementById(id);
 const canvas = document.querySelector('canvas'), login = $('login'), settings = $('settings');
-const SAVED = ['bitrate', 'patience', 'fps', 'size', 'chroma', 'cursor', 'sound', 'pin', 'screen'];
+const SAVED = ['bitrate', 'patience', 'fps', 'size', 'codec', 'depth', 'chroma', 'sharpness', 'render', 'cursor', 'sound', 'pin', 'screen'];
 
 // What the host sends, as native/src/ws.rs and stream/flv.rs say: a binary message's first byte tells its kind,
 // and video goes in FLV, a header that begins with "F" and then tags of [type, size:3, time:3+1, stream:3,
@@ -445,16 +487,16 @@ const MASK24 = 0xFFFFFF;
 const read16 = (bytes, at) => bytes[at] << 8 | bytes[at + 1];
 const read24 = (bytes, at) => bytes[at] << 16 | bytes[at + 1] << 8 | bytes[at + 2];
 const read32 = (bytes, at) => (bytes[at] << 24 | bytes[at + 1] << 16 | bytes[at + 2] << 8 | bytes[at + 3]) >>> 0;
-// A video tag's codec, in its first byte's low four bits: H.264, or HEVC (stream/flv.rs).
-const AVC = 7, HEVC = 12;
+// A video tag's codec, in its first byte's low four bits: H.264, HEVC, or AV1 (stream/flv.rs).
+const AVC = 7, HEVC = 12, AV1 = 13;
 // Sound as audio.rs encodes it, and the range pointer positions are told in (screen.rs's POINTER_RANGE).
 const SOUND_RATE = 48000, SOUND_CHANNELS = 2;
 const POINTER_RANGE = 65535;
 const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
-// The longest message the host reads (ws.rs), less room for the message's own wrapping.
-const LONGEST_MESSAGE = 60000;
+// The longest message the host reads (ws.rs), capped to avoid upload head-of-line stalls behind large chunks.
+const LONGEST_MESSAGE = 16384;
 
-let socket, stop, greeted;  // commands must follow the login, even while checking HEVC support
+let socket, stop, greeted, udpReady = false;  // commands must follow the login, even while checking HEVC support
 let path = null;    // its session to the host's UDP side, where there is one
 let moves = 0;      // how many moves of the pointer were sent
 const connected = () => document.body.classList.contains('connected');
@@ -468,16 +510,34 @@ const send = (...message) => canSend() && socket.send(JSON.stringify(message));
 
 // ---- Video ----
 
-const context = canvas.getContext('2d', { alpha: false, desynchronized: true, colorSpace: 'srgb' });  // skip compositor queueing where supported
+let context = null;  // 2D context fallback or lightweight drawImage shim when WebGL2 direct rendering is active
+let directGLActive = null;
 
 // What this browser decodes besides plain H.264, asked of it as the stream's own codec string: HEVC, which the
 // host sends where its GPU encodes it. A decoder that fails on it after all rules it out for the connections
 // that follow. Full colour detail comes in plain 4:2:0 too, stacked (see `unpacker`); a browser without WebGL 2
 // asks for it REDUCED.
 const HEVC_PROBE = 'hvc1.1.6.L150.B0';
+const HEVC_REXT_PROBE = 'hvc1.4.10.L150.B0';
+const HEVC_10BIT_PROBE = 'hvc1.2.4.L150.B0';
+const AV1_PROBE = 'av01.0.08M.08';
 const REDUCED = '420';  // the colour detail every decoder takes, as the setting names it
 // A browser without WebCodecs throws here, in the promise, and still reaches the login.
 let decodesHevc = (async () => (await VideoDecoder.isConfigSupported({ codec: HEVC_PROBE, optimizeForLatency: true })).supported === true)().catch(() => false);
+let decodesHevc444 = (async () => (await VideoDecoder.isConfigSupported({ codec: HEVC_REXT_PROBE, optimizeForLatency: true })).supported === true)().catch(() => false);
+let decodesHevc10 = (async () => (await VideoDecoder.isConfigSupported({ codec: HEVC_10BIT_PROBE, optimizeForLatency: true })).supported === true)().catch(() => false);
+let decodesAv1 = (async () => (await VideoDecoder.isConfigSupported({ codec: AV1_PROBE, optimizeForLatency: true })).supported === true)().catch(() => false);
+
+function av1Codec(record) {
+  if (!record || record.length < 4) return AV1_PROBE;
+  const profile = (record[1] >> 5) & 0x07;
+  const level = (record[1] & 0x1F).toString().padStart(2, '0');
+  const tier = record[2] & 0x80 ? 'H' : 'M';
+  const high = record[2] & 0x40 ? 1 : 0;
+  const twelve = record[2] & 0x20 ? 1 : 0;
+  const depth = high ? (twelve ? '12' : '10') : '08';
+  return `av01.${profile}.${level}${tier}.${depth}`;
+}
 
 // The codec string of an HEVC stream, from its hvcC record (stream/record.rs): the profile, the compatibility
 // flags in reverse bit order, the tier and level, and the constraint flags without the zero bytes at their end.
@@ -501,7 +561,10 @@ function hevcCodec(record) {
 const unpacker = (() => {
   const surface = new OffscreenCanvas(2, 2), gl = surface.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false });
   if (!gl) return null;
-  if ('drawingBufferColorSpace' in gl) gl.drawingBufferColorSpace = 'srgb';
+  if ('drawingBufferColorSpace' in gl) {
+    const p3 = typeof matchMedia === 'function' && matchMedia('(color-gamut: p3)').matches;
+    try { gl.drawingBufferColorSpace = p3 ? 'display-p3' : 'srgb'; } catch { gl.drawingBufferColorSpace = 'srgb'; }
+  }
   const compiled = (type, text) => {
     const shader = gl.createShader(type);
     gl.shaderSource(shader, text);
@@ -596,15 +659,248 @@ const unpacker = (() => {
 
 // Decodes the stream and draws it. `failed` is called if the decoder gives up, saying whether on HEVC.
 const DECODE_BACKLOG = 8, DECODE_LIMIT = 150, JITTER_SAMPLES = 8;
+const MAX_DECODE_ERRORS = 3;
+// Direct WebGL2 renderer on the visible <canvas> with 5-tap AMD FidelityFX CAS sharpening for 4:2:0/upscaled text
+// and zero-copy stacked 4:4:4 reconstruction (no intermediate OffscreenCanvas -> 2D drawImage copy).
+function createDirectGL(target) {
+  if (!target?.getContext) return null;
+  const gl = target.getContext('webgl2', {
+    alpha: false, antialias: false, depth: false, stencil: false,
+    desynchronized: true, preserveDrawingBuffer: false, powerPreference: 'high-performance',
+  });
+  if (!gl) return null;
+  if ('drawingBufferColorSpace' in gl) {
+    const p3 = typeof matchMedia === 'function' && matchMedia('(color-gamut: p3)').matches;
+    try { gl.drawingBufferColorSpace = p3 ? 'display-p3' : 'srgb'; } catch { gl.drawingBufferColorSpace = 'srgb'; }
+  }
+  const compile = (type, src) => {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    return gl.getShaderParameter(s, gl.COMPILE_STATUS) ? s : (gl.deleteShader(s), null);
+  };
+  const link = (fsSrc) => {
+    const vs = compile(gl.VERTEX_SHADER, `#version 300 es
+      out vec2 vUv;
+      void main() {
+        vec2 p = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0;
+        vUv = vec2((p.x + 1.0) * 0.5, 1.0 - (p.y + 1.0) * 0.5);
+        gl_Position = vec4(p, 0.0, 1.0);
+      }`);
+    const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) return null;
+    const p = gl.createProgram();
+    gl.attachShader(p, vs); gl.attachShader(p, fs); gl.linkProgram(p);
+    gl.deleteShader(vs); gl.deleteShader(fs);
+    return gl.getProgramParameter(p, gl.LINK_STATUS) ? p : (gl.deleteProgram(p), null);
+  };
+  // Single-pass 4-tap Catmull-Rom bicubic (when upscaling) + 5-tap AMD FidelityFX CAS sharpening on VideoFrame.
+  const casProg = link(`#version 300 es
+    precision highp float;
+    uniform sampler2D tex;
+    uniform vec2 texel;
+    uniform float sharpness;
+    uniform float upscale;
+    in vec2 vUv;
+    out vec4 colour;
+    vec3 sampleBicubic(vec2 uv) {
+      vec2 tc = uv / texel - 0.5;
+      vec2 f = fract(tc);
+      tc -= f;
+      vec2 f2 = f * f;
+      vec2 f3 = f2 * f;
+      vec2 w0 = f2 - 0.5 * (f3 + f);
+      vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+      vec2 w3 = 0.5 * (f3 - f2);
+      vec2 w2 = 1.0 - w0 - w1 - w3;
+      vec2 s0 = w0 + w1;
+      vec2 s1 = w2 + w3;
+      vec2 f0 = w1 / max(s0, vec2(1e-5));
+      vec2 f1 = w3 / max(s1, vec2(1e-5));
+      vec2 t0 = (tc - 0.5 + f0) * texel;
+      vec2 t1 = (tc + 1.5 + f1) * texel;
+      return (texture(tex, vec2(t0.x, t0.y)).rgb * s0.x + texture(tex, vec2(t1.x, t0.y)).rgb * s1.x) * s0.y
+           + (texture(tex, vec2(t0.x, t1.y)).rgb * s0.x + texture(tex, vec2(t1.x, t1.y)).rgb * s1.x) * s1.y;
+    }
+    void main() {
+      vec3 e = upscale > 0.5 ? sampleBicubic(vUv) : texture(tex, vUv).rgb;
+      if (sharpness <= 0.001) { colour = vec4(e, 1.0); return; }
+      vec3 b = texture(tex, vUv + vec2(0.0, -texel.y)).rgb;
+      vec3 d = texture(tex, vUv + vec2(-texel.x, 0.0)).rgb;
+      vec3 f = texture(tex, vUv + vec2(texel.x, 0.0)).rgb;
+      vec3 h = texture(tex, vUv + vec2(0.0, texel.y)).rgb;
+      vec3 mn = min(min(min(b, d), min(f, h)), e);
+      vec3 mx = max(max(max(b, d), max(f, h)), e);
+      vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0);
+      amp = sqrt(amp);
+      float peak = -1.0 / mix(8.0, 5.0, sharpness);
+      vec3 w = amp * peak;
+      vec3 res = clamp((b * w + d * w + f * w + h * w + e) / (1.0 + 4.0 * w), 0.0, 1.0);
+      colour = vec4(res, 1.0);
+    }`);
+  const stkProg = link(`#version 300 es
+    precision highp float;
+    uniform sampler2D luma, chroma, redChroma;
+    uniform bool planar;
+    uniform vec2 lumaRange, chromaRange;
+    uniform ivec2 size;
+    out vec4 colour;
+    void main() {
+      ivec2 at = ivec2(gl_FragCoord.x, float(size.y) - gl_FragCoord.y), block = at >> 1, half_size = size >> 1;
+      float y = texelFetch(luma, at, 0).r * lumaRange.x + lumaRange.y;
+      vec2 uv;
+      if ((at.x & 1) == (at.y & 1)) {
+        ivec2 pos = ivec2(block.x, block.y + (at.x & 1) * half_size.y);
+        uv = texelFetch(chroma, pos, 0).rg;
+        if (planar) uv.y = texelFetch(redChroma, pos, 0).r;
+        uv = uv * chromaRange.x + chromaRange.y;
+      } else {
+        int column = block.x + (at.y & 1) * half_size.x;
+        uv = vec2(texelFetch(luma, ivec2(column, size.y + block.y), 0).r,
+                  texelFetch(luma, ivec2(column, size.y + half_size.y + block.y), 0).r);
+        uv = uv * lumaRange.x + (lumaRange.y - 128.0 / 255.0);
+      }
+      colour = vec4(y + 1.5748 * uv.y, y - 0.187324 * uv.x - 0.468124 * uv.y, y + 1.8556 * uv.x, 1.0);
+    }`);
+  if (!casProg || !stkProg) return null;
+  const frameTex = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, frameTex);
+  for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.LINEAR);
+  for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, p, gl.CLAMP_TO_EDGE);
+  const casTexel = gl.getUniformLocation(casProg, 'texel');
+  const casSharp = gl.getUniformLocation(casProg, 'sharpness');
+  const casUpscale = gl.getUniformLocation(casProg, 'upscale');
+  gl.useProgram(casProg);
+  gl.uniform1i(gl.getUniformLocation(casProg, 'tex'), 0);
+  gl.useProgram(stkProg);
+  const stkPlanar = gl.getUniformLocation(stkProg, 'planar');
+  const stkLumaR = gl.getUniformLocation(stkProg, 'lumaRange');
+  const stkChromaR = gl.getUniformLocation(stkProg, 'chromaRange');
+  const stkSize = gl.getUniformLocation(stkProg, 'size');
+  const stkTex = ['luma', 'chroma', 'redChroma'].map((name, unit) => {
+    const t = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.NEAREST);
+    gl.uniform1i(gl.getUniformLocation(stkProg, name), unit);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, null);
+    return t;
+  });
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  let planes = new Uint8Array(0), planeCount = 0, lastRow = -1, lastLim = -1, lastW = 0, lastH = 0;
+  let lastSharp = 0, lastUpscale = 0;
+  return {
+    drawFrame(frame, w, h, sharp, upscale = false) {
+      lastSharp = sharp;
+      lastUpscale = upscale ? 1 : 0;
+      if (target.width !== w || target.height !== h) {
+        target.width = w; target.height = h;
+        place();
+      }
+      gl.viewport(0, 0, w, h);
+      gl.useProgram(casProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, frameTex);
+      // Always texImage2D (never texSubImage2D) for zero-copy VideoFrame upload.
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+      gl.uniform2f(casTexel, 1 / w, 1 / h);
+      gl.uniform1f(casSharp, sharp);
+      gl.uniform1f(casUpscale, lastUpscale);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    },
+    readPixels(x, y, rw, rh) {
+      const w = target.width, h = target.height;
+      if (!w || !h) return new ImageData(Math.max(1, rw), Math.max(1, rh));
+      gl.viewport(0, 0, w, h);
+      gl.useProgram(casProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, frameTex);
+      gl.uniform2f(casTexel, 1 / w, 1 / h);
+      gl.uniform1f(casSharp, lastSharp);
+      gl.uniform1f(casUpscale, lastUpscale);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      const buf = new Uint8Array(rw * rh * 4);
+      gl.readPixels(x, h - y - rh, rw, rh, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+      // Flip rows from WebGL bottom-left origin to ImageData top-left origin.
+      const rowBytes = rw * 4, out = new Uint8ClampedArray(buf.length);
+      for (let r = 0; r < rh; r++) out.set(buf.subarray((rh - 1 - r) * rowBytes, (rh - r) * rowBytes), r * rowBytes);
+      return new ImageData(out, rw, rh);
+    },
+    async drawStacked(frame, onSize) {
+      const started = performance.now(), [w, h] = [frame.displayWidth, frame.displayHeight / 2];
+      const limited = frame.colorSpace?.fullRange === false ? 1 : 0;
+      const size = frame.allocationSize();
+      if (planes.length < size) planes = new Uint8Array(size);
+      const layout = await frame.copyTo(planes).finally(() => frame.close());
+      const resize = target.width !== w || target.height !== h || lastW !== w || lastH !== h || planeCount !== layout.length;
+      if (resize) {
+        planeCount = layout.length; lastW = w; lastH = h;
+        onSize(w, h);
+        gl.viewport(0, 0, w, h);
+        gl.useProgram(stkProg);
+        gl.uniform2i(stkSize, w, h);
+        gl.uniform1i(stkPlanar, planeCount === 3 ? 1 : 0);
+      } else {
+        gl.viewport(0, 0, w, h);
+        gl.useProgram(stkProg);
+      }
+      if (limited !== lastLim) {
+        lastLim = limited;
+        gl.uniform2f(stkLumaR, limited ? 255 / 219 : 1, limited ? -16 / 219 : 0);
+        gl.uniform2f(stkChromaR, limited ? 255 / 224 : 1, limited ? -128 / 224 : -128 / 255);
+      }
+      for (let unit = 0; unit < layout.length; unit++) {
+        const { offset, stride } = layout[unit], pair = unit === 1 && layout.length === 2;
+        const tw = unit ? w / 2 : w, th = unit ? h : 2 * h, fmt = pair ? gl.RG : gl.RED;
+        const packed = pair ? tw * 2 : tw;
+        const rowLength = stride === packed ? 0 : (pair ? stride / 2 : stride);
+        gl.activeTexture(gl.TEXTURE0 + unit);
+        gl.bindTexture(gl.TEXTURE_2D, stkTex[unit]);
+        if (rowLength !== lastRow) gl.pixelStorei(gl.UNPACK_ROW_LENGTH, lastRow = rowLength);
+        if (resize) gl.texImage2D(gl.TEXTURE_2D, 0, pair ? gl.RG8 : gl.R8, tw, th, 0, fmt, gl.UNSIGNED_BYTE, planes, offset);
+        else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, tw, th, fmt, gl.UNSIGNED_BYTE, planes, offset);
+      }
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      return performance.now() - started;
+    },
+  };
+}
+function casSharpness(upscaled, fullChroma) {
+  const mode = settings.sharpness?.value ?? 'auto';
+  if (mode === 'off') return 0;
+  if (mode === 'subtle') return 0.35;
+  if (mode === 'crisp') return 0.7;
+  return upscaled || !fullChroma ? 0.35 : 0;
+}
 function videoPlayer(failed) {
-  let frames = 0, decoded = 0, decodeTime = 0, codec = AVC, stacked = false;
-  const submitted = [];  // when each frame still inside the decoder was handed to it
-  const draw = (move, picture, width, height) => {
+  let frames = 0, decoded = 0, decodeTime = 0, codec = AVC, stacked = false, native444 = false, bit10 = false, decodeErrors = 0;
+  const submitted = [];  // when each frame still inside the decoder was handed to it, plus format snapshot
+  const directGL = typeof directGLActive !== 'undefined' && directGLActive
+    ? directGLActive
+    : (typeof context === 'undefined' || !context) ? createDirectGL(canvas) : null;
+  if (directGL && (typeof context === 'undefined' || !context)) {
+    directGLActive = directGL;
+    context = {
+      drawImage(frame) {
+        if (!frame || frame.timestamp === undefined) return;
+        const upscaled = canvas.clientWidth * (typeof devicePixelRatio === 'number' ? devicePixelRatio : 1) > frame.displayWidth * 1.05;
+        directGL.drawFrame(frame, frame.displayWidth, frame.displayHeight, casSharpness(upscaled, directGL.fullChroma), upscaled);
+      },
+      getImageData: (x, y, w, h) => directGL.readPixels(x, y, w, h),
+    };
+  } else if (!directGL && (typeof context === 'undefined' || !context) && canvas?.getContext) {
+    context = canvas.getContext('2d', { alpha: false, desynchronized: true, colorSpace: 'srgb' });
+  }
+  const resizeCanvas = (width, height) => {
     if (canvas.width !== width || canvas.height !== height) {
       canvas.width = width;
       canvas.height = height;
       place();  // where it is shown and its pointer's size follow the picture's
     }
+  };
+  const draw = (move, picture, width, height) => {
+    resizeCanvas(width, height);
     context.drawImage(picture, 0, 0);
     if (drag.size) followDrag(move);
     frames++;
@@ -613,75 +909,126 @@ function videoPlayer(failed) {
   // replay a backlog. A first update after idle goes straight to the canvas for click response.
   const pending = [], interval = 1000 / settings.fps.value;
   const jitterFloor = interval / 3;
-  let previous, jitter = 0, refresh;
+  let previous, jitter = 0, refresh, drops = 0;
+  const intervals = [];
+  let prevDraw = -Infinity;
+  const noteDraw = now => {
+    if (prevDraw > -Infinity && now > prevDraw) {
+      intervals.push(now - prevDraw);
+      if (intervals.length > 120) intervals.shift();
+    }
+    prevDraw = now;
+  };
   let presenting = false, generation = 0, lastDraw = -Infinity, lastStamp = -Infinity;
+  const touchDrag = () => drag.size > 0;
   const dragging = () => drag.size || buttonHeld();
-  const drop = () => pending.shift().frame.close();
+  const drop = () => { drops++; pending.shift().frame.close(); };
   function discard() {
     clearInterval(refresh);
     generation++;
     while (pending.length) drop();
     submitted.length = 0;
-    decoded = decodeTime = 0;
+    decoded = decodeTime = drops = 0;
+    intervals.length = 0;
     previous = undefined;
     jitter = 0;
-    lastDraw = lastStamp = -Infinity;
+    lastDraw = lastStamp = prevDraw = -Infinity;
+  }
+  async function enqueue(frame, move, cost, arrived, frameStacked = stacked, frameNative444 = native444, frameGen = generation) {
+    if (frameGen !== generation) { frame.close(); return; }
+    // Never draw an un-unpacked double-height stacked frame through the non-stacked path.
+    if (!frameStacked && typeof sourceSize !== 'undefined' && sourceSize?.height > 0 && frame.displayHeight >= sourceSize.height * 1.9) {
+      frameStacked = true;
+    }
+    decodeErrors = 0;
+    decoded++;
+    decodeTime += cost;
+    // Asymmetric transit-jitter EWMA (fast attack, slow decay) independent of host clock and capture cadence.
+    const transit = arrived - frame.timestamp / 1000;
+    if (previous !== undefined) {
+      const delta = Math.min(interval, Math.abs(transit - previous));
+      jitter += (delta - jitter) * (delta > jitter ? 0.25 : 0.05);
+    }
+    previous = transit;
+    // Stacked pictures already overlap unpacking with decoding. Only the newest needs unpacking.
+    if (pending.length >= (frameStacked ? 1 : 2)) drop();
+    pending.push({ frame, arrived, move, stacked: frameStacked, native444: frameNative444, gen: frameGen });
+    if (presenting) return;
+    presenting = true;
+    try {
+      // Keep smooth VSync rAF pacing during desktop window drags; only touch drags bypass rAF for local cursor sync.
+      const budget = interval + Math.max(jitterFloor, jitter);
+      const lowLatency = Number(settings.patience?.value) > 0 && Number(settings.patience?.value) <= 35;
+      const spaced = arrived - lastDraw >= interval && (frame.timestamp - lastStamp) / 1000 > budget;
+      if (!frameStacked && !lowLatency && !touchDrag() && !spaced && arrived - lastDraw < 2 * interval) {
+        await new Promise(requestAnimationFrame);
+      }
+      while (pending.length) {
+        const active = dragging();
+        // After a stall the decoder may deliver widely spaced pictures together.
+        // Bound both the wait for paint and the time covered by the queue, with mild hysteresis against jitter spikes.
+        lastDraw = performance.now();
+        if (pending.length > 1) {
+          const [first, latest] = pending;
+          const span = (latest.frame.timestamp - first.frame.timestamp) / 1000;
+          const dropBudget = active ? budget : budget + interval * 0.25;
+          if (active || Math.max(lastDraw - first.arrived, span) > dropBudget) drop();
+        }
+        const next = pending.shift(), current = generation;
+        if (next.gen !== current) { next.frame.close(); continue; }
+        lastStamp = next.frame.timestamp;
+        if (next.stacked && directGL) {
+          const cost = await directGL.drawStacked(next.frame, (w, h) => current === generation && resizeCanvas(w, h));
+          if (current === generation && decoded) {
+            decodeTime += cost;
+            if (drag.size) followDrag(next.move);
+            frames++;
+            noteDraw(performance.now());
+          }
+        } else if (next.stacked && unpacker) {
+          const cost = await unpacker(next.frame, (...args) => {
+            if (current === generation) { draw(next.move, ...args); noteDraw(performance.now()); }
+          });
+          if (current === generation && decoded) decodeTime += cost;
+        } else if (directGL) {
+          directGL.fullChroma = next.stacked || next.native444;
+          context.drawImage(next.frame, 0, 0);
+          if (drag.size) followDrag(next.move);
+          frames++;
+          noteDraw(performance.now());
+          next.frame.close();
+          if (active || pending.length) await new Promise(requestAnimationFrame);
+        } else {
+          draw(next.move, next.frame, next.frame.displayWidth, next.frame.displayHeight);
+          noteDraw(performance.now());
+          next.frame.close();
+          if (active || pending.length) await new Promise(requestAnimationFrame);
+        }
+      }
+    } finally {
+      presenting = false;
+    }
   }
   const decoder = new VideoDecoder({
-    async output(frame) {
+    output(frame) {
       const arrived = performance.now();
       const entry = submitted.shift();
-      if (!entry) {
+      if (!entry || entry.gen !== generation) {
         frame.close();
         return;
       }
-      decoded++;
-      const { time, move } = entry;
-      decodeTime += arrived - time;
-      // Variation in transit time, independent of the host's clock and capture cadence.
-      const transit = arrived - frame.timestamp / 1000;
-      if (previous !== undefined) jitter += (Math.min(interval, Math.abs(transit - previous)) - jitter) / JITTER_SAMPLES;
-      previous = transit;
-      // Stacked pictures already overlap unpacking with decoding. Only the newest needs unpacking.
-      if (pending.length >= (stacked ? 1 : 2)) drop();
-      pending.push({ frame, arrived, move });
-      if (presenting) return;
-      presenting = true;
-      try {
-        // A slower source has already left a refresh free. Don't add another
-        // wait unless packets caught up or the sender is running at the cap.
-        const budget = interval + Math.max(jitterFloor, jitter);
-        const lowLatency = Number(settings.patience?.value) > 0 && Number(settings.patience?.value) <= 35;
-        const spaced = arrived - lastDraw >= interval && (frame.timestamp - lastStamp) / 1000 > budget;
-        if (!stacked && !lowLatency && !dragging() && !spaced && arrived - lastDraw < 2 * interval) {
-          await new Promise(requestAnimationFrame);
-        }
-        while (pending.length) {
-          const active = dragging();
-          // After a stall the decoder may deliver widely spaced pictures together.
-          // Bound both the wait for paint and the time covered by the queue.
-          lastDraw = performance.now();
-          if (pending.length > 1) {
-            const [first, latest] = pending;
-            const span = (latest.frame.timestamp - first.frame.timestamp) / 1000;
-            if (active || Math.max(lastDraw - first.arrived, span) > budget) drop();
-          }
-          const next = pending.shift(), current = generation;
-          lastStamp = next.frame.timestamp;
-          if (stacked && unpacker) {
-            const cost = await unpacker(next.frame, (...args) => current === generation && draw(next.move, ...args));
-            if (current === generation && decoded) decodeTime += cost;
-          } else {
-            draw(next.move, next.frame, next.frame.displayWidth, next.frame.displayHeight);
-            next.frame.close();
-            if (active || pending.length) await new Promise(requestAnimationFrame);
-          }
-        }
-      } finally {
-        presenting = false;
-      }
+      return enqueue(frame, entry.move, arrived - entry.time, arrived, entry.stacked, entry.native444, entry.gen);
     },
-    error: () => failed(codec === HEVC),
+    error: () => {
+      // Transient decode errors should reset and request a keyframe before disabling HEVC/AV1.
+      if (++decodeErrors < MAX_DECODE_ERRORS && decoder.state !== 'closed') {
+        discard();
+        try { decoder.reset(); } catch {}
+        send('refresh');
+        return;
+      }
+      failed(codec === HEVC ? 'hevc' : codec === AV1 ? 'av1' : false);
+    },
   });
   return {
     // Takes the next piece of the stream, which the host sends whole: the header or tags (see the top of the
@@ -690,17 +1037,20 @@ function videoPlayer(failed) {
       for (let at = stream[0] === FLV_SIGNATURE ? FLV_HEADER : 0; at < stream.length;) {
         const end = at + TAG_HEAD + read24(stream, at + 1);
         const data = stream.subarray(at + TAG_HEAD, end);
-        if (stream[at] === VIDEO && data[1] === 0) {         // the decoder configuration: avcC or hvcC
+        if (stream[at] === VIDEO && data[1] === 0) {         // the decoder configuration: avcC, hvcC or av1C
           discard();
           if (decoder.state === 'configured') decoder.reset();
           const record = data.subarray(VIDEO_HEAD);
           codec = data[0] & 0x0F;
-          // Where a frame's tag has its composition offset, a configuration's says whether pictures are stacked.
-          stacked = data[2] === 1;
-          colourDetail = stacked ? 'full' : 'reduced';
+          // Configuration byte 2: 0=4:2:0 8-bit, 1=stacked 4:4:4 8-bit, 2=native 4:4:4 8-bit, 3=4:2:0 10-bit, 4=native 4:4:4 10-bit.
+          const mode = data[2];
+          stacked = mode === 1;
+          native444 = mode === 2 || mode === 4;
+          bit10 = mode === 3 || mode === 4;
+          colourDetail = (native444 ? 'full (native)' : stacked ? 'full' : 'reduced') + (bit10 ? ' 10-bit' : '');
           const avc = () => 'avc1.' + [...record.subarray(1, 4)].map(byte => byte.toString(16).padStart(2, '0')).join('');
           decoder.configure({
-            codec: codec === HEVC ? hevcCodec(record) : avc(),
+            codec: codec === HEVC ? hevcCodec(record) : codec === AV1 ? av1Codec(record) : avc(),
             description: record,
             optimizeForLatency: true,
             colorSpace: { primaries: 'bt709', transfer: 'iec61966-2-1', matrix: 'bt709', fullRange: true },
@@ -718,7 +1068,7 @@ function videoPlayer(failed) {
             return;
           }
           // A touch session carries the last injected move in the tag's three stream ID bytes.
-          submitted.push({ time: now, move: read24(stream, at + 8) });
+          submitted.push({ time: now, move: read24(stream, at + 8), stacked, native444, gen: generation });
           decoder.decode(new EncodedVideoChunk({
             type: data[0] >> 4 === 1 ? 'key' : 'delta',
             timestamp: (stream[at + 7] * (MASK24 + 1) + read24(stream, at + 4)) * 1000,
@@ -728,15 +1078,42 @@ function videoPlayer(failed) {
         at = end + TAG_TAIL;
       }
     },
-    // How many frames were drawn since the last call, and how long decoding one took on average, in ms.
+    // How many frames were drawn since the last call, decode mean, and pacing p95/p99/1%-low/drops.
     measure() {
-      const measured = { frames, decode: decodeTime / (decoded || 1) };
-      frames = decoded = decodeTime = 0;
+      let p95 = 0, p99 = 0, low1 = 0;
+      if (intervals.length) {
+        const sorted = intervals.slice().sort((a, b) => a - b);
+        const at = p => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))];
+        p95 = at(0.95);
+        p99 = at(0.99);
+        low1 = p99 > 0 ? 1000 / p99 : 0;
+      }
+      const measured = { frames, decode: decodeTime / (decoded || 1), p95, p99, low1, drops };
+      frames = decoded = decodeTime = drops = 0;
       return measured;
+    },
+    noteWorkerFrame(move, ms) {
+      decoded++;
+      decodeTime += ms;
+      frames++;
+      noteDraw(performance.now());
+      if (drag.size) followDrag(move);
     },
     close() {
       discard();
       if (decoder.state !== 'closed') decoder.close();
+    },
+    presentFrame(frame, move, ms, mode) {
+      const fStacked = mode === undefined ? false : mode === 1;
+      const fNative444 = mode === 2 || mode === 4;
+      return enqueue(frame, move, ms, performance.now(), fStacked, fNative444, generation);
+    },
+    noteConfig(byte) {
+      discard();
+      stacked = byte === 1;
+      native444 = byte === 2 || byte === 4;
+      bit10 = byte === 3 || byte === 4;
+      colourDetail = (native444 ? 'full (native)' : stacked ? 'full' : 'reduced') + (bit10 ? ' 10-bit' : '');
     },
   };
 }
@@ -753,7 +1130,7 @@ function videoPlayer(failed) {
 const PAIRED = 0x80, EXTRA_ROW = 64;
 const HEAD = 13, NOTHING = 0xFFFFFFFF, DATAGRAM_BACKLOG = 4096;
 // Datagrams to the host, as quic.rs reads them: the token, a kind, and 8 bytes for what that kind tells.
-const TOKEN_LENGTH = 16, STATUS_KIND = 0, FIRST_MOVE = STATUS_KIND + 1, DATAGRAM_LENGTH = TOKEN_LENGTH + 1 + 8;
+const TOKEN_LENGTH = 16, STATUS_KIND = 0, SCROLL_KIND = 1, REL_KIND = 2, GAMEPAD_KIND = 3, FIRST_MOVE = 4, DATAGRAM_LENGTH = TOKEN_LENGTH + 1 + 8;
 
 // Change the kind on each button event so UDP moves cannot overtake a press or release on the WebSocket.
 let moveKind = FIRST_MOVE;
@@ -975,11 +1352,13 @@ function datagramPath(port, fingerprint, token, take, failed) {
   let transport, writer, closed = false, timer = 0;
   (async () => {
     try {
-      const pinned = {
-        serverCertificateHashes: [{ algorithm: 'sha-256', value: bytes(fingerprint) }],
-        congestionControl: 'low-latency',
-      };
-      transport = new WebTransport(`https://${location.hostname}:${port}/`, pinned);
+      const url = `https://${location.hostname}:${port}/`;
+      const hashes = [{ algorithm: 'sha-256', value: bytes(fingerprint) }];
+      try {
+        transport = new WebTransport(url, { serverCertificateHashes: hashes, congestionControl: 'low-latency' });
+      } catch {
+        transport = new WebTransport(url, { serverCertificateHashes: hashes });
+      }
       // Some failures settle only closed. Observe both promises from the start.
       const ready = await Promise.race([transport.ready.then(() => true), transport.closed.then(() => false)]);
       if (closed || !ready) throw Error();
@@ -1002,26 +1381,47 @@ function datagramPath(port, fingerprint, token, take, failed) {
   })();
   // What goes to the host (quic.rs) begins with the token, which says who this is, and a byte for what follows;
   // `fill` writes the rest.
-  const write = (kind, first, second) => {
+  // Preallocate reusable buffers for zero-alloc UDP status and pointer moves.
+  const moveBuf = new Uint8Array(DATAGRAM_LENGTH), statusBuf = new Uint8Array(DATAGRAM_LENGTH);
+  moveBuf.set(identity);
+  statusBuf.set(identity);
+  const write = (buf, kind, first, second) => {
     if (!writer || closed) return;
-    const message = new Uint8Array(DATAGRAM_LENGTH);
-    message.set(identity);
-    message[TOKEN_LENGTH] = kind;
-    message[TOKEN_LENGTH + 1] = first >>> 24;
-    message[TOKEN_LENGTH + 2] = first >>> 16;
-    message[TOKEN_LENGTH + 3] = first >>> 8;
-    message[TOKEN_LENGTH + 4] = first;
-    message[TOKEN_LENGTH + 5] = second >>> 24;
-    message[TOKEN_LENGTH + 6] = second >>> 16;
-    message[TOKEN_LENGTH + 7] = second >>> 8;
-    message[TOKEN_LENGTH + 8] = second;
-    writer.write(message).catch(() => {});
+    buf[TOKEN_LENGTH] = kind;
+    buf[TOKEN_LENGTH + 1] = first >>> 24;
+    buf[TOKEN_LENGTH + 2] = first >>> 16;
+    buf[TOKEN_LENGTH + 3] = first >>> 8;
+    buf[TOKEN_LENGTH + 4] = first;
+    buf[TOKEN_LENGTH + 5] = second >>> 24;
+    buf[TOKEN_LENGTH + 6] = second >>> 16;
+    buf[TOKEN_LENGTH + 7] = second >>> 8;
+    buf[TOKEN_LENGTH + 8] = second;
+    writer.write(buf).catch(() => {});
   };
+  const scrollBuf = new Uint8Array(DATAGRAM_LENGTH), relBuf = new Uint8Array(DATAGRAM_LENGTH), padBuf = new Uint8Array(DATAGRAM_LENGTH);
+  scrollBuf.set(identity);
+  relBuf.set(identity);
+  padBuf.set(identity);
   return {
     // How the video fares: the last piece used and the first missing.
-    say: (used, missing) => write(STATUS_KIND, used, missing),
+    say: (used, missing) => write(statusBuf, STATUS_KIND, used, missing),
     // Where the pointer goes: the count of this move, then x and y.
-    move: (count, x, y) => write(moveKind, count, x << 16 | (y & 0xFFFF)),
+    move: (count, x, y) => write(moveBuf, moveKind, count, x << 16 | (y & 0xFFFF)),
+    scroll: (h, v) => write(scrollBuf, SCROLL_KIND, h | 0, v | 0),
+    rel: (dx, dy) => write(relBuf, REL_KIND, dx | 0, dy | 0),
+    gamepad: (buttons, axes, triggers) => {
+      if (!writer || closed) return;
+      padBuf[TOKEN_LENGTH] = GAMEPAD_KIND;
+      padBuf[TOKEN_LENGTH + 1] = (buttons >>> 8) & 0xFF;
+      padBuf[TOKEN_LENGTH + 2] = buttons & 0xFF;
+      padBuf[TOKEN_LENGTH + 3] = axes[0] & 0xFF;
+      padBuf[TOKEN_LENGTH + 4] = axes[1] & 0xFF;
+      padBuf[TOKEN_LENGTH + 5] = axes[2] & 0xFF;
+      padBuf[TOKEN_LENGTH + 6] = axes[3] & 0xFF;
+      padBuf[TOKEN_LENGTH + 7] = triggers[0] & 0xFF;
+      padBuf[TOKEN_LENGTH + 8] = triggers[1] & 0xFF;
+      writer.write(padBuf).catch(() => {});
+    },
     close() {
       closed = true;
       clearTimeout(timer);
@@ -1032,10 +1432,10 @@ function datagramPath(port, fingerprint, token, take, failed) {
 
 // ---- Sound ----
 
-// Sound arrives as 20 ms Opus packets, each in a message of its own. It is scheduled CUSHION seconds ahead to
-// ride out uneven arrival; packets that would play more than MAX_AHEAD seconds from now are dropped, so the sound
-// cannot fall behind the picture after a stall.
-const CUSHION = 0.07, MAX_AHEAD = 0.15, PACKET_MICROS = 20000;
+// Sound arrives as 10 ms Opus packets, each in a message of its own. It is played through an inline
+// AudioWorklet jitter ring buffer when available (~16 ms target), or scheduled CUSHION seconds ahead on
+// AudioBufferSourceNode as a fallback.
+const CUSHION = 0.07, MAX_AHEAD = 0.15, PACKET_MICROS = 10000;
 let speaker;
 
 // Decodes and plays sound packets; null when sound is switched off or the browser cannot decode it.
@@ -1050,17 +1450,87 @@ function soundPlayer() {
     addEventListener(act, () => speaker.resume(), { once: true, signal: session.signal });
   }
   // Closing the decoder cannot stop sources already scheduled on the shared context.
-  let output, packets = 0, playAt = 0;
+  let output, packets = 0, playAt = 0, workletNode = null, workletLoading = false;
   function silence() {
+    workletNode?.disconnect();
     output?.disconnect();
     output = null;
     playAt = 0;
+  }
+  if (speaker.audioWorklet && typeof AudioWorkletNode === 'function' && typeof Blob === 'function') {
+    workletLoading = true;
+    const code = `class Ring extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        this.cap = 4096; // ~85 ms at 48 kHz
+        this.target = 768; // ~16 ms playout buffer
+        this.l = new Float32Array(this.cap); this.r = new Float32Array(this.cap);
+        this.rd = 0; this.wr = 0; this.len = 0; this.primed = false; this.lastL = 0; this.lastR = 0;
+        this.port.onmessage = ({ data }) => {
+          const [pl, pr] = data, n = pl.length;
+          if (this.len + n > this.cap) {
+            const drop = this.len + n - this.target;
+            if (drop > 0 && drop <= this.len) { this.rd = (this.rd + drop) % this.cap; this.len -= drop; }
+          }
+          for (let i = 0; i < n; i++) {
+            const at = (this.wr + i) % this.cap;
+            this.l[at] = pl[i]; this.r[at] = pr ? pr[i] : pl[i];
+          }
+          this.wr = (this.wr + n) % this.cap;
+          this.len = Math.min(this.cap, this.len + n);
+          if (!this.primed && this.len >= this.target) this.primed = true;
+        };
+      }
+      process(_, outputs) {
+        const out = outputs[0], ol = out[0], or = out[1] || out[0];
+        if (!this.primed) {
+          ol.fill(0); or.fill(0); return true;
+        }
+        const avail = Math.min(this.len, ol.length);
+        for (let i = 0; i < avail; i++) {
+          const at = (this.rd + i) % this.cap;
+          ol[i] = this.lastL = this.l[at];
+          or[i] = this.lastR = this.r[at];
+        }
+        this.rd = (this.rd + avail) % this.cap;
+        this.len -= avail;
+        // Soft exponential fade-out on underrun instead of abrupt zeroing or 16 ms re-prime stalls.
+        for (let i = avail; i < ol.length; i++) {
+          ol[i] = this.lastL *= 0.85;
+          or[i] = this.lastR *= 0.85;
+        }
+        return true;
+      }
+    } registerProcessor('rd-ring', Ring);`;
+    const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+    speaker.audioWorklet.addModule(url).then(() => {
+      URL.revokeObjectURL(url);
+      if (session.signal.aborted) return;
+      workletNode = new AudioWorkletNode(speaker, 'rd-ring', { outputChannelCount: [SOUND_CHANNELS] });
+      workletNode.connect(speaker.destination);
+      workletLoading = false;
+    }).catch(() => { URL.revokeObjectURL(url); workletLoading = false; });
   }
   speaker.addEventListener('statechange', () => {
     if (speaker.state !== 'running') silence();
   }, { signal: session.signal });
   const decoder = new AudioDecoder({
     output(data) {
+      if (workletNode && speaker.state === 'running') {
+        const n = data.numberOfFrames, pl = new Float32Array(n);
+        data.copyTo(pl, { planeIndex: 0, format: 'f32-planar' });
+        let pr = null;
+        const transfer = [pl.buffer];
+        if (data.numberOfChannels > 1) {
+          pr = new Float32Array(n);
+          data.copyTo(pr, { planeIndex: 1, format: 'f32-planar' });
+          transfer.push(pr.buffer);
+        }
+        data.close();
+        workletNode.port.postMessage([pl, pr], transfer);
+        return;
+      }
+      if (workletLoading) return data.close();
       const now = speaker.currentTime;
       if (speaker.state !== 'running' || playAt > now + MAX_AHEAD) return data.close();
       const buffer = speaker.createBuffer(data.numberOfChannels, data.numberOfFrames, data.sampleRate);
@@ -1143,6 +1613,7 @@ function setConnected(on, problem = '', warning = false) {
   } else {
     displayFallback = false;
     document.body.classList.remove('slow', 'waiting');
+    $('hud').hidden = true;
     showPanel(false);
     login.after(settings);
     settings.hidden = false;
@@ -1191,8 +1662,16 @@ function showStatistics(frames, parts, received, allowed, heldBack, way) {
     ? ` (browser requested ${Math.round(width * ratio)} × ${Math.round(height * ratio)})` : '';
   const percent = Math.round(ratio * 100);
   const scale = Number.isFinite(windowsScale) ? `, Windows scale ${windowsScale}%${windowsScale !== percent ? ` (${percent}% requested)` : ''}` : '';
+  const extra = [
+    host.encoder,
+    host.loss > 0 ? `loss ${host.loss.toFixed(1)}%` : '',
+    Number.isFinite(host.rttMin) ? `RTT ${Math.round(host.rttMin)}/${Math.round(parts.network * 2)} ms` : '',
+    pacingStats.p99 > 0 ? `1% low ${Math.round(pacingStats.low1)} fps (p95 ${pacingStats.p95.toFixed(1)} / p99 ${pacingStats.p99.toFixed(1)} ms)` : '',
+    pacingStats.drops > 0 ? `drops ${pacingStats.drops}` : '',
+    displayHz ? `${displayHz} Hz` : '',
+  ].filter(Boolean).join(' · ');
   statOut.picture.textContent =
-    `${canvas.width} × ${canvas.height}${requested}${scale}, ${colourDetail} colour detail, ${way}, up to ${limit}`;
+    `${canvas.width} × ${canvas.height}${requested}${scale}, ${colourDetail} colour detail, ${way}, up to ${limit}${extra ? `, ${extra}` : ''}`;
   statOut.notice.textContent = `This connection carries about ${limit}. Moving pictures are softened so the session stays responsive.`;
   // A phone's pill is short enough to leave the trackpad's buttons beside it free; in the trackpad's column it
   // says only what the menu below it does not: no way, a state without its numbers, a transfer alone.
@@ -1208,6 +1687,27 @@ function showStatistics(frames, parts, received, allowed, heldBack, way) {
     const value = parts[name], el = statOut.bars[name];
     el.bar.style.setProperty('--weight', Math.max(value, 0.5));
     el.out.textContent = value.toFixed(value < 10 ? 1 : 0);
+  }
+  const hudEl = $('hud');
+  if (hudEnabled && hudEl && connected()) {
+    hudEl.hidden = false;
+    hudEl.classList.toggle('bad', slow || (host.loss || 0) >= 5);
+    hudEl.classList.toggle('warn', !slow && ((host.loss || 0) >= 1 || delay >= 45 || pacingStats.drops > 2));
+    const partsHud = [
+      pacingStats.low1 > 0 ? `${frames} fps (1% ${Math.round(pacingStats.low1)})` : `${frames} fps`,
+      `${delay} ms (enc ${parts.encode.toFixed(1)} / net ${parts.network.toFixed(1)} / dec ${parts.decode.toFixed(1)})`,
+      `${(received / 1000).toFixed(1)}/${(allowed / 1000).toFixed(1)} Mbit/s`,
+      host.encoder || colourDetail,
+      way,
+      host.loss > 0 ? `loss ${host.loss.toFixed(1)}%` : '',
+      pacingStats.drops > 0 ? `drops ${pacingStats.drops}` : '',
+    ].filter(Boolean);
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    dot.setAttribute('aria-hidden', 'true');
+    hudEl.replaceChildren(dot, document.createTextNode(partsHud.join(' · ')));
+  } else if (hudEl && !hudEl.hidden) {
+    hudEl.hidden = true;
   }
 }
 
@@ -1469,7 +1969,27 @@ const pointer = (() => {
   const point = $('point'), info = $('pointer-info');
   const sprite = document.createElement('canvas'), spriteCtx = sprite.getContext('2d');
   const image = document.createElement('canvas'), imageCtx = image.getContext('2d');
+  const urlCache = new Map();
   let streamed, shape, hidden, shared;
+  const hashShape = (pixels, w, h, hx, hy) => {
+    let hash = 2166136261 ^ w ^ (h << 8) ^ (hx << 16) ^ (hy << 24);
+    for (let i = 0; i < pixels.length; i += 4) {
+      hash = Math.imul(hash ^ pixels[i] ^ (pixels[i + 1] << 8) ^ (pixels[i + 2] << 16) ^ (pixels[i + 3] << 24), 16777619);
+    }
+    return (hash >>> 0).toString(36) + ':' + w + 'x' + h + ':' + hx + ',' + hy;
+  };
+  const cacheUrl = (key, make) => {
+    if (urlCache.has(key)) {
+      const hit = urlCache.get(key);
+      urlCache.delete(key);
+      urlCache.set(key, hit);
+      return hit;
+    }
+    const url = make();
+    if (urlCache.size >= 32) urlCache.delete(urlCache.keys().next().value);
+    urlCache.set(key, url);
+    return url;
+  };
   function describe(global = shared) {
     shared = global;
     const local = 'Local · Moves immediately. Uses the host shape when available.';
@@ -1492,10 +2012,11 @@ const pointer = (() => {
     const density = Math.min(devicePixelRatio, MAX_BITMAP / (side * scale));
     const w = Math.max(1, Math.round(width * scale * density)), h = Math.max(1, Math.round(height * scale * density));
     if (!shape.url || sprite.width !== w || sprite.height !== h) {
+      const key = shape.key ? `${shape.key}@${w}x${h}` : '';
       sprite.width = w;
       sprite.height = h;
       spriteCtx.drawImage(image, 0, 0, w, h);
-      shape.url = sprite.toDataURL();
+      shape.url = key ? cacheUrl(key, () => sprite.toDataURL()) : sprite.toDataURL();
     }
     canvas.style.setProperty('--pointer', `image-set(url(${shape.url}) ${density}x) ${tip.join(' ')}, default`);
   }
@@ -1519,15 +2040,18 @@ const pointer = (() => {
     if (hidden) return;
     if (image.width !== width) image.width = width;
     if (image.height !== height) image.height = height;
-    imageCtx.putImageData(new ImageData(new Uint8ClampedArray(data, HEADER), width, height), 0, 0);
+    const pixels = new Uint8ClampedArray(data, HEADER);
+    const key = hashShape(pixels, width, height, x, y);
+    imageCtx.putImageData(new ImageData(pixels, width, height), 0, 0);
     const hotX = Math.min(x, width - 1), hotY = Math.min(y, height - 1);
     if (TOUCH) {
       // Anchor the bitmap at its hotspot so zooming never moves the click target.
-      Object.assign(point.style, { width: width + 'px', height: height + 'px', backgroundImage: `url(${image.toDataURL()})`,
+      const url = cacheUrl('t:' + key, () => image.toDataURL());
+      Object.assign(point.style, { width: width + 'px', height: height + 'px', backgroundImage: `url(${url})`,
         transformOrigin: `${hotX}px ${hotY}px`, translate: `-${hotX}px -${hotY}px` });
       return;
     }
-    shape = { width, height, x: hotX, y: hotY };
+    shape = { width, height, x: hotX, y: hotY, key };
     resize();
   }
   return { reset, update, resize, describe, get local() { return !streamed; } };
@@ -1604,6 +2128,361 @@ function resizeWindow() {
 }
 addEventListener('resize', resizeWindow);
 
+// Detect actual monitor refresh rate (snapped to standard rates) so host adapt.rs uses integer divisors.
+let displayHz = 0, pacingStats = { p95: 0, p99: 0, low1: 0, drops: 0 };
+const STD_HZ = [60, 75, 90, 120, 144, 165, 240];
+function detectDisplayHz() {
+  if (typeof requestAnimationFrame !== 'function') return;
+  const deltas = [];
+  let last = 0, n = 0;
+  const step = ts => {
+    if (last && ts > last) deltas.push(ts - last);
+    last = ts;
+    if (++n < 31) return requestAnimationFrame(step);
+    if (deltas.length < 10) return;
+    deltas.sort((a, b) => a - b);
+    const raw = 1000 / deltas[Math.floor(deltas.length / 2)];
+    const snapped = STD_HZ.find(hz => Math.abs(raw - hz) / hz <= 0.03) ?? Math.round(raw);
+    if (snapped >= 30 && snapped <= 480 && snapped !== displayHz) {
+      displayHz = snapped;
+      if (connected() && lastDisplaySent) send('display', lastDisplaySent, displayHz);
+    }
+  };
+  requestAnimationFrame(step);
+}
+detectDisplayHz();
+
+// Live viewport & pinch-zoom tracking: report effective target longest edge when it shifts >8%.
+let lastDisplaySent = 0, displayTimer = 0;
+function reportDisplay() {
+  if (!connected() || settings.size.value === 'host') return;
+  clearTimeout(displayTimer);
+  displayTimer = setTimeout(() => {
+    const base = Math.round(Math.max(innerWidth, innerHeight) * devicePixelRatio * (TOUCH ? zoom : 1));
+    const cap = TOUCH && PHONE_LIMITS[settings.size.value];
+    const next = Math.max(360, cap && zoom <= 1.05 ? Math.min(base, cap) : base);
+    if (!lastDisplaySent || Math.abs(next - lastDisplaySent) / lastDisplaySent > 0.08) {
+      lastDisplaySent = next;
+      send('display', next, displayHz);
+    }
+  }, 250);
+}
+if (typeof ResizeObserver === 'function') new ResizeObserver(reportDisplay).observe(document.documentElement);
+visualViewport?.addEventListener('resize', reportDisplay);
+
+let workerView = null, workerSurfaceTransferred = false;
+function getWorkerOffscreen() {
+  if (settings.render?.value !== 'worker' || typeof OffscreenCanvas !== 'function' || typeof canvas.transferControlToOffscreen !== 'function') return null;
+  if (!workerView) {
+    workerView = document.createElement('canvas');
+    workerView.id = 'worker-view';
+    workerView.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;object-fit:contain;pointer-events:none;z-index:1;';
+    canvas.after(workerView);
+  }
+  if (workerSurfaceTransferred) { workerView.hidden = true; return null; }
+  workerView.hidden = false;
+  workerSurfaceTransferred = true;
+  return workerView.transferControlToOffscreen();
+}
+// Inline Blob Web Worker running WebTransport datagrams + Cauchy GF(256) FEC pieceJoiner off the main thread.
+function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig, onAudio, onBytes, onFailed, onDecodeError, onWorkerDraw) {
+  if (typeof Worker !== 'function' || !window.WebTransport || typeof Blob !== 'function') return null;
+  const offscreen = getWorkerOffscreen();
+  try {
+    const src = `
+      const FLV_SIGNATURE = ${FLV_SIGNATURE}, FLV_HEADER = ${FLV_HEADER}, TAG_TAIL = ${TAG_TAIL};
+      const VIDEO = ${VIDEO}, SOUND = ${SOUND}, TAG_HEAD = ${TAG_HEAD}, DATA = ${DATA}, VIDEO_HEAD = ${VIDEO_HEAD};
+      const AVC = ${AVC}, HEVC = ${HEVC}, AV1 = ${AV1}, MASK24 = ${MASK24};
+      const DECODE_BACKLOG = ${DECODE_BACKLOG}, DECODE_LIMIT = ${DECODE_LIMIT}, MAX_DECODE_ERRORS = ${MAX_DECODE_ERRORS};
+      const PAIRED = ${PAIRED}, EXTRA_ROW = ${EXTRA_ROW}, HEAD = ${HEAD}, NOTHING = ${NOTHING};
+      const DATAGRAM_BACKLOG = ${DATAGRAM_BACKLOG}, TOKEN_LENGTH = ${TOKEN_LENGTH}, STATUS_KIND = ${STATUS_KIND};
+      const SCROLL_KIND = ${SCROLL_KIND}, REL_KIND = ${REL_KIND}, GAMEPAD_KIND = ${GAMEPAD_KIND};
+      const AV1_PROBE = '${AV1_PROBE}';
+      const DATAGRAM_LENGTH = ${DATAGRAM_LENGTH}, AGAIN = ${AGAIN};
+      const MIN_GRACE = ${MIN_GRACE}, MAX_GRACE = ${MAX_GRACE}, GRACE_DECAY = ${GRACE_DECAY}, MOST_OPEN = ${MOST_OPEN};
+      const FIELD_SIZE = ${FIELD_SIZE}, POLYNOMIAL = ${POLYNOMIAL};
+      const read16 = (b, i) => b[i] << 8 | b[i + 1];
+      const read24 = (b, i) => b[i] << 16 | b[i + 1] << 8 | b[i + 2];
+      const read32 = (b, i) => (b[i] << 24 | b[i + 1] << 16 | b[i + 2] << 8 | b[i + 3]) >>> 0;
+      ${hevcCodec.toString()}
+      ${av1Codec.toString()}
+      const products = Array.from({ length: FIELD_SIZE }, (_, a) => {
+        const row = new Uint8Array(FIELD_SIZE);
+        for (let b = 1; b < FIELD_SIZE; b++) {
+          const twice = row[b >> 1] << 1;
+          row[b] = twice ^ (twice >= FIELD_SIZE ? POLYNOMIAL : 0) ^ (b & 1 ? a : 0);
+        }
+        return row;
+      });
+      const inverses = products.map(r => r.indexOf(1));
+      const factor = (s, i) => inverses[i ^ (FIELD_SIZE - 1 - s)];
+      ${add.toString()}
+      ${rebuild.toString()}
+      const begins = ${begins.toString()};
+      const after = ${after.toString()};
+      ${pieceJoiner.toString()}
+      let transport, writer, closed = false, timer = 0, identity, moveBuf, statusBuf, scrollBuf, relBuf, padBuf;
+      let vdec = null, vActive = false, vSubmitted = [], vCodec = AVC, vChroma = 0, vErrors = 0;
+      let glCanvas = null, gl = null, glTex = null, glProg = null, glTexel = null, glSharp = null, glUpscale = null, wPending = null, wRaf = 0, wHidden = false, wSharpVal = 0.35;
+      const drawWorkerFrame = () => {
+        wRaf = 0;
+        if (!wPending || !gl) return;
+        const { f, m, d } = wPending;
+        wPending = null;
+        const w = f.displayWidth, h = f.displayHeight;
+        if (glCanvas.width !== w || glCanvas.height !== h) { glCanvas.width = w; glCanvas.height = h; gl.viewport(0, 0, w, h); }
+        gl.useProgram(glProg);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, glTex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, f);
+        f.close();
+        gl.uniform2f(glTexel, 1 / w, 1 / h);
+        gl.uniform1f(glSharp, wSharpVal);
+        gl.uniform1f(glUpscale, 0);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        postMessage({ t: 'wd', m, d });
+      };
+      const initGL = off => {
+        glCanvas = off;
+        gl = off.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, desynchronized: true, preserveDrawingBuffer: false, powerPreference: 'high-performance' });
+        if (!gl) return;
+        if ('drawingBufferColorSpace' in gl) { try { gl.drawingBufferColorSpace = 'display-p3'; } catch { gl.drawingBufferColorSpace = 'srgb'; } }
+        const c = (t, s) => { const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh); return sh; };
+        glProg = gl.createProgram();
+        gl.attachShader(glProg, c(gl.VERTEX_SHADER, '#version 300 es\\nconst vec2 p[3]=vec2[3](vec2(-1,-1),vec2(3,-1),vec2(-1,3));out vec2 uv;void main(){gl_Position=vec4(p[gl_VertexID],0,1);uv=vec2(p[gl_VertexID].x*.5+.5,.5-p[gl_VertexID].y*.5);}'));
+        gl.attachShader(glProg, c(gl.FRAGMENT_SHADER, '#version 300 es\\nprecision highp float;uniform sampler2D tex;uniform vec2 texel;uniform float sharp;uniform float upscale;in vec2 uv;out vec4 o;vec3 bic(vec2 u){vec2 tc=u/texel-.5,f=fract(tc);tc-=f;vec2 f2=f*f,f3=f2*f,w0=f2-.5*(f3+f),w1=1.5*f3-2.5*f2+1.,w3=.5*(f3-f2),w2=1.-w0-w1-w3,s0=w0+w1,s1=w2+w3,f0=w1/max(s0,1e-5),f1=w3/max(s1,1e-5),t0=(tc-.5+f0)*texel,t1=(tc+1.5+f1)*texel;return(texture(tex,vec2(t0.x,t0.y)).rgb*s0.x+texture(tex,vec2(t1.x,t0.y)).rgb*s1.x)*s0.y+(texture(tex,vec2(t0.x,t1.y)).rgb*s0.x+texture(tex,vec2(t1.x,t1.y)).rgb*s1.x)*s1.y;}void main(){vec3 c=upscale>.5?bic(uv):texture(tex,uv).rgb;if(sharp<=.001){o=vec4(c,1);return;}vec3 n=texture(tex,uv+vec2(0,-texel.y)).rgb,s=texture(tex,uv+vec2(0,texel.y)).rgb,e=texture(tex,uv+vec2(texel.x,0)).rgb,w=texture(tex,uv+vec2(-texel.x,0)).rgb;vec3 mn=min(min(min(n,s),min(e,w)),c),mx=max(max(max(n,s),max(e,w)),c);vec3 wt=-sqrt(clamp(min(mn,1.-mx)/max(mx,1e-4),0.,1.))*mix(.125,.2,sharp);o=vec4(clamp((c+(n+s+e+w)*wt)/(1.+4.*wt),0.,1.),1);}'));
+        gl.linkProgram(glProg);
+        glTex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, glTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        glTexel = gl.getUniformLocation(glProg, 'texel');
+        glSharp = gl.getUniformLocation(glProg, 'sharp');
+        glUpscale = gl.getUniformLocation(glProg, 'upscale');
+      };
+      const hasVDec = typeof VideoDecoder === 'function' && typeof EncodedVideoChunk === 'function';
+      const resetVDec = (askRefresh = false) => {
+        vActive = false;
+        vSubmitted.length = 0;
+        if (wPending) { wPending.f.close(); wPending = null; }
+        if (vdec && vdec.state !== 'closed') { try { vdec.close(); } catch {} }
+        vdec = null;
+        if (askRefresh && !closed) postMessage({ t: 'vr' });
+      };
+      const ensureVDec = () => {
+        if (vdec) return vdec;
+        vdec = new VideoDecoder({
+          output(frame) {
+            vErrors = 0;
+            const entry = vSubmitted.shift();
+            if (!entry || closed) { frame.close(); return; }
+            const d = performance.now() - entry.t;
+            if (gl) {
+              if (wPending) wPending.f.close();
+              wPending = { f: frame, m: entry.m, d };
+              if (!wRaf) wRaf = (!wHidden && typeof requestAnimationFrame === 'function') ? requestAnimationFrame(drawWorkerFrame) : setTimeout(drawWorkerFrame, 16);
+              return;
+            }
+            postMessage({ t: 'vf', f: frame, m: entry.m, d, c: entry.c }, [frame]);
+          },
+          error() {
+            if (++vErrors < MAX_DECODE_ERRORS) resetVDec(true);
+            else {
+              resetVDec();
+              if (!closed) postMessage({ t: 've', hevc: vCodec === HEVC ? 'hevc' : vCodec === AV1 ? 'av1' : false });
+            }
+          },
+        });
+        return vdec;
+      };
+      const feedWorker = bytes => {
+        if (!hasVDec) return false;
+        let at = bytes[0] === FLV_SIGNATURE ? FLV_HEADER : 0;
+        if (bytes[at] !== VIDEO && bytes[at] !== DATA) return false;
+        let handled = false;
+        while (at + TAG_HEAD <= bytes.length) {
+          const size = read24(bytes, at + 1);
+          const end = at + TAG_HEAD + size;
+          if (end > bytes.length) break;
+          if (bytes[at] === VIDEO) {
+            const data = bytes.subarray(at + TAG_HEAD, end);
+            if (data[1] === 0) {
+              if (data[2] === 1) { resetVDec(); return false; } // stacked 4:4:4 stays on main thread GL unpack
+              try {
+                const record = data.subarray(VIDEO_HEAD);
+                vCodec = data[0] & 0x0F;
+                vChroma = data[2];
+                const d = ensureVDec();
+                if (d.state === 'configured') d.reset();
+                vSubmitted.length = 0;
+                vErrors = 0;
+                d.configure({
+                  codec: vCodec === HEVC ? hevcCodec(record) : vCodec === AV1 ? av1Codec(record) : 'avc1.' + [...record.subarray(1, 4)].map(b => b.toString(16).padStart(2, '0')).join(''),
+                  description: record,
+                  optimizeForLatency: true,
+                  colorSpace: { primaries: 'bt709', transfer: 'iec61966-2-1', matrix: 'bt709', fullRange: true },
+                });
+                vActive = true;
+                postMessage({ t: 'vc', c: data[2] });
+                handled = true;
+              } catch { resetVDec(); return false; }
+            } else {
+              if (!vActive || !vdec || vdec.state !== 'configured') return false;
+              const now = performance.now();
+              if (vSubmitted.length >= DECODE_BACKLOG || (vSubmitted.length && now - vSubmitted[0].t > DECODE_LIMIT)) {
+                resetVDec(true);
+                return true;
+              }
+              vSubmitted.push({ t: now, m: read24(bytes, at + 8), c: vChroma });
+              try {
+                vdec.decode(new EncodedVideoChunk({
+                  type: data[0] >> 4 === 1 ? 'key' : 'delta',
+                  timestamp: (bytes[at + 7] * (MASK24 + 1) + read24(bytes, at + 4)) * 1000,
+                  data: data.subarray(VIDEO_HEAD),
+                }));
+                handled = true;
+              } catch {
+                resetVDec(true);
+                return true;
+              }
+            }
+          }
+          at = end + TAG_TAIL;
+        }
+        return handled;
+      };
+      const write = (buf, kind, first, second) => {
+        if (!writer || closed) return;
+        buf[TOKEN_LENGTH] = kind;
+        buf[TOKEN_LENGTH + 1] = first >>> 24; buf[TOKEN_LENGTH + 2] = first >>> 16;
+        buf[TOKEN_LENGTH + 3] = first >>> 8;  buf[TOKEN_LENGTH + 4] = first;
+        buf[TOKEN_LENGTH + 5] = second >>> 24; buf[TOKEN_LENGTH + 6] = second >>> 16;
+        buf[TOKEN_LENGTH + 7] = second >>> 8;  buf[TOKEN_LENGTH + 8] = second;
+        writer.write(buf).catch(() => {});
+      };
+      const joiner = pieceJoiner(bytes => {
+        if (feedWorker(bytes)) return;
+        const copy = bytes.slice();
+        postMessage({ t: 'v', b: copy.buffer }, [copy.buffer]);
+      }, () => {
+        const [u, m] = joiner.status();
+        write(statusBuf, STATUS_KIND, u, m);
+      });
+      onmessage = async ({ data }) => {
+        if (data.t === 'open') {
+          const bytes = hex => Uint8Array.from(hex.match(/../g), p => parseInt(p, 16));
+          identity = bytes(data.token);
+          moveBuf = new Uint8Array(DATAGRAM_LENGTH); moveBuf.set(identity);
+          statusBuf = new Uint8Array(DATAGRAM_LENGTH); statusBuf.set(identity);
+          scrollBuf = new Uint8Array(DATAGRAM_LENGTH); scrollBuf.set(identity);
+          relBuf = new Uint8Array(DATAGRAM_LENGTH); relBuf.set(identity);
+          padBuf = new Uint8Array(DATAGRAM_LENGTH); padBuf.set(identity);
+          if (data.offscreen) initGL(data.offscreen);
+          if (typeof data.sharp === 'number') wSharpVal = data.sharp;
+          try {
+            if (typeof WebTransport === 'undefined') throw Error();
+            const url = 'https://' + data.host + ':' + data.port + '/';
+            const hashes = [{ algorithm: 'sha-256', value: bytes(data.fp) }];
+            try {
+              transport = new WebTransport(url, { serverCertificateHashes: hashes, congestionControl: 'low-latency' });
+            } catch {
+              transport = new WebTransport(url, { serverCertificateHashes: hashes });
+            }
+            const ready = await Promise.race([transport.ready.then(() => true), transport.closed.then(() => false)]);
+            if (closed || !ready) throw Error();
+            const d = transport.datagrams;
+            if ('incomingMaxBufferedDatagrams' in d) d.incomingMaxBufferedDatagrams = DATAGRAM_BACKLOG;
+            else d.incomingHighWaterMark = DATAGRAM_BACKLOG;
+            writer = (d.createWritable?.() ?? d.writable).getWriter();
+            for (const reader = d.readable.getReader(); ;) {
+              const { value, done } = await reader.read();
+              if (closed || done) break;
+              if (value[0] === SOUND) {
+                const copy = value.slice();
+                postMessage({ t: 'a', b: copy.buffer }, [copy.buffer]);
+              } else if (value[0] === VIDEO) {
+                postMessage({ t: 'b', n: value.length });
+                joiner.take(value);
+              }
+            }
+          } catch {}
+          writer = null;
+          if (!closed) {
+            try { transport?.close(); } catch {}
+            timer = setTimeout(() => postMessage({ t: 'f' }), AGAIN);
+          }
+        } else if (data.t === 's') {
+          const [u, m] = joiner.status();
+          write(statusBuf, STATUS_KIND, u, m);
+        } else if (data.t === 'm') {
+          write(moveBuf, data.k, data.c, data.p);
+        } else if (data.t === 'sc') {
+          write(scrollBuf, SCROLL_KIND, data.h, data.v);
+        } else if (data.t === 'rl') {
+          write(relBuf, REL_KIND, data.x, data.y);
+        } else if (data.t === 'gp') {
+          if (writer && !closed) {
+            padBuf[TOKEN_LENGTH] = GAMEPAD_KIND;
+            padBuf[TOKEN_LENGTH + 1] = (data.b >>> 8) & 0xFF;
+            padBuf[TOKEN_LENGTH + 2] = data.b & 0xFF;
+            padBuf[TOKEN_LENGTH + 3] = data.a[0] & 0xFF;
+            padBuf[TOKEN_LENGTH + 4] = data.a[1] & 0xFF;
+            padBuf[TOKEN_LENGTH + 5] = data.a[2] & 0xFF;
+            padBuf[TOKEN_LENGTH + 6] = data.a[3] & 0xFF;
+            padBuf[TOKEN_LENGTH + 7] = data.tr[0] & 0xFF;
+            padBuf[TOKEN_LENGTH + 8] = data.tr[1] & 0xFF;
+            writer.write(padBuf).catch(() => {});
+          }
+        } else if (data.t === 'sh') {
+          wSharpVal = data.v;
+        } else if (data.t === 'vis') {
+          wHidden = data.h;
+        } else if (data.t === 'r') {
+          resetVDec();
+          joiner.restart(data.n);
+        } else if (data.t === 'c') {
+          closed = true;
+          clearTimeout(timer);
+          resetVDec();
+          joiner.close();
+          try { transport?.close(); } catch {}
+        }
+      };
+    `;
+    const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+    const worker = new Worker(url);
+    URL.revokeObjectURL(url);
+    worker.onmessage = ({ data }) => {
+      if (data.t === 'v') onPiece(new Uint8Array(data.b));
+      else if (data.t === 'vf') onFrame(data.f, data.m, data.d, data.c);
+      else if (data.t === 'wd') onWorkerDraw?.(data.m, data.d);
+      else if (data.t === 'vc') onConfig(data.c);
+      else if (data.t === 'vr') send('refresh');
+      else if (data.t === 've') onDecodeError(data.hevc);
+      else if (data.t === 'a') onAudio(new Uint8Array(data.b));
+      else if (data.t === 'b') onBytes(data.n);
+      else if (data.t === 'f') onFailed();
+    };
+    worker.onerror = () => { worker.terminate(); onFailed(); };
+    const openMsg = { t: 'open', host: location.hostname, port, fp: fingerprint, token, sharp: casSharpness(false, false) };
+    if (offscreen) { openMsg.offscreen = offscreen; worker.postMessage(openMsg, [offscreen]); }
+    else worker.postMessage(openMsg);
+    return {
+      say: () => worker.postMessage({ t: 's' }),
+      move: (count, x, y) => worker.postMessage({ t: 'm', k: moveKind, c: count, p: x << 16 | (y & 0xFFFF) }),
+      scroll: (h, v) => worker.postMessage({ t: 'sc', h: h | 0, v: v | 0 }),
+      rel: (dx, dy) => worker.postMessage({ t: 'rl', x: dx | 0, y: dy | 0 }),
+      gamepad: (buttons, axes, triggers) => worker.postMessage({ t: 'gp', b: buttons, a: axes, tr: triggers }),
+      sharp: v => worker.postMessage({ t: 'sh', v }),
+      vis: h => worker.postMessage({ t: 'vis', h }),
+      restart: number => worker.postMessage({ t: 'r', n: number }),
+      close: () => { worker.postMessage({ t: 'c' }); worker.terminate(); },
+    };
+  } catch { return null; }
+}
+
 const openSocket = () => new WebSocket('/ws');
 // Opens a session with the current settings, replacing any existing one.
 function connect(retrying = false) {
@@ -1620,18 +2499,20 @@ function connect(retrying = false) {
   const ws = socket = openSocket();
   // Retry HEVC failures with H.264, the last available codec.
   let undecoded = false;
-  const video = videoPlayer(onHevc => {
-    if (onHevc) decodesHevc = Promise.resolve(false);
+  const onDecodeFail = failedCodec => {
+    if (failedCodec === 'hevc' || failedCodec === true) decodesHevc = Promise.resolve(false);
+    else if (failedCodec === 'av1') decodesAv1 = Promise.resolve(false);
     else undecoded = true;
     ws.close();
-  }), sound = soundPlayer();
+  };
+  const video = videoPlayer(onDecodeFail), sound = soundPlayer();
   let live = false, refused = false;
   greeted = false;
   let bytes = 0, received = 0, roundTrip = 0, quietest = Infinity;
   let host = { encode: 0, send: 0, kbps: 0, heldBack: false };  // what the host reports once a second
   // After UDP falls back to the WebSocket, wait for a new decoder configuration.
   let byUdp = false, awaited = false;
-  const joiner = pieceJoiner(piece => { byUdp = true; show(piece); }, () => path?.say(...joiner.status()));
+  const joiner = pieceJoiner(piece => { byUdp = udpReady = true; show(piece); }, () => path?.say(...joiner.status()));
   // Each UDP audio bundle starts with the oldest packet number. Skip copies already played.
   let heard = -1;
   function hear(datagram) {
@@ -1690,7 +2571,8 @@ function connect(retrying = false) {
     const kbps = bytes * 8 / elapsed;
     reported = now;
     bytes = 0;
-    const { frames, decode } = video.measure();
+    const { frames, decode, p95, p99, low1, drops } = video.measure();
+    pacingStats = { p95, p99, low1, drops };
     if (!live || !host.kbps) return;
     // An isolated keyframe after idle is a poor estimate of sustained decode cost.
     if (frames > 1) send('decode', Math.round(decode * 1000));
@@ -1717,7 +2599,7 @@ function connect(retrying = false) {
       else if (transfer.late) transfer.rate = Math.max(UPLOAD_LEAST, transfer.rate * UPLOAD_CUT);
       transfer.late = late;
     },
-    stats(encode, send, kbps, heldBack) { host = { encode, send, kbps, heldBack }; },
+    stats(encode, send, kbps, heldBack, encoder = '', loss = 0) { host = { encode, send, kbps, heldBack, encoder, loss, rttMin: quietest < Infinity ? quietest : undefined }; },
     // Files copied on the host, which may be downloaded; the header of one coming down; one saved on the host
     // from an upload; and why an upload or download stopped.
     files(list) { offer = list; showTransfer(); },
@@ -1741,15 +2623,54 @@ function connect(retrying = false) {
     // Where to reach the host's UDP side, and the token that says there which session this is.
     udp(port, fingerprint, token) {
       path?.close();
-      path = datagramPath(port, fingerprint, token, datagram => {
-        if (datagram[0] === SOUND) return hear(datagram);
-        if (datagram[0] !== VIDEO) return;  // padding is only there to show the host what the link carries
-        bytes += datagram.length;
-        joiner.take(datagram);
-      }, () => send('udp'));
+      path = workerDatagramPath(port, fingerprint, token,
+        piece => { byUdp = udpReady = true; show(piece); },
+        (frame, move, ms, mode) => {
+          byUdp = udpReady = true;
+          if (!live) {
+            live = true;
+            retryUntil = 0;
+            ended = '';
+            showProblems();
+            document.body.classList.remove('waiting');
+            setConnected(true);
+            if (TOUCH) place();
+            try { localStorage.password = login.password.value; } catch {}
+            if (!TOUCH) offerClipboard();
+          }
+          video.presentFrame(frame, move, ms, mode);
+        },
+        byte => { byUdp = udpReady = true; video.noteConfig(byte); },
+        hear,
+        n => { bytes += n; },
+        () => send('udp'),
+        onDecodeFail,
+        (move, ms) => {
+          byUdp = udpReady = true;
+          if (!live) {
+            live = true;
+            retryUntil = 0;
+            ended = '';
+            showProblems();
+            document.body.classList.remove('waiting');
+            setConnected(true);
+            if (TOUCH) place();
+            try { localStorage.password = login.password.value; } catch {}
+            if (!TOUCH) offerClipboard();
+          }
+          video.noteWorkerFrame(move, ms);
+        });
+      if (!path) {
+        path = datagramPath(port, fingerprint, token, datagram => {
+          if (datagram[0] === SOUND) return hear(datagram);
+          if (datagram[0] !== VIDEO) return;  // padding is only there to show the host what the link carries
+          bytes += datagram.length;
+          joiner.take(datagram);
+        }, () => send('udp'));
+      }
     },
     // Video is back on the WebSocket ("tcp"); over UDP it would go on with piece `next`.
-    path(next) { [byUdp, awaited] = [false, true]; joiner.restart(next); },
+    path(next) { [byUdp, udpReady, awaited] = [false, false, true]; joiner.restart(next); path?.restart?.(next); },
   };
   const carried = {
     [SOUND](data) { sound?.play(new Uint8Array(data, 1)); },
@@ -1766,10 +2687,10 @@ function connect(retrying = false) {
   };
   ws.binaryType = 'arraybuffer';
   ws.onopen = async () => {
-    const hevc = await decodesHevc;
+    const hevc = await decodesHevc, hevc444 = await decodesHevc444, hevc10 = await decodesHevc10, av1 = await decodesAv1;
     if (socket !== ws || ws.readyState !== WebSocket.OPEN) return;
     const hello = {
-      password: login.password.value, window: windowSize(), hevc, touch: TOUCH,
+      password: login.password.value, window: windowSize(), hevc, hevc444, hevc10, av1, touch: TOUCH, displayHz,
       ...Object.fromEntries(new FormData(settings)), ...videoSize(),
     };
     if (!unpacker) hello.chroma = REDUCED;
@@ -1807,8 +2728,12 @@ function connect(retrying = false) {
     clearInterval(report);
     path?.close();
     path = null;
+    udpReady = false;
     joiner.close();
     held.clear();
+    if (document.pointerLockElement === canvas) document.exitPointerLock?.();
+    if (workerView) workerView.hidden = true;
+    stopInertia();
     if (TOUCH) resetFingers();
     pointer.reset();
     // A transfer stops with the session; on the host the half-written file is removed.
@@ -1878,12 +2803,32 @@ function key(code, down) {
       if (!positioned && pointer.local) touchPosition();
     }
     moveKind = moveKind === 0xff ? FIRST_MOVE : moveKind + 1;
+    if (typeof lastMoveX === 'number' && lastMoveX >= 0 && lastMoveY >= 0) send('move', lastMoveX, lastMoveY, moves);
   }
   send('key', code, +down);
 }
 const releaseAll = () => held.forEach(code => key(code, false));
 
 function onKey(event) {
+  if (connected() && event.type === 'keydown' && event.ctrlKey && event.altKey && event.code === 'KeyS') {
+    event.preventDefault();
+    hudEnabled = !hudEnabled;
+    if (settings.hud) settings.hud.checked = hudEnabled;
+    try { localStorage.hud = hudEnabled; } catch {}
+    const hudEl = $('hud');
+    if (hudEl && !hudEnabled) hudEl.hidden = true;
+    return;
+  }
+  if (connected() && event.type === 'keydown' && event.ctrlKey && event.altKey && /^Digit[1-9]$/.test(event.code)) {
+    const idx = Number(event.code.slice(5)) - 1;
+    const opt = settings.screen?.options?.[idx];
+    if (opt && !virtualDisplay()) {
+      event.preventDefault();
+      settings.screen.value = opt.value;
+      send('screen', opt.value);
+      return;
+    }
+  }
   const code = KEYS[event.code];
   if (!connected() || !code) return;
   event.preventDefault();
@@ -1896,11 +2841,28 @@ addEventListener('keydown', onKey);
 addEventListener('keyup', onKey);
 addEventListener('blur', releaseAll);
 
-// A move goes over the WebSocket and, where there is one, over UDP as well, with its count: the host takes
-// whichever arrives first, so a lost packet on either way holds the pointer up on neither.
-function moveTo(x, y) {
-  send('move', x, y, ++moves);
+// Send moves over UDP immediately; dedup unchanged coordinates and only send a slow TCP keepalive when UDP is healthy.
+let lastMoveX = -1, lastMoveY = -1, lastTcpMove = 0;
+function moveTo(x, y, forceTcp = false) {
+  if (!forceTcp && x === lastMoveX && y === lastMoveY) return;
+  lastMoveX = x; lastMoveY = y;
+  const now = performance.now();
+  moves++;
   path?.move(moves, x, y);
+  if (forceTcp || !udpReady || !path || now - lastTcpMove >= 120) {
+    lastTcpMove = now;
+    send('move', x, y, moves);
+  }
+}
+function sendScroll(h, v) {
+  if (!h && !v) return;
+  if (udpReady && path?.scroll) path.scroll(h, v);
+  else send('scroll', h, v);
+}
+function sendRel(dx, dy) {
+  if (!dx && !dy) return;
+  if (udpReady && path?.rel) path.rel(dx, dy);
+  else send('rel', dx, dy);
 }
 
 // Keep desktop drags on the canvas when crossing the controls. Mouse events below handle chords.
@@ -1912,17 +2874,21 @@ if (!TOUCH) {
 }
 // Raw updates are delivered as they happen; ordinary move events wait for the next animation frame.
 canvas.addEventListener('onpointerrawupdate' in canvas ? 'pointerrawupdate' : 'pointermove', mousePosition);
-function mousePosition(event) {
+function mousePosition(event, forceTcp = false) {
+  if (document.pointerLockElement === canvas) {
+    sendRel(Math.round(event.movementX || 0), Math.round(event.movementY || 0));
+    return;
+  }
   // The picture is letterboxed inside the canvas element; map to its visible area, normalised to 0..65535.
   const cw = canvas.clientWidth, ch = canvas.clientHeight, w = canvas.width, h = canvas.height;
   if (!w || !h) return;
   const scale = Math.min(cw / w, ch / h), sw = w * scale, sh = h * scale;
   const x = Math.round(clamp((event.clientX - (cw - sw) / 2) / sw, 0, 1) * POINTER_RANGE);
   const y = Math.round(clamp((event.clientY - (ch - sh) / 2) / sh, 0, 1) * POINTER_RANGE);
-  moveTo(x, y);
+  moveTo(x, y, forceTcp);
 }
 canvas.onmousedown = event => {
-  mousePosition(event);  // a first click can arrive without a move after connecting
+  mousePosition(event, true);  // a first click can arrive without a move after connecting
   showPanel(false);  // working in the remote picture again puts the panel away
   key(BUTTONS[event.button], true);
 };
@@ -1936,12 +2902,58 @@ const pinchScroll = (x, y) => {
   send('scroll', x, y);
   send('key', CONTROL, 0);
 };
+let wheelRemX = 0, wheelRemY = 0;
 canvas.addEventListener('wheel', event => {
   event.preventDefault();
+  const unit = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? 400 : 1;
   // This machine's trackpad says a pinch as a wheel event with ctrlKey set although Ctrl is not held.
-  if (event.ctrlKey && !held.has(CONTROL)) pinchScroll(Math.round(event.deltaX * WHEEL_PINCH), Math.round(-event.deltaY * WHEEL_PINCH));
-  else send('scroll', Math.round(event.deltaX), Math.round(-event.deltaY));
+  if (event.ctrlKey && !held.has(CONTROL)) {
+    pinchScroll(Math.round(event.deltaX * unit * WHEEL_PINCH), Math.round(-event.deltaY * unit * WHEEL_PINCH));
+    return;
+  }
+  wheelRemX += event.deltaX * unit;
+  wheelRemY += -event.deltaY * unit;
+  const sx = Math.trunc(wheelRemX), sy = Math.trunc(wheelRemY);
+  wheelRemX -= sx;
+  wheelRemY -= sy;
+  sendScroll(sx, sy);
 }, { passive: false });
+const lockBtn = $('lock-pointer');
+if (lockBtn) {
+  if (TOUCH || !canvas.requestPointerLock) lockBtn.closest('label').hidden = true;
+  else {
+    lockBtn.onclick = () => document.pointerLockElement === canvas ? document.exitPointerLock?.() : canvas.requestPointerLock?.();
+    document.addEventListener('pointerlockchange', () => { lockBtn.textContent = document.pointerLockElement === canvas ? 'Unlock' : 'Lock'; });
+  }
+}
+document.addEventListener('visibilitychange', () => path?.vis?.(document.hidden));
+
+// Gamepad passthrough: poll standard Xbox-layout controllers only while one is connected and state changes.
+let padRaf = 0, lastPadKey = '';
+function pollGamepad() {
+  padRaf = 0;
+  if (!connected() || typeof navigator.getGamepads !== 'function') return;
+  const pad = [...(navigator.getGamepads() || [])].find(Boolean);
+  if (!pad) return;
+  let buttons = 0;
+  for (let i = 0; i < Math.min(16, pad.buttons.length); i++) {
+    if (i === 6 || i === 7) continue; // triggers sent as analog bytes
+    const bit = i < 6 ? i : i - 2;
+    if (pad.buttons[i]?.pressed) buttons |= (1 << bit);
+  }
+  const toI8 = v => Math.max(-127, Math.min(127, Math.round((Math.abs(v || 0) < 0.05 ? 0 : v) * 127)));
+  const axes = [toI8(pad.axes[0]), toI8(pad.axes[1]), toI8(pad.axes[2]), toI8(pad.axes[3])];
+  const triggers = [Math.round((pad.buttons[6]?.value || 0) * 255), Math.round((pad.buttons[7]?.value || 0) * 255)];
+  const keyStr = `${buttons}:${axes.join(',')}:${triggers.join(',')}`;
+  if (keyStr !== lastPadKey) {
+    lastPadKey = keyStr;
+    if (udpReady && path?.gamepad) path.gamepad(buttons, axes, triggers);
+    else send('gamepad', buttons, ...axes, ...triggers);
+  }
+  padRaf = requestAnimationFrame(pollGamepad);
+}
+addEventListener('gamepadconnected', () => { if (!padRaf) padRaf = requestAnimationFrame(pollGamepad); });
+addEventListener('gamepaddisconnected', () => { lastPadKey = ''; });
 
 // ---- Fingers ----
 
@@ -1968,7 +2980,26 @@ const apart = () => {
 // What a finger is on: the element under it. Chrome on Android hands a touch that lands near a button to that
 // button instead (its touch adjustment), which would take the trackpad's edge around the pill away from it.
 const under = ({ clientX, clientY, target }) => document.elementFromPoint(clientX, clientY) ?? target;
+let scrollVx = 0, scrollVy = 0, inertiaRaf = 0, lastScrollAt = 0;
+function stopInertia() {
+  if (inertiaRaf) cancelAnimationFrame(inertiaRaf);
+  inertiaRaf = 0;
+  scrollVx = scrollVy = 0;
+}
+function startInertia() {
+  if (Math.hypot(scrollVx, scrollVy) < 1) return;
+  const tick = () => {
+    scrollVx *= 0.92;
+    scrollVy *= 0.92;
+    const sx = Math.round(scrollVx), sy = Math.round(scrollVy);
+    if (!sx && !sy) { inertiaRaf = 0; return; }
+    sendScroll(sx, sy);
+    inertiaRaf = requestAnimationFrame(tick);
+  };
+  inertiaRaf = requestAnimationFrame(tick);
+}
 function fingerDown(event) {
+  stopInertia();
   const on = under(event);
   if (!connected() || on.closest(CONTROLS)) return;
   event.preventDefault();  // the phone's keyboard stays up, and no mouse is made up from the touch
@@ -2054,6 +3085,7 @@ function fingerMove(event) {
     if (!touch.onPad) {
       zoom = clamp(zoom * spread, 1, MOST_ZOOM);
       place();
+      reportDisplay();
       touch.two = two;
       return;
     }
@@ -2064,7 +3096,16 @@ function fingerMove(event) {
       pinchScroll(0, amount);
     }
     // What is under the fingers goes where they go.
-    if (touch.does === 'scroll') send('scroll', Math.round((from.x - two.x) * SCROLL), Math.round((two.y - from.y) * SCROLL));
+    if (touch.does === 'scroll') {
+      const sx = Math.round((from.x - two.x) * SCROLL), sy = Math.round((two.y - from.y) * SCROLL);
+      sendScroll(sx, sy);
+      const now = performance.now();
+      if (lastScrollAt && now > lastScrollAt) {
+        scrollVx = scrollVx * 0.6 + sx * 0.4;
+        scrollVy = scrollVy * 0.6 + sy * 0.4;
+      }
+      lastScrollAt = now;
+    }
     if (touch.does) touch.two = two;
   }
 }
@@ -2078,6 +3119,8 @@ function fingerUp(event) {
   if (tapped) {
     key(BUTTONS[0], true);
     key(BUTTONS[0], false);
+  } else if (touch.does === 'scroll' && performance.now() - lastScrollAt < 80) {
+    startInertia();
   }
   touch = null;
 }
@@ -2368,23 +3411,29 @@ const PATIENCE_SAYS = {
   200: 'Quality: prefers dropping frame rate over resolution, keeps ≥720p and crisp text (200 ms budget).',
   400: 'Quality first: keeps native resolution and full 4:4:4 colour, drops frame rate first (400 ms budget).',
 };
+let hudEnabled = false;
 function showChoices() {
   showDisplay();
   const chosen = settings.querySelector('[name=patience]:checked');
   $('patience-says').textContent = PATIENCE_SAYS[chosen.value] ?? `${chosen.ariaLabel}: video may run ${chosen.value} ms behind.`;
   document.body.dataset.pin = settings.pin.value;
   document.body.classList.toggle('pinned', settings.shown.checked);
+  hudEnabled = !!settings.hud?.checked;
+  if (!hudEnabled) $('hud').hidden = true;
 }
 settings.onchange = event => {
   if (event.target === settings.screen) missingScreen = false;
   try {
     localStorage[SETTINGS_KEY] = JSON.stringify(Object.fromEntries(SAVED.map(name => [name, settings[name].value])));
     localStorage.shown = settings.shown.checked;
+    if (settings.hud) localStorage.hud = settings.hud.checked;
   } catch {}
   const { name } = event.target;
   showChoices();
   if (name === 'bitrate' || name === 'patience') send(name, +settings[name].value);  // take effect in the running stream
-  else if (name !== 'pin' && name !== 'shown' && connected()) connect();              // the others when the capture starts
+  else if (name === 'screen' && connected() && !virtualDisplay()) send('screen', settings.screen.value); // live zero-reconnect switch
+  else if (name === 'sharpness') { path?.sharp?.(casSharpness(false, false)); } // applied live on the next frame in WebGL2 CAS shader
+  else if (name !== 'pin' && name !== 'shown' && name !== 'hud' && connected()) connect();              // the others when the capture starts
 };
 $('pill').onclick = () => showPanel(settings.hidden);
 $('leave').onclick = () => {
@@ -2412,6 +3461,7 @@ try {
   }
 } catch {}
 try { settings.shown.checked = localStorage.shown === 'true'; } catch {}
+try { if (settings.hud) settings.hud.checked = localStorage.hud === 'true'; } catch {}
 // The phone menu stays above the trackpad.
 if (TOUCH) {
   settings.pin.value = 'bottom';

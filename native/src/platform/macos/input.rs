@@ -47,6 +47,11 @@ const SCROLL_IN_PIXELS: u32 = 0;
 const NOT_CONTROLLING: &str = "The host may not control this Mac. At the Mac, run: remote-desktop install";
 /// The field of a mouse event that says which click of a double or triple click it is.
 const CLICK_STATE: u32 = 1;
+const MOUSE_DELTA_X: u32 = 4;
+const MOUSE_DELTA_Y: u32 = 5;
+const SCROLL_CONTINUOUS: u32 = 88;
+const SCROLL_PHASE: u32 = 99;
+const SCROLL_PHASE_CHANGED: i64 = 2;
 /// Presses of the same button closer together than this are one double (or triple) click: macOS's default.
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 /// Each button's events: (down, up, dragged), as CGEventType numbers them for the left, right and other buttons.
@@ -88,9 +93,23 @@ struct Held {
     flags: u64,
     buttons: u16,
     at: Point,
+    /// Cached desktop bounds `(DISPLAY_REVISION, (left, top, right, bottom))` to avoid CoreGraphics queries per move.
+    bounds: Option<(u32, (i32, i32, i32, i32))>,
     /// The last press, of which button, and which click it was.
     pressed: Option<(Instant, u16)>,
     clicks: i64,
+}
+
+fn cached_bounds(held: &mut Held) -> (i32, i32, i32, i32) {
+    let rev = super::DISPLAY_REVISION.load(std::sync::atomic::Ordering::Relaxed);
+    if let Some((seen, rect)) = held.bounds
+        && seen == rev
+    {
+        return rect;
+    }
+    let rect = bounds(&super::screens().unwrap_or_default()).unwrap_or_default();
+    held.bounds = Some((rev, rect));
+    rect
 }
 
 pub struct Input {
@@ -173,9 +192,9 @@ impl Input {
     }
 
     pub fn move_to(&self, x: i32, y: i32) {
-        let (left, top, right, bottom) = bounds(&super::screens().unwrap_or_default()).unwrap_or_default();
-        let along = |from: i32, to: i32, at: i32| from as f64 + (to - from) as f64 * at as f64 / POINTER_RANGE as f64;
         let mut held = self.held.lock().unwrap();
+        let (left, top, right, bottom) = cached_bounds(&mut held);
+        let along = |from: i32, to: i32, at: i32| from as f64 + (to - from) as f64 * at as f64 / POINTER_RANGE as f64;
         held.at = Point { x: along(left, right, x), y: along(top, bottom, y) };
         // A move while a button is held is a drag of the lowest one held.
         let kind = match held.buttons.trailing_zeros() as usize {
@@ -186,11 +205,41 @@ impl Input {
         post(unsafe { CGEventCreateMouseEvent(self.source, kind, held.at, button) }, held.flags);
     }
 
+    pub fn move_rel(&self, dx: i32, dy: i32) {
+        let mut held = self.held.lock().unwrap();
+        let (left, top, right, bottom) = cached_bounds(&mut held);
+        held.at = Point {
+            x: (held.at.x + f64::from(dx)).clamp(f64::from(left), f64::from(right.max(left))),
+            y: (held.at.y + f64::from(dy)).clamp(f64::from(top), f64::from(bottom.max(top))),
+        };
+        let kind = match held.buttons.trailing_zeros() as usize {
+            button if button < BUTTONS as usize => BUTTON_EVENTS[button.min(2)].2,
+            _ => MOUSE_MOVED,
+        };
+        let button = held.buttons.trailing_zeros().min(BUTTONS as u32 - 1);
+        let event = unsafe { CGEventCreateMouseEvent(self.source, kind, held.at, button) };
+        if !event.is_null() {
+            unsafe {
+                CGEventSetIntegerValueField(event, MOUSE_DELTA_X, i64::from(dx));
+                CGEventSetIntegerValueField(event, MOUSE_DELTA_Y, i64::from(dy));
+            }
+        }
+        post(event, held.flags);
+    }
+
     /// Scrolls by the client's pixels, up and right where positive.
     pub fn scroll(&self, horizontal: i32, vertical: i32) {
         let held = self.held.lock().unwrap();
         let event =
             unsafe { CGEventCreateScrollWheelEvent2(self.source, SCROLL_IN_PIXELS, 2, vertical, -horizontal, 0) };
+        if !event.is_null() {
+            unsafe {
+                CGEventSetIntegerValueField(event, SCROLL_CONTINUOUS, 1);
+                CGEventSetIntegerValueField(event, SCROLL_PHASE, SCROLL_PHASE_CHANGED);
+            }
+        }
         post(event, held.flags);
     }
+
+    pub fn gamepad(&self, _buttons: u16, _axes: [i8; 4], _triggers: [u8; 2]) {}
 }

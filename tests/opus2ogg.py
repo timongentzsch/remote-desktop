@@ -22,7 +22,7 @@ out.write(page(b"OpusTags" + struct.pack("<I", 4) + b"test" + struct.pack("<I", 
 at, sequence = 0, 2
 while at < len(raw):
     size = struct.unpack(">H", raw[at:at + 2])[0]
-    out.write(page(raw[at + 2:at + 2 + size], (sequence - 1) * 960, sequence))
+    out.write(page(raw[at + 2:at + 2 + size], (sequence - 1) * 480, sequence))
     at += 2 + size
     sequence += 1
 print("%d packets" % (sequence - 2))

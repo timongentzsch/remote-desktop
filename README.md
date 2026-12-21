@@ -59,8 +59,8 @@ can wake the display. Choosing a screen limits the picture. Keyboard, pointer an
 extend across the desktop.
 
 Choose **Screen** before connecting. If prompted for a password, enter it and click **List screens**.
-Changing screens during a session reconnects. If a saved screen is missing, the client reports the
-fallback and shows the first available screen.
+Changing screens during a session switches live without reconnecting (`Ctrl+Alt+1..9` selects a monitor directly).
+If a saved screen is missing, the client reports the fallback and shows the first available screen.
 
 For **Size**, **Auto** can lower video resolution during motion and restore detail as capacity
 returns. **Host** keeps the selected screen's resolution. Both leave local displays unchanged.
@@ -135,8 +135,14 @@ ceiling. At 120 fps a busy encoder can fall back to 60 and retry when it has spa
   recovery packets. If UDP is unavailable, video uses the WebSocket over TCP, where a lost packet can
   hold up later frames. Check that the chosen port allows both transports.
 
-Video uses H.264 or HEVC when supported. Linux can use NVENC or VA-API, with x264 as the software
-fallback. NVENC is limited to one hardware session and is unverified on Windows. Audio uses Opus.
+Video uses H.264, HEVC (including 10-bit Main10 and native 4:4:4 where supported), or AV1 (NVENC Ada+ and
+Windows Media Foundation). Linux uses NVENC or VA-API (with Low-Power VDENC and 10-bit HEVC), macOS uses
+VideoToolbox (including 10-bit HEVC), and Windows uses NVENC or Media Foundation with D3D11 zero-copy; x264
+is the software fallback. NVENC is limited to one hardware session, and Windows GPU capture/NVENC/MFT paths
+are unverified on physical Windows hardware. The browser client uses WebGL2 with Catmull-Rom bicubic
+upscaling and AMD FidelityFX CAS sharpening, optional Worker `OffscreenCanvas` rendering, a live Stats HUD
+(`Ctrl+Alt+S`), pointer lock, and Xbox 360 gamepad passthrough. Audio uses 128 kbit/s low-latency Opus with
+in-band FEC.
 
 ## Manage the host
 

@@ -31,16 +31,35 @@ pub struct Settings {
     pub virtual_window: Option<crate::screen::Window>,
     /// The client decodes HEVC, which the GPU's encoder then uses where it has it.
     pub hevc: bool,
+    /// The client decodes native HEVC RExt 4:4:4 (`hvc1.4.*`).
+    pub hevc444: bool,
+    /// The client decodes 10-bit HEVC (`hvc1.2.4.*`).
+    pub hevc10: bool,
+    /// The client decodes AV1 (`av01.*`).
+    pub av1: bool,
+    /// Prefer 10-bit output when both client and hardware encoder support it.
+    pub bit10: bool,
 }
 
 /// The heights, largest first, that the stream shrinks a picture to a step at a time while the link is weak.
-pub const HEIGHTS: [usize; 4] = [1080, 720, 540, 360];
+pub const HEIGHTS: [usize; 5] = [1440, 1080, 720, 540, 360];
 
 /// Cover several queued compositor frames even when touch input arrives at 120 Hz.
 #[cfg(any(test, not(target_os = "linux")))]
 const MOVE_HISTORY: usize = 16;
 
 impl Shared {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_input_wake(&self, waker: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+        *self.input_wake.lock().unwrap() = waker;
+    }
+
+    pub fn wake_capture(&self) {
+        if let Some(waker) = self.input_wake.lock().unwrap().as_ref() {
+            waker();
+        }
+    }
+
     /// On Linux, submit touch input and publish its ID in the same critical
     /// section. X11 can then submit a screen copy between two complete moves.
     pub fn move_touch(&self, count: u32, inject: impl FnOnce()) {
@@ -115,6 +134,18 @@ pub struct Shared {
     pub decode_micros: AtomicU32,
     /// Frames limited by bitrate, including reduced pictures waiting for enough room to grow.
     pub coarse: AtomicU32,
+    /// Dynamic client viewport cap (longer side in device pixels) updated live in Auto mode.
+    pub longest: AtomicU32,
+    /// Detected client display refresh rate in Hz (0 = unknown/auto default).
+    pub display_hz: AtomicU32,
+    /// Optional capture-loop wake callback triggered on interactive input.
+    pub input_wake: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
+    /// Active codec/encoder label shown in the client diagnostics panel (e.g. "HEVC 4:4:4 · nvenc").
+    pub encoder_info: std::sync::Mutex<String>,
+    /// Live target screen name updated by `["screen", name]` for zero-reconnect monitor switching.
+    pub wanted_screen: std::sync::Mutex<Option<String>>,
+    /// True while a mouse button is held down on the remote desktop (active drag).
+    pub button_held: AtomicBool,
 }
 
 /// What the pointer looks like: rows of pixels, each red, green, blue and how opaque it is, and the place in

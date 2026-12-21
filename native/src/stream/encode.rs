@@ -11,29 +11,47 @@ use super::record;
 
 /// `struct encoder` in encoder.h, which each encoder's own struct begins with.
 #[repr(C)]
-struct Raw {
-    ops: *const Ops,
-    fps: c_int,
-    codec: c_int,
+pub(super) struct Raw {
+    pub(super) ops: *const Ops,
+    pub(super) fps: c_int,
+    pub(super) codec: c_int,
+    pub(super) chroma444: c_int,
+    pub(super) bit10: c_int,
 }
 
 /// `struct encoder_ops` in encoder.h.
 #[repr(C)]
-struct Ops {
-    name: *const c_char,
-    headers: unsafe extern "C" fn(*mut Raw, *mut *mut u8, *mut c_int) -> c_int,
-    encode: unsafe extern "C" fn(*mut Raw, *const Request, *mut *mut u8, *mut c_int, *mut c_int) -> c_int,
-    set_rate: unsafe extern "C" fn(*mut Raw, c_int, c_int, c_int) -> c_int,
-    close: unsafe extern "C" fn(*mut Raw),
-    gpu_buffer: Option<unsafe extern "C" fn(*mut Raw, c_int, c_int, *mut GpuBuffer) -> c_int>,
-    take_gpu_picture: Option<unsafe extern "C" fn(*mut Raw) -> c_int>,
+pub(super) struct Ops {
+    pub(super) name: *const c_char,
+    pub(super) headers: unsafe extern "C" fn(*mut Raw, *mut *mut u8, *mut c_int) -> c_int,
+    pub(super) encode: unsafe extern "C" fn(*mut Raw, *const Request, *mut *mut u8, *mut c_int, *mut c_int) -> c_int,
+    pub(super) set_rate: unsafe extern "C" fn(*mut Raw, c_int, c_int, c_int) -> c_int,
+    pub(super) close: unsafe extern "C" fn(*mut Raw),
+    pub(super) gpu_buffer: Option<unsafe extern "C" fn(*mut Raw, c_int, c_int, *mut GpuBuffer) -> c_int>,
+    pub(super) take_gpu_picture: Option<unsafe extern "C" fn(*mut Raw) -> c_int>,
+    pub(super) import_gpu_picture: Option<unsafe extern "C" fn(*mut Raw, *const GpuPicture) -> c_int>,
+}
+
+unsafe impl Sync for Ops {}
+
+#[repr(C)]
+pub struct GpuPicture {
+    pub handle: *mut std::ffi::c_void,
+    pub width: c_int,
+    pub height: c_int,
+    pub stacked: c_int,
 }
 
 unsafe extern "C" {
     fn software_open(setup: *const Setup) -> *mut Raw;
+    #[cfg(not(target_os = "macos"))]
     fn nvenc_open(setup: *const Setup) -> *mut Raw;
+    #[cfg(all(test, not(target_os = "macos")))]
+    fn nvenc_stage_cuda_argb_for_test(raw: *mut Raw, argb: *const u8, stride: c_int) -> c_int;
     #[cfg(target_os = "linux")]
     fn vaapi_open(setup: *const Setup, codec: Codec) -> *mut Raw;
+    #[cfg(target_os = "macos")]
+    fn videotoolbox_open(setup: *const Setup) -> *mut Raw;
 }
 
 /// The quality targets, on H.264's scale of quantisers (lower is better): for a picture that moves, and for one
@@ -73,6 +91,12 @@ pub struct Setup {
     pub hevc: c_int,
     /// For how many milliseconds of the bitrate cap one frame may take what it allows.
     pub buffer: c_int,
+    /// Request native 4:4:4 encoding (e.g. HEVC RExt) when supported by the GPU encoder.
+    pub chroma444: c_int,
+    /// Request 10-bit HEVC encoding when supported by the GPU encoder and client.
+    pub bit10: c_int,
+    /// Request AV1 encoding when supported by the GPU encoder and client.
+    pub av1: c_int,
 }
 
 impl Setup {
@@ -86,6 +110,9 @@ impl Setup {
             effort: effort as c_int,
             hevc: 0,
             buffer: LONGEST_BUFFER as c_int,
+            chroma444: 0,
+            bit10: 0,
+            av1: 0,
         }
     }
 }
@@ -112,11 +139,11 @@ pub enum Want {
 
 /// A frame to encode, as `struct encode_request` in encoder.h.
 #[repr(C)]
-struct Request {
-    id: i64,
-    kind: c_int,
-    confirmed: i64,
-    planes: [*mut u8; 3],
+pub(super) struct Request {
+    pub(super) id: i64,
+    pub(super) kind: c_int,
+    pub(super) confirmed: i64,
+    pub(super) planes: [*mut u8; 3],
 }
 
 /// What the stream is encoded as, as nal.h numbers it.
@@ -125,6 +152,7 @@ struct Request {
 pub enum Codec {
     H264 = 0,
     Hevc = 1,
+    Av1 = 2,
 }
 
 impl Codec {
@@ -132,6 +160,7 @@ impl Codec {
         match self {
             Self::H264 => "H.264",
             Self::Hevc => "HEVC",
+            Self::Av1 => "AV1",
         }
     }
 }
@@ -201,23 +230,37 @@ pub fn probe() -> bool {
     Encoder::open_on(true, Setup::new(256, 256, 30, 1000, 0)).is_some()
 }
 
-/// The GPU's encoder: through VA-API for a client that decodes HEVC, then NVIDIA's, which encodes HEVC for such a
-/// client itself, then H.264 through VA-API. Null where none can be used.
+/// The GPU's encoder: VideoToolbox on macOS, VA-API/NVENC on Linux, NVENC on Windows. Null where none can be used.
 fn gpu_open(setup: &mut Setup) -> *mut Raw {
-    let mut raw: *mut Raw = ptr::null_mut();
-    #[cfg(target_os = "linux")]
-    if setup.hevc != 0 {
-        raw = unsafe { vaapi_open(setup, Codec::Hevc) };
+    #[cfg(target_os = "macos")]
+    {
+        unsafe { videotoolbox_open(setup) }
     }
-    if raw.is_null() {
-        raw = unsafe { nvenc_open(setup) };
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut raw: *mut Raw = ptr::null_mut();
+        // When AV1 is explicitly requested, prefer NVENC (Ada+) before falling back to VA-API HEVC.
+        if setup.av1 != 0 {
+            raw = unsafe { nvenc_open(setup) };
+        }
+        #[cfg(target_os = "linux")]
+        if raw.is_null() && setup.hevc != 0 {
+            raw = unsafe { vaapi_open(setup, Codec::Hevc) };
+        }
+        if raw.is_null() && setup.av1 == 0 {
+            raw = unsafe { nvenc_open(setup) };
+        }
+        #[cfg(target_os = "windows")]
+        if raw.is_null() {
+            raw = super::mft::open(setup);
+        }
+        #[cfg(target_os = "linux")]
+        if raw.is_null() {
+            setup.quality = X264_VAAPI_QUALITY;
+            raw = unsafe { vaapi_open(setup, Codec::H264) };
+        }
+        raw
     }
-    #[cfg(target_os = "linux")]
-    if raw.is_null() {
-        setup.quality = X264_VAAPI_QUALITY;
-        raw = unsafe { vaapi_open(setup, Codec::H264) };
-    }
-    raw
 }
 
 pub struct Encoder {
@@ -232,6 +275,8 @@ pub struct Encoder {
     pub gpu: bool,
     pub name: &'static str,
     pub codec: Codec,
+    pub chroma444: bool,
+    pub bit10: bool,
     pub moving_quality: u32,
 }
 
@@ -254,12 +299,16 @@ impl Encoder {
             return None;
         }
         // The encoder is open, and its table and name are static constants of the C side's.
-        let (ops, codec) = unsafe {
+        let (ops, codec, chroma444, bit10) = unsafe {
             (*raw).fps = setup.fps;
-            (&*(*raw).ops, (*raw).codec)
+            (&*(*raw).ops, (*raw).codec, (*raw).chroma444 != 0, (*raw).bit10 != 0)
         };
         let name = unsafe { CStr::from_ptr(ops.name) }.to_str().unwrap_or("?");
-        let codec = if codec == Codec::Hevc as c_int { Codec::Hevc } else { Codec::H264 };
+        let codec = match codec {
+            c if c == Codec::Hevc as c_int => Codec::Hevc,
+            c if c == Codec::Av1 as c_int => Codec::Av1,
+            _ => Codec::H264,
+        };
         let (width, height) = (setup.width as usize, setup.height as usize);
         let moving_quality = setup.quality as u32;
         Some(Self {
@@ -272,6 +321,8 @@ impl Encoder {
             gpu,
             name,
             codec,
+            chroma444,
+            bit10,
             moving_quality,
         })
     }
@@ -280,8 +331,9 @@ impl Encoder {
     pub fn planes(&mut self) -> [&mut [u8]; 3] {
         self.uploaded = false;
         let luma = self.width * self.height;
+        let chroma = if self.chroma444 { luma } else { luma / 4 };
         let picture = self.picture.get_or_insert_default();
-        for (plane, size) in picture.iter_mut().zip([luma, luma / 4, luma / 4]) {
+        for (plane, size) in picture.iter_mut().zip([luma, chroma, chroma]) {
             plane.resize(size, 0);
         }
         picture.each_mut().map(Vec::as_mut_slice)
@@ -291,7 +343,11 @@ impl Encoder {
     pub fn configuration(&mut self) -> Vec<u8> {
         let (mut sets, mut sizes) = ([ptr::null_mut(); MOST_PARAMETER_SETS], [0; MOST_PARAMETER_SETS]);
         let count = unsafe { (self.ops.headers)(self.raw, sets.as_mut_ptr(), sizes.as_mut_ptr()) };
-        let expected: usize = if self.codec == Codec::Hevc { 3 } else { 2 };
+        let expected: usize = match self.codec {
+            Codec::Av1 => 1,
+            Codec::Hevc => 3,
+            Codec::H264 => 2,
+        };
         assert!(
             count == expected as c_int && sets[..expected].iter().all(|set| !set.is_null()),
             "the encoder returned no parameter sets"
@@ -300,7 +356,8 @@ impl Encoder {
         let set = |at: usize| unsafe { slice::from_raw_parts(sets[at], sizes[at] as usize) };
         match self.codec {
             Codec::H264 => record::avc(set(0), set(1)),
-            Codec::Hevc => record::hevc(set(0), set(1), set(2)),
+            Codec::Hevc => record::hevc(set(0), set(1), set(2), self.chroma444, self.bit10),
+            Codec::Av1 => record::av1(set(0)),
         }
     }
 
@@ -315,7 +372,11 @@ impl Encoder {
         let scaled_kbps = (kbps as i64 * opened_fps / fps as i64) as c_int;
         let buffer = buffer_ms(self.gpu, buffer);
         let buffer_kbits = (kbps as i64 * buffer as i64 / super::MILLIS_PER_SECOND as i64) as c_int;
-        unsafe { (self.ops.set_rate)(self.raw, scaled_kbps, buffer_kbits, quality as c_int) == 0 }
+        let ok = unsafe { (self.ops.set_rate)(self.raw, scaled_kbps, buffer_kbits, quality as c_int) == 0 };
+        if ok {
+            unsafe { (*self.raw).fps = fps as c_int };
+        }
+        ok
     }
 
     /// The buffer on the GPU a screen of `width` x `height` can be copied into, where this encoder takes its
@@ -337,6 +398,26 @@ impl Encoder {
     #[cfg(target_os = "linux")]
     pub fn take_gpu_picture(&mut self) -> bool {
         let taken = self.ops.take_gpu_picture.is_some_and(|take| unsafe { take(self.raw) } == 0);
+        if taken {
+            self.picture = None;
+            self.uploaded = false;
+        }
+        taken
+    }
+
+    pub fn can_import_gpu(&self) -> bool {
+        self.ops.import_gpu_picture.is_some()
+    }
+
+    pub fn import_gpu_picture(
+        &mut self,
+        handle: *mut std::ffi::c_void,
+        width: usize,
+        height: usize,
+        stacked: bool,
+    ) -> bool {
+        let pic = GpuPicture { handle, width: width as c_int, height: height as c_int, stacked: c_int::from(stacked) };
+        let taken = self.ops.import_gpu_picture.is_some_and(|f| unsafe { f(self.raw, &pic) } == 0);
         if taken {
             self.picture = None;
             self.uploaded = false;
@@ -549,6 +630,117 @@ mod tests {
         assert_eq!((keyframe, recovered), (true, false), "{name}: frame 10 is no longer kept");
         let (_, keyframe, recovered, _) = encode(41, Want::Recover, Some(41));
         assert_eq!((keyframe, recovered), (true, false), "{name}: cannot confirm an unsent frame");
+    }
+
+    #[test]
+    fn nvenc_encodes_native_hevc_444_when_supported() {
+        let _alone = GPU.lock();
+        let setup = Setup { hevc: 1, chroma444: 1, ..setup() };
+        let Some(mut encoder) = Encoder::open_on(true, setup).filter(|e| e.name == NVENC && e.chroma444) else {
+            return; // GPU has no native NVENC HEVC 4:4:4
+        };
+        assert_eq!(encoder.codec, Codec::Hevc);
+        let record = encoder.configuration();
+        assert_eq!(record[16] & 0x03, 3, "hvcC reports native 4:4:4");
+        let (w, h) = (encoder.width, encoder.height);
+        for (idx, plane) in encoder.planes().into_iter().enumerate() {
+            assert_eq!(plane.len(), w * h, "full-res plane {idx}");
+            plane.fill(80 + (idx as u8) * 30);
+        }
+        for frame in 0..3 {
+            let encoded = encoder.encode(frame, Want::Next, None).expect("4:4:4 frame out");
+            assert_eq!(encoded.keyframe, frame == 0);
+        }
+    }
+
+    #[test]
+    fn nvenc_encodes_10bit_hevc_when_supported() {
+        let _alone = GPU.lock();
+        let setup = Setup { hevc: 1, bit10: 1, ..setup() };
+        let Some(mut encoder) = Encoder::open_on(true, setup).filter(|e| e.name == NVENC && e.bit10) else {
+            return; // GPU has no NVENC HEVC 10-bit
+        };
+        assert_eq!(encoder.codec, Codec::Hevc);
+        let record = encoder.configuration();
+        assert_eq!(&record[17..19], &[0xFA, 0xFA], "hvcC reports 10-bit luma and chroma");
+        draw_detail(&mut encoder);
+        for frame in 0..3 {
+            let encoded = encoder.encode(frame, Want::Next, None).expect("10-bit HEVC frame out");
+            assert_eq!(encoded.keyframe, frame == 0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vaapi_encodes_10bit_hevc_when_supported() {
+        let _alone = GPU.lock();
+        let setup = Setup { hevc: 1, bit10: 1, ..setup() };
+        let Some(mut encoder) = Encoder::open_on(true, setup).filter(|e| e.name == VAAPI && e.bit10) else {
+            return; // GPU has no VA-API HEVC Main10
+        };
+        assert_eq!(encoder.codec, Codec::Hevc);
+        let record = encoder.configuration();
+        assert_eq!(&record[17..19], &[0xFA, 0xFA], "hvcC reports 10-bit luma and chroma");
+        draw_detail(&mut encoder);
+        for frame in 0..3 {
+            let encoded = encoder.encode(frame, Want::Next, None).expect("VA-API 10-bit HEVC frame out");
+            assert_eq!(encoded.keyframe, frame == 0);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn nvenc_encodes_av1_when_supported() {
+        let _alone = GPU.lock();
+        let setup = Setup { av1: 1, ..setup() };
+        let Some(mut encoder) = Encoder::open_on(true, setup).filter(|e| e.name == NVENC && e.codec == Codec::Av1)
+        else {
+            return; // GPU has no NVENC AV1
+        };
+        let record = encoder.configuration();
+        assert_eq!(record[0], 0x81, "av1C marker and version");
+        draw_detail(&mut encoder);
+        for frame in 0..3 {
+            let encoded = encoder.encode(frame, Want::Next, None).expect("NVENC AV1 frame out");
+            assert_eq!(encoded.keyframe, frame == 0);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn nvenc_encodes_cuda_argb_zerocopy_when_supported() {
+        let _alone = GPU.lock();
+        let setup = Setup { hevc: 1, ..setup() };
+        let Some(mut encoder) = Encoder::open_on(true, setup).filter(|e| e.name == NVENC) else {
+            return; // GPU has no NVENC
+        };
+        let (w, h) = (encoder.width, encoder.height);
+        let argb = vec![0xFF4080C0u32; w * h];
+        let staged = unsafe { nvenc_stage_cuda_argb_for_test(encoder.raw, argb.as_ptr().cast(), (w * 4) as c_int) };
+        assert_eq!(staged, 0, "CUDA ARGB surface registered and staged");
+        encoder.picture = None;
+        let encoded = encoder.encode(0, Want::Next, None).expect("CUDA ARGB zero-copy frame 0");
+        assert!(encoded.keyframe);
+        let next = encoder.encode(1, Want::Next, None).expect("CUDA ARGB zero-copy frame 1");
+        assert!(!next.keyframe);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vt_encodes_10bit_hevc_when_supported() {
+        let _alone = GPU.lock();
+        let setup = Setup { hevc: 1, bit10: 1, ..setup() };
+        let Some(mut encoder) = Encoder::open_on(true, setup).filter(|e| e.bit10) else {
+            return; // Mac lacks hardware 10-bit HEVC
+        };
+        assert_eq!(encoder.codec, Codec::Hevc);
+        let record = encoder.configuration();
+        assert_eq!(&record[17..19], &[0xFA, 0xFA], "hvcC reports 10-bit luma and chroma");
+        draw_detail(&mut encoder);
+        for frame in 0..3 {
+            let encoded = encoder.encode(frame, Want::Next, None).expect("VT 10-bit HEVC frame out");
+            assert_eq!(encoded.keyframe, frame == 0);
+        }
     }
 
     #[test]

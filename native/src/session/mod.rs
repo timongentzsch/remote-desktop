@@ -35,11 +35,9 @@ use login::Login;
 /// How long a logged-in client may stay silent. Its page measures the round trip several times a second, and
 /// still once a minute while the browser has put a hidden tab to sleep, so longer means the client has gone.
 const SILENCE_LIMIT: Duration = Duration::from_secs(180);
-/// How often the writer looks at the connection when it has nothing to send, and how often during a probe.
+/// How often the writer looks at the connection when it has nothing to send.
 const LOOK: Duration = Duration::from_millis(250);
-const PROBE_LOOK: Duration = Duration::from_millis(5);
-/// Padding goes out in pieces of at most this size, so that whatever comes up meanwhile waits behind little of it.
-const PADDING_PIECE: usize = 16 * 1024;
+const SHORT_LOOK: Duration = Duration::from_millis(5);
 /// How often the writer tells the client how the stream is doing.
 const REPORT: Duration = Duration::from_secs(1);
 /// The longest round trip a client's report is taken at, in milliseconds.
@@ -149,8 +147,13 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
         }
     };
     announce_udp();
-    let shared =
-        Arc::new(Shared { patience: login.patience.into(), screens: host.screens.clone(), ..Shared::default() });
+    let shared = Arc::new(Shared {
+        patience: login.patience.into(),
+        display_hz: login.display_hz.into(),
+        screens: host.screens.clone(),
+        wanted_screen: Mutex::new(selected.clone()),
+        ..Shared::default()
+    });
     let told = Arc::new(FromClient {
         ceiling: login.ceiling.into(),
         round_trip: 0.into(),
@@ -174,9 +177,10 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
             let (outbox, shared) = (outbox.clone(), shared.clone());
             move || {
                 let sink = Box::new({
-                    let (outbox, layout, wanted) = (outbox.clone(), shared.screens.clone(), settings.screen.clone());
+                    let (outbox, layout, shared) = (outbox.clone(), shared.screens.clone(), shared.clone());
                     move |output: Output| match output {
                         Output::ScreenSize(width, height) => {
+                            let wanted = shared.wanted_screen.lock().ok().and_then(|g| g.clone());
                             if let Some((names, shown)) = screens(&layout, wanted.as_deref()) {
                                 outbox.push_json(&json!(["screens", names, shown]));
                             }
@@ -261,7 +265,8 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
             let screens = host.screens.current.lock().unwrap();
             if last.fetch_max(count, Ordering::Relaxed) < count {
                 mcp::take_over(&host);
-                let shown = screen::choose(&screens, selected.as_deref());
+                let wanted = shared.wanted_screen.lock().ok().and_then(|g| g.clone());
+                let shown = screen::choose(&screens, wanted.as_deref());
                 let (x, y) = shown.map_or((x, y), |screen| screen::place(screen, &screens, x, y));
                 let inject = || host.input.move_to(x, y);
                 if touch {
@@ -275,6 +280,24 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
     if let Some(link) = &link {
         let moved = moved.clone();
         link.on_move(Box::new(move |count, x, y| moved(count, x.into(), y.into())));
+        let (host_s, shared_s) = (host.clone(), shared.clone());
+        link.on_scroll(Box::new(move |h, v| {
+            mcp::take_over(&host_s);
+            host_s.input.scroll(h, v);
+            shared_s.wake_capture();
+        }));
+        let (host_r, shared_r) = (host.clone(), shared.clone());
+        link.on_rel(Box::new(move |dx, dy| {
+            mcp::take_over(&host_r);
+            host_r.input.move_rel(dx, dy);
+            shared_r.wake_capture();
+        }));
+        let (host_g, shared_g) = (host.clone(), shared.clone());
+        link.on_gamepad(Box::new(move |buttons, axes, triggers| {
+            mcp::take_over(&host_g);
+            host_g.input.gamepad(buttons, axes, triggers);
+            shared_g.wake_capture();
+        }));
     }
     let (mut held, mut pasted) = (HashSet::new(), Incoming::default());
     let (mut upload, mut sending) = (Upload::default(), Sending::default());
@@ -313,7 +336,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
         }
         let Ok(Value::Array(parts)) = serde_json::from_slice(&message) else { continue };
         let number = |index: usize| parts.get(index).and_then(Value::as_i64).unwrap_or(0);
-        if matches!(parts.first().and_then(Value::as_str), Some("key" | "text" | "scroll")) {
+        if matches!(parts.first().and_then(Value::as_str), Some("key" | "text" | "scroll" | "rel" | "gamepad")) {
             mcp::take_over(host);
         }
         match parts.first().and_then(Value::as_str) {
@@ -325,20 +348,56 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
                     held.remove(&code)
                 };
                 host.input.key(code, down);
+                shared.button_held.store(held.iter().any(|&c| typing::button(c)), Ordering::Relaxed);
+                shared.wake_capture();
                 if let Some(link) = &link
                     && typing::button(code)
                 {
                     link.button();
                 }
             }
-            Some("text") => host.input.text(parts.get(1).and_then(Value::as_str).unwrap_or("")),
+            Some("text") => {
+                host.input.text(parts.get(1).and_then(Value::as_str).unwrap_or(""));
+                shared.wake_capture();
+            }
             Some("move") => moved(number(3) as u32, number(1) as i32, number(2) as i32),
-            Some("scroll") => host.input.scroll(number(1) as i32, number(2) as i32),
+            Some("rel") => {
+                host.input.move_rel(number(1) as i32, number(2) as i32);
+                shared.wake_capture();
+            }
+            Some("scroll") => {
+                host.input.scroll(number(1) as i32, number(2) as i32);
+                shared.wake_capture();
+            }
+            Some("gamepad") => {
+                let buttons = number(1) as u16;
+                let axes = [number(2) as i8, number(3) as i8, number(4) as i8, number(5) as i8];
+                let triggers = [number(6).clamp(0, 255) as u8, number(7).clamp(0, 255) as u8];
+                host.input.gamepad(buttons, axes, triggers);
+                shared.wake_capture();
+            }
+            Some("screen") => {
+                let name = parts.get(1).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+                if let Ok(mut wanted) = shared.wanted_screen.lock() {
+                    *wanted = name.clone();
+                }
+                if let Some((names, shown)) = screens(&host.screens, name.as_deref()) {
+                    outbox.push_json(&json!(["screens", names, shown]));
+                }
+                shared.wake_capture();
+            }
             Some("bitrate") => {
                 told.ceiling.store(login::ceiling(parts.get(1).unwrap_or(&Value::Null)), Ordering::Relaxed)
             }
             Some("patience") => {
                 shared.patience.store(login::patience(parts.get(1).unwrap_or(&Value::Null)), Ordering::Relaxed)
+            }
+            Some("display") => {
+                let longest = number(1).max(0) as u32;
+                shared.longest.store(longest, Ordering::Relaxed);
+                if let Some(hz) = parts.get(2).and_then(Value::as_i64) {
+                    shared.display_hz.store(hz.clamp(0, 480) as u32, Ordering::Relaxed);
+                }
             }
             // A resize can change the bounds of the whole desktop for every connected pointer.
             Some("window") => {
@@ -436,8 +495,6 @@ fn send(
         let (head, size) = ws::header(ws::BINARY, payload.len());
         connection.write_slices(&[&head[..size], payload]).map(|()| payload.len() as u64)
     };
-    #[cfg(target_os = "linux")]
-    let mut congestion = connection.congestion();
     let ceiling = told.ceiling.load(Ordering::Relaxed);
     let mut controller = Controller::new(Instant::now(), ceiling, 0);
     let (mut written, mut patience) = (0, LOOK);
@@ -473,13 +530,13 @@ fn send(
         let mut udp = datagrams.as_mut().filter(|_| by_udp);
         let patient = Duration::from_millis(shared.patience.load(Ordering::Relaxed).into());
         let room = match &mut udp {
-            Some(udp) => udp.has_room(before, offer, patient),
+            Some(udp) => udp.has_room(before, &controller, patient),
             None => controller.tcp_room(before, written, report, patient),
         };
         let available = if room {
             Room::All
         } else {
-            patience = patience.min(PROBE_LOOK);
+            patience = patience.min(SHORT_LOOK);
             if by_udp { Room::TcpOnly } else { Room::Priority }
         };
         let mut left = 0; // frames that leave in this round
@@ -509,8 +566,6 @@ fn send(
             }
         }
         frames += left;
-        #[cfg(target_os = "linux")]
-        congestion.review(now);
         let (coarse, held_up) = (shared.coarse.swap(0, Ordering::Relaxed), outbox.take_held_up());
         let ceiling = told.ceiling.load(Ordering::Relaxed);
         let (sent, received, round_trip, swing, lost_bytes) = match udp.as_mut().and_then(|udp| udp.measure(now)) {
@@ -562,7 +617,7 @@ fn send(
             }
         }
         patience = if verdict.probing {
-            PROBE_LOOK
+            SHORT_LOOK
         } else if udp.as_ref().is_some_and(|udp| udp.behind()) {
             datagrams::ASKED
         } else {
@@ -577,7 +632,17 @@ fn send(
                 send = sending.as_secs_f64() * 1000.0 / frames as f64;
             }
             let tenths = |milliseconds: f64| (milliseconds * 10.0).round() / 10.0;
-            outbox.push_json(&json!(["stats", tenths(encode), tenths(send), verdict.kbps, verdict.held_back]));
+            let encoder_info = shared.encoder_info.lock().map(|s| s.clone()).unwrap_or_default();
+            let loss_pct = udp.as_ref().map_or(0.0, |u| tenths(u.lately * 100.0));
+            outbox.push_json(&json!([
+                "stats",
+                tenths(encode),
+                tenths(send),
+                verdict.kbps,
+                verdict.held_back,
+                encoder_info,
+                loss_pct
+            ]));
             // A permission can be given or taken while the session runs: the client is told when it changes.
             let current_problems = input.problems();
             if current_problems != problems {
@@ -585,18 +650,6 @@ fn send(
                 outbox.push_json(&json!(["problems", problems]));
             }
             (reported, frames, sending) = (now, 0, Duration::ZERO);
-        }
-        // Padding waits for room as video does, or it would keep the link full and the video out.
-        if verdict.padding > 0 && room {
-            let due = verdict.padding.min(PADDING_PIECE);
-            match &mut udp {
-                Some(udp) => {
-                    let size = udp.link.room();
-                    udp.send((0..due.div_ceil(size)).map(|_| padding(size)), kbps, offer);
-                }
-                None => written += write_binary(&padding(due))?,
-            }
-            patience = Duration::ZERO; // more may be due, but what the outbox holds by now goes first
         }
     }
     Ok(())
@@ -607,35 +660,6 @@ fn tell_scale(outbox: &Outbox, screen: &VirtualScreen) {
     if let Some(percent) = screen.scale_percent() {
         outbox.push_json(&json!(["scale", percent]));
     }
-}
-
-/// A padding message of `length` bytes. They are noise: a tunnel that compresses cannot shrink them and so make
-/// the link look faster than video will find it.
-fn padding(length: usize) -> Vec<u8> {
-    use ring::rand::SecureRandom;
-    thread_local! {
-        static SEED: std::cell::Cell<u64> = std::cell::Cell::new({
-            let mut bytes = [0u8; 8];
-            let _ = ring::rand::SystemRandom::new().fill(&mut bytes);
-            u64::from_ne_bytes(bytes)
-        });
-    }
-    let total = length.max(1);
-    let mut message = Vec::with_capacity(total + 1); // leave 1 byte capacity for QUIC SESSION prefix
-    message.resize(total, ws::PADDING);
-    let mut state = SEED.with(|seed| {
-        let next = seed.get().wrapping_add(0x9E37_79B9_7F4A_7C15);
-        seed.set(next);
-        next
-    });
-    for chunk in message[1..].chunks_mut(8) {
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        let bytes = (z ^ (z >> 31)).to_ne_bytes();
-        chunk.copy_from_slice(&bytes[..chunk.len()]);
-    }
-    message
 }
 
 #[cfg(test)]
@@ -655,13 +679,5 @@ mod tests {
         {
             assert_eq!(read(&login.to_string()), Some(login));
         }
-    }
-
-    #[test]
-    fn padding_is_marked_and_does_not_repeat() {
-        let (first, second) = (padding(4096), padding(4096));
-        assert_eq!(first[0], ws::PADDING);
-        assert_eq!(first.len(), 4096);
-        assert_ne!(first, second);
     }
 }

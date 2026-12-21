@@ -13,17 +13,21 @@ mod cursor;
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat};
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Texture2D,
+    ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, SetEvent, SetWaitableTimer,
+    TIMER_ALL_ACCESS, WaitForMultipleObjects,
+};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::core::{Interface, factory};
@@ -40,6 +44,59 @@ const CHECK_DISPLAYS: Duration = Duration::from_millis(250);
 /// loop waits for the next one before it looks at the stream and the displays again.
 const FIRST_PICTURE: Duration = Duration::from_secs(2);
 const LONGEST_WAIT: Duration = Duration::from_millis(50);
+const CURSOR_WAIT: Duration = Duration::from_millis(16);
+
+struct HighResWaiter {
+    timer: HANDLE,
+    event: HANDLE,
+}
+
+unsafe impl Send for HighResWaiter {}
+unsafe impl Sync for HighResWaiter {}
+
+impl HighResWaiter {
+    fn new() -> Option<Self> {
+        unsafe {
+            let timer =
+                CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).ok()?;
+            let Ok(event) = CreateEventW(None, false, false, None) else {
+                let _ = CloseHandle(timer);
+                return None;
+            };
+            Some(Self { timer, event })
+        }
+    }
+
+    fn wake(&self) {
+        unsafe {
+            let _ = SetEvent(self.event);
+        }
+    }
+
+    fn wait(&self, dur: Duration) {
+        if dur.is_zero() {
+            return;
+        }
+        let due_100ns = -((dur.as_nanos() / 100).max(1) as i64);
+        unsafe {
+            if SetWaitableTimer(self.timer, &due_100ns, 0, None, None, false).is_ok() {
+                let handles = [self.timer, self.event];
+                let _ = WaitForMultipleObjects(&handles, false, u32::MAX);
+            } else {
+                thread::park_timeout(dur);
+            }
+        }
+    }
+}
+
+impl Drop for HighResWaiter {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.event);
+            let _ = CloseHandle(self.timer);
+        }
+    }
+}
 
 // Windows stamps frames in 100 ns units on the performance counter clock.
 pub(crate) fn move_time() -> u64 {
@@ -88,6 +145,10 @@ pub fn run(stream: &mut Stream) -> Result<(), String> {
     }
     .map_err(failed("no Direct3D device"))?;
     let (device, context) = (device.unwrap(), context.unwrap());
+    // Protect the shared D3D11 context so hardware encoders can import textures from other threads.
+    if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+        let _ = unsafe { mt.SetMultithreadProtected(true) };
+    }
     let monitor = unsafe { output.GetDesc() }.map_err(failed("the output"))?.Monitor;
     capture(stream, &screen, monitor, &device, &context)
         .map_err(|error| format!("the screen cannot be captured: {error}"))
@@ -135,10 +196,12 @@ fn capture(
 
     // Each notification replaces any unread frame. Encoding a slow frame never builds a capture backlog.
     let latest = Arc::new(Mutex::new(None));
+    let waiter = HighResWaiter::new().map(Arc::new);
     let worker = thread::current();
     // Releasing the mailbox returns its last frame before the session and pool are closed.
     let pending = Arc::downgrade(&latest);
     let woken = worker.clone();
+    let wake_frame = waiter.clone();
     let shared = stream.shared.clone();
     capture.pool.FrameArrived(&TypedEventHandler::new(
         move |pool: windows::core::Ref<Direct3D11CaptureFramePool>, _| {
@@ -157,17 +220,39 @@ fn capture(
             if let Some((Ok(skipped), _)) = pending.lock().unwrap().replace((frame, movement)) {
                 let _ = skipped.Close();
             }
-            woken.unpark();
+            if let Some(w) = &wake_frame {
+                w.wake();
+            } else {
+                woken.unpark();
+            }
             Ok(())
         },
     ))?;
     let closed = Arc::new(AtomicBool::new(false));
     let ended = Arc::clone(&closed);
+    let wake_close = waiter.clone();
     item.Closed(&TypedEventHandler::new(move |_, _| {
         ended.store(true, Ordering::Relaxed);
-        worker.unpark();
+        if let Some(w) = &wake_close {
+            w.wake();
+        } else {
+            worker.unpark();
+        }
         Ok(())
     }))?;
+    if let Some(w) = waiter.clone() {
+        stream.shared.set_input_wake(Some(Arc::new(move || w.wake())));
+    } else {
+        let w = thread::current();
+        stream.shared.set_input_wake(Some(Arc::new(move || w.unpark())));
+    }
+    struct ClearWake(Arc<crate::capture::Shared>);
+    impl Drop for ClearWake {
+        fn drop(&mut self) {
+            self.0.set_input_wake(None);
+        }
+    }
+    let _clear_wake = ClearWake(stream.shared.clone());
     capture.session.StartCapture()?;
 
     let started = Instant::now();
@@ -177,6 +262,9 @@ fn capture(
     let mut movement = 0;
     let mut cursor = LocalCursor::default();
     while stream.wanted() && !closed.load(Ordering::Relaxed) {
+        if stream.sync_screen() {
+            break;
+        }
         let now = Instant::now();
         if now >= check_displays {
             if !same_display(stream, screen)? {
@@ -194,19 +282,47 @@ fn capture(
             }
             let surface: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
             let texture: ID3D11Texture2D = unsafe { surface.GetInterface() }?;
-            if staging.is_none() {
-                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                unsafe { texture.GetDesc(&mut desc) };
-                desc.Usage = D3D11_USAGE_STAGING;
-                desc.BindFlags = 0;
-                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-                desc.MiscFlags = 0;
-                unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) }?;
+            let mut imported = false;
+            if stream.can_import_gpu() {
+                imported = stream.gpu_import_picture(
+                    texture.as_raw(),
+                    size.Width.max(0) as usize,
+                    size.Height.max(0) as usize,
+                    tag,
+                );
             }
-            unsafe { context.CopyResource(staging.as_ref().unwrap(), &texture) };
+            if !imported {
+                if staging.is_none() {
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { texture.GetDesc(&mut desc) };
+                    desc.Usage = D3D11_USAGE_STAGING;
+                    desc.BindFlags = 0;
+                    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                    desc.MiscFlags = 0;
+                    unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) }?;
+                }
+                unsafe { context.CopyResource(staging.as_ref().unwrap(), &texture) };
+            }
             movement = tag;
             frame.Close()?;
             due = next_frame(due, now, stream.frame_interval());
+            if imported {
+                if !stream.settings.cursor {
+                    cursor.update(stream, monitor);
+                }
+                let _ = stream.refine();
+                let max_wait = if stream.settings.cursor { LONGEST_WAIT } else { CURSOR_WAIT };
+                let mut wait = stream.patience().min(max_wait);
+                if latest.lock().unwrap().is_some() {
+                    wait = wait.min(due.saturating_duration_since(Instant::now()));
+                }
+                if let Some(w) = &waiter {
+                    w.wait(wait);
+                } else {
+                    thread::park_timeout(wait);
+                }
+                continue;
+            }
         }
         if let Some(texture) = &staging {
             if !stream.settings.cursor {
@@ -219,11 +335,16 @@ fn capture(
         } else if started.elapsed() >= FIRST_PICTURE {
             return Err("no first frame from Windows Graphics Capture".into());
         }
-        let mut wait = stream.patience().min(LONGEST_WAIT);
+        let max_wait = if stream.settings.cursor { LONGEST_WAIT } else { CURSOR_WAIT };
+        let mut wait = stream.patience().min(max_wait);
         if latest.lock().unwrap().is_some() {
             wait = wait.min(due.saturating_duration_since(Instant::now()));
         }
-        thread::park_timeout(wait);
+        if let Some(w) = &waiter {
+            w.wait(wait);
+        } else {
+            thread::park_timeout(wait);
+        }
     }
     Ok(())
 }

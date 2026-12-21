@@ -6,8 +6,9 @@
    prediction are off. */
 #include "vaapi.h"
 
-/* Main profile at level 5.0, the main tier: pictures of up to 8912896 luma samples, 4096x2176. */
+/* Main and Main 10 profiles at level 5.0, the main tier: pictures of up to 8912896 luma samples, 4096x2176. */
 #define PROFILE_MAIN 1
+#define PROFILE_MAIN10 2
 #define LEVEL 150
 #define MOST_SAMPLES 8912896
 /* The blocks where the driver does not say, in log2 of pixels. */
@@ -70,12 +71,12 @@ static void configure(struct vaapi *encoder)
 }
 
 /* profile_tier_level, as the VPS and SPS both carry it: progressive frames only. */
-static void write_profile(struct bits *bits)
+static void write_profile(struct bits *bits, int bit10)
 {
-    bits_put(bits, 0, 2);            /* general_profile_space */
-    bits_put(bits, 0, 1);            /* general_tier_flag: main */
-    bits_put(bits, PROFILE_MAIN, 5); /* general_profile_idc */
-    bits_put(bits, 0x60000000, 32);  /* general_profile_compatibility_flag[1] and [2]: Main, and Main 10 */
+    bits_put(bits, 0, 2);                                    /* general_profile_space */
+    bits_put(bits, 0, 1);                                    /* general_tier_flag: main */
+    bits_put(bits, bit10 ? PROFILE_MAIN10 : PROFILE_MAIN, 5); /* general_profile_idc */
+    bits_put(bits, bit10 ? 0x20000000 : 0x60000000, 32);     /* general_profile_compatibility_flag[1..2] */
     bits_put(bits, 1, 1);            /* general_progressive_source_flag */
     bits_put(bits, 0, 1);            /* general_interlaced_source_flag */
     bits_put(bits, 1, 1);            /* general_non_packed_constraint_flag */
@@ -106,7 +107,7 @@ static void write_vps(struct vaapi *encoder)
     bits_put(&vps, 0, 3);      /* vps_max_sub_layers_minus1 */
     bits_put(&vps, 1, 1);      /* vps_temporal_id_nesting_flag */
     bits_put(&vps, 0xFFFF, 16); /* vps_reserved_0xffff_16bits */
-    write_profile(&vps);
+    write_profile(&vps, encoder->bit10);
     write_ordering(&vps);
     bits_put(&vps, 0, 6); /* vps_max_layer_id */
     bits_put_ue(&vps, 0); /* vps_num_layer_sets_minus1 */
@@ -124,14 +125,14 @@ static void write_sps(struct vaapi *encoder)
     bits_put(&sps, 0, 4); /* sps_video_parameter_set_id */
     bits_put(&sps, 0, 3); /* sps_max_sub_layers_minus1 */
     bits_put(&sps, 1, 1); /* sps_temporal_id_nesting_flag */
-    write_profile(&sps);
+    write_profile(&sps, encoder->bit10);
     bits_put_ue(&sps, 0); /* sps_seq_parameter_set_id */
     bits_put_ue(&sps, 1); /* chroma_format_idc: 4:2:0 */
     bits_put_ue(&sps, encoder->coded_width);
     bits_put_ue(&sps, encoder->coded_height);
     vaapi_crop(&sps, encoder); /* conformance_window_flag and offsets */
-    bits_put_ue(&sps, 0); /* bit_depth_luma_minus8 */
-    bits_put_ue(&sps, 0); /* bit_depth_chroma_minus8 */
+    bits_put_ue(&sps, encoder->bit10 ? 2 : 0); /* bit_depth_luma_minus8 */
+    bits_put_ue(&sps, encoder->bit10 ? 2 : 0); /* bit_depth_chroma_minus8 */
     bits_put_ue(&sps, LOG2_MAX_POC_LSB - 4);
     write_ordering(&sps);
     bits_put_ue(&sps, encoder->hevc.log2_min_cb - 3);
@@ -219,7 +220,7 @@ static void write_headers(struct vaapi *encoder)
 static int add_sequence(struct vaapi *encoder, VABufferID *buffers, int *count)
 {
     VAEncSequenceParameterBufferHEVC sequence = {
-        .general_profile_idc = PROFILE_MAIN,
+        .general_profile_idc = encoder->bit10 ? PROFILE_MAIN10 : PROFILE_MAIN,
         .general_level_idc = LEVEL,
         .intra_period = NO_PERIOD,
         .intra_idr_period = NO_PERIOD,
@@ -228,6 +229,8 @@ static int add_sequence(struct vaapi *encoder, VABufferID *buffers, int *count)
         .pic_height_in_luma_samples = encoder->coded_height,
         .seq_fields.bits = {
             .chroma_format_idc = 1,
+            .bit_depth_luma_minus8 = encoder->bit10 ? 2 : 0,
+            .bit_depth_chroma_minus8 = encoder->bit10 ? 2 : 0,
             .amp_enabled_flag = encoder->hevc.amp,
         },
         .log2_min_luma_coding_block_size_minus3 = encoder->hevc.log2_min_cb - 3,

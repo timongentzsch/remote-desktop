@@ -70,11 +70,29 @@ fn capture(stream: Stream) -> Result<Stream, String> {
         frame_pending: false,
         due: Instant::now(),
     };
+    let wake = crate::platform::unix::fd::Waker::new().ok().map(std::sync::Arc::new);
+    struct ClearWake(std::sync::Arc<crate::capture::Shared>);
+    impl Drop for ClearWake {
+        fn drop(&mut self) {
+            self.0.set_input_wake(None);
+        }
+    }
+    let _clear_wake = wake.as_ref().map(|w| {
+        let w = w.clone();
+        capture.stream.shared.set_input_wake(Some(std::sync::Arc::new(move || w.wake())));
+        ClearWake(capture.stream.shared.clone())
+    });
     capture.request_frame(&queue);
     while capture.stream.wanted() {
+        if capture.stream.sync_screen() {
+            break;
+        }
         capture.request_frame(&queue);
         let limit = capture.wait_limit();
-        compositor::turn(&mut events, &mut capture, None, limit)?;
+        compositor::turn(&mut events, &mut capture, wake.as_ref().map(|w| w.fd()), limit)?;
+        if let Some(w) = &wake {
+            w.settle();
+        }
         if capture.stream.refine() {
             break; // each new capture session supplies the first frame without waiting for damage
         }
@@ -229,7 +247,7 @@ impl Capture {
             return;
         }
         let now = Instant::now();
-        if now < self.due {
+        if now + Duration::from_micros(1500) < self.due {
             return;
         }
         let interval = self.stream.frame_interval();
