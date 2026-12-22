@@ -159,6 +159,22 @@ fn share(inbox: &Inbox, shared: &Shared, mut copied: Copied) -> Result<(), Failu
         }
         events.wait(&x, Some(inbox.waker()), super::LOOK)?;
     }
+    // An X11 clipboard is gone with its owner: what the client copied stays for pasting until something else is.
+    if x.get_selection_owner(atoms.clipboard)?.reply()?.owner == window {
+        std::thread::spawn(move || {
+            while let Ok(event) = x.wait_for_event() {
+                match event {
+                    Event::SelectionRequest(request) => {
+                        if answer(&x, &request, &atoms, own.as_ref()).and_then(|()| Ok(x.flush()?)).is_err() {
+                            return;
+                        }
+                    }
+                    Event::SelectionClear(_) => return,
+                    _ => {}
+                }
+            }
+        });
+    }
     Ok(())
 }
 

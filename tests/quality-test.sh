@@ -13,8 +13,9 @@ grep encoding /tmp/host.log
 # the last frame of the stream against the screenshot; one twice as high carries full colour detail stacked
 rows=$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of csv=p=0 /tmp/out.flv)
 if [ "$rows" = "$((height * 2))" ]; then
-  # Keep only the final frame, without duplicating frames to fill gaps between refinements.
-  ffmpeg -v error -i /tmp/out.flv -fps_mode passthrough -f rawvideo -pix_fmt yuvj420p - | tail -c $((width * height * 3)) >/tmp/last.yuv
+  # Keep only the final frame, without duplicating frames to fill gaps between refinements. A stream that began
+  # with reduced colour had half the rows, to which ffmpeg would shrink the later frames.
+  ffmpeg -v error -i /tmp/out.flv -fps_mode passthrough -vf "scale=$width:$rows" -f rawvideo -pix_fmt yuvj420p - | tail -c $((width * height * 3)) >/tmp/last.yuv
   python3 unstack.py "$width" "$height" /tmp/last.yuv /tmp/last444.yuv
   ffmpeg -v error -y -f rawvideo -pix_fmt yuvj444p -s "$size" -i /tmp/last444.yuv \
     -vf scale=in_color_matrix=bt709:in_range=full:out_range=full,format=rgb24 /tmp/last.png
