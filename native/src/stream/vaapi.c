@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include "cqp.h"
 #include "vaapi.h"
@@ -31,6 +32,10 @@
 #define BALANCED_PIXELS_PER_SECOND (1920LL * 1280 * 60)
 #define BALANCED 4
 #define FASTEST 7
+/* A frame may take this share of the time between two, one in so many: the client sees it that much later. */
+#define ENCODE_SHARE 2
+/* How many frames the measured encoding time is averaged over. */
+#define TIMED_FRAMES 8
 /* The coarsest quantiser; and how much smaller a frame comes out a quantiser step coarser, about: six steps
    halve it, so 2^(1/6). */
 #define MOST_QP 51
@@ -205,20 +210,42 @@ int vaapi_add_packed(struct vaapi *encoder, unsigned kind, const uint8_t *nal, i
     return vaapi_add(encoder, VAEncPackedHeaderDataBufferType, nal, (bits + 7) / 8, buffers, count);
 }
 
+static double now_ns(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec * 1e9 + now.tv_nsec;
+}
+
+/* Balanced motion estimation, unless the picture is too large for it or this GPU turned out too slow. */
+static int choose_speed(const struct vaapi *encoder)
+{
+    int64_t rate = (int64_t)encoder->width * encoder->height * encoder->base.fps;
+    int quick = encoder->balanced_ns * encoder->base.fps * ENCODE_SHARE <= 1e9;
+    return rate <= BALANCED_PIXELS_PER_SECOND && quick ? BALANCED : FASTEST;
+}
+
+/* The sequence with the driver's speed, which Intel's driver takes from one frame to the next only along with
+   the sequence. The same sequence again needs no IDR. */
+static int add_sequence(struct vaapi *encoder, int speed, VABufferID *buffers, int *count)
+{
+    VAEncMiscParameterBufferQualityLevel level = { .quality_level = speed };
+    if (encoder->codec->add_sequence(encoder, buffers, count) < 0)
+        return -1;
+    return vaapi_add_misc(encoder, VAEncMiscParameterTypeQualityLevel, &level, sizeof level, buffers, count);
+}
+
 /* What goes with an IDR: the sequence, the driver's speed, and the parameter sets, all of which head the
    sequence, as ffmpeg's encoders give them too. */
-static int add_idr(struct vaapi *encoder, VABufferID *buffers, int *count)
+static int add_idr(struct vaapi *encoder, int speed, VABufferID *buffers, int *count)
 {
-    int balanced = (int64_t)encoder->width * encoder->height * encoder->base.fps <= BALANCED_PIXELS_PER_SECOND;
-    VAEncMiscParameterBufferQualityLevel speed = { .quality_level = balanced ? BALANCED : FASTEST };
     uint8_t joined[MOST_PARAMETER_SETS * BITS_ROOM * 2];
     int size = 0;
     for (int at = 0; at < encoder->header_count; at++) {
         memcpy(joined + size, encoder->headers[at], encoder->header_sizes[at]);
         size += encoder->header_sizes[at];
     }
-    if (encoder->codec->add_sequence(encoder, buffers, count) < 0
-        || vaapi_add_misc(encoder, VAEncMiscParameterTypeQualityLevel, &speed, sizeof speed, buffers, count) < 0
+    if (add_sequence(encoder, speed, buffers, count) < 0
         || vaapi_add_packed(encoder, VAEncPackedHeaderSequence, joined, size * 8, buffers, count) < 0)
         return -1;
     return 0;
@@ -302,9 +329,12 @@ static int choose_qp(const struct vaapi *encoder, double share)
    size, or -1. */
 static int encode_at(struct vaapi *encoder, int idr, int current, int qp)
 {
-    int size = -1, count = 0;
+    int size = -1, count = 0, speed = choose_speed(encoder);
+    double began = now_ns();
     VABufferID buffers[MOST_BUFFERS];
-    if ((idr && add_idr(encoder, buffers, &count) < 0) || encoder->codec->add_frame(encoder, idr, current, qp, buffers, &count) < 0)
+    if ((idr && add_idr(encoder, speed, buffers, &count) < 0)
+        || (!idr && speed != encoder->speed && add_sequence(encoder, speed, buffers, &count) < 0)
+        || encoder->codec->add_frame(encoder, idr, current, qp, buffers, &count) < 0)
         goto done;
     if (va.vaBeginPicture(display, encoder->context, encoder->surfaces[INPUT]) != VA_STATUS_SUCCESS)
         goto done;
@@ -315,6 +345,9 @@ static int encode_at(struct vaapi *encoder, int idr, int current, int qp)
     if (va.vaSyncSurface(display, encoder->surfaces[INPUT]) != VA_STATUS_SUCCESS
         || va.vaMapBuffer(display, encoder->coded, (void **)&segment) != VA_STATUS_SUCCESS)
         goto done;
+    encoder->speed = speed;
+    if (speed == BALANCED)
+        encoder->balanced_ns += (now_ns() - began - encoder->balanced_ns) / TIMED_FRAMES;
     /* Convert a single segment directly from the mapping, without a staging copy. */
     if (segment && !segment->next) {
         size = nal_length_prefixed(&encoder->unit, segment->buf, segment->size, encoder->codec->codec);

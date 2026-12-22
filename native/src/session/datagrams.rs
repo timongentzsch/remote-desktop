@@ -141,20 +141,20 @@ impl<'a> Datagrams<'a> {
         }
     }
 
-    pub(super) fn send(&mut self, datagrams: impl IntoIterator<Item = Vec<u8>>, kbps: u32, offer: u32) -> usize {
-        let bytes = self.link.send(datagrams, kbps, offer);
+    pub(super) fn send(&mut self, datagrams: impl IntoIterator<Item = Vec<u8>>, kbps: u32, pace: u32) -> usize {
+        let bytes = self.link.send(datagrams, kbps, pace);
         self.written += bytes as u64;
         bytes
     }
 
-    /// Substitute parity for probe padding. Exclude it from the normal repair budget.
+    /// A probe adds parity as `surplus`, outside the normal repair budget.
     /// Prefix recovery frames with the piece number of their reference.
     pub(super) fn piece(
         &mut self,
         mut piece: Vec<u8>,
         frame: Option<Frame>,
         kbps: u32,
-        offer: u32,
+        pace: u32,
         surplus: f64,
         now: Instant,
     ) {
@@ -196,7 +196,7 @@ impl<'a> Datagrams<'a> {
         if standalone {
             self.link.discard_video();
         }
-        let took = self.send(datagrams, kbps, offer);
+        let took = self.send(datagrams, kbps, pace);
         if standalone {
             self.since = now + repair_delay(took, kbps);
         } else if !self.behind() {
@@ -208,7 +208,7 @@ impl<'a> Datagrams<'a> {
         self.pieces += 1;
     }
 
-    pub(super) fn sound(&mut self, message: Vec<u8>, kbps: u32, offer: u32, now: Instant) -> u64 {
+    pub(super) fn sound(&mut self, message: Vec<u8>, kbps: u32, pace: u32, now: Instant) -> u64 {
         let copies = if now < self.pair_until {
             3
         } else if self.loss > 0.0 {
@@ -219,7 +219,7 @@ impl<'a> Datagrams<'a> {
         let datagram = self.spoken.pack(message, self.link.room(), copies);
         let bytes = datagram.len() as u64;
         self.written += bytes;
-        self.link.send_sound(datagram, kbps, offer);
+        self.link.send_sound(datagram, kbps, pace);
         bytes
     }
 

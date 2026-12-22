@@ -31,7 +31,7 @@ pub fn run(inbox: &Inbox, shared: &Shared, mut copied: Copied) -> Result<(), Str
 
     let (mut own, mut last) = (None::<Clip>, None::<Clip>);
     while !shared.stop.load(Ordering::Relaxed) {
-        if let Some(signal) = mutter.signal(LOOK)? {
+        if let Some(signal) = mutter.signal(&session, LOOK)? {
             match signal.dynheader.member.as_deref() {
                 Some("SelectionOwnerChanged") => {
                     let change = signal.body.parser().get::<HashMap<String, Variant>>().map_err(unreadable)?;

@@ -53,7 +53,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for Capture {
         frame: &ZwlrScreencopyFrameV1,
         event: frame::Event,
         _: &(),
-        _: &Connection,
+        connection: &Connection,
         queue: &QueueHandle<Self>,
     ) {
         let copy = |state: &mut Self| {
@@ -92,9 +92,10 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for Capture {
                 } else {
                     screencopy.failures = 0;
                     let upside_down = screencopy.upside_down;
-                    state.frame_ready(upside_down);
+                    state.frame_ready(upside_down, connection, queue);
                 }
                 frame.destroy();
+                state.frame_pending = false;
                 state.frame_done(queue);
             }
             _ => {}

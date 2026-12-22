@@ -1,4 +1,4 @@
-//! Adapt bitrate to measured delivery and delay gradient without synthetic noise padding.
+//! Adapt bitrate to measured delivery and delay gradient.
 //! Uses QUIC acknowledgements on UDP and browser byte counts on TCP.
 
 use std::collections::VecDeque;
@@ -49,6 +49,12 @@ const REST_LIMIT: Duration = Duration::from_secs(30);
 const REPORT_INTERVAL: Duration = Duration::from_millis(50);
 const STALE_FEEDBACK: Duration = Duration::from_millis(500);
 const SHORTEST_MEASURE: Duration = Duration::from_millis(80);
+
+/// Datagrams leave at least this many times as fast as the rate, so that a frame does not take until the next.
+const PACE: u32 = 2;
+/// What has to get through cleanly before they may leave faster, and at how much loss they no longer do.
+const PACE_PROOF: u64 = 32 * 1024;
+const PACE_LOSS: f64 = 0.01;
 
 /// Allow a burst between UDP acknowledgements.
 pub(crate) const UDP_HEADROOM: u64 = 32 * 1024;
@@ -127,8 +133,9 @@ pub struct Reading {
 
 pub struct Verdict {
     pub kbps: u32,
-    pub offer: u32,
-    pub padding: usize,
+    /// How fast datagrams may leave, in kbit/s: a frame after a pause then arrives as soon as the link allows,
+    /// however low the rate is.
+    pub pace: u32,
     pub probing: bool,
     pub surplus: f64,
     pub held_back: bool,
@@ -230,6 +237,7 @@ impl Window {
 
 pub struct Controller {
     kbps: u32,
+    pace: u32,
     ceiling: u32,
     state: State,
     limited: bool,
@@ -253,6 +261,7 @@ impl Controller {
     pub fn new(now: Instant, ceiling: u32, written: u64) -> Self {
         Self {
             kbps: start(ceiling),
+            pace: 0,
             ceiling,
             state: State::Startup,
             limited: false,
@@ -488,6 +497,9 @@ impl Controller {
             || win_deficit
             || (confirmed && queued && (deficit || q_delay > late_limit));
 
+        if overuse || r.lost.is_none_or(|lost| lost > PACE_LOSS) {
+            self.pace = 0;
+        }
         if overuse && (r.now >= self.drain_until || shedding || backed_up) {
             self.enter_drain(r, arrived, written, backed_up, shedding, q_delay > queue_warn);
         } else if self.state == State::Drain {
@@ -508,6 +520,9 @@ impl Controller {
                     self.backoff = REST_INITIAL;
                 }
             }
+            if q_delay <= queue_warn / 2 && r.written.saturating_sub(self.window.written) >= PACE_PROOF {
+                self.pace = self.pace().saturating_mul(3) / 2;
+            }
             self.advance_growth(r, (base, q_delay, queue_warn), (busy, coarse), arrived);
             self.window = Window::from_reading(r);
         }
@@ -516,13 +531,17 @@ impl Controller {
         let surplus = if r.lost.is_some() && r.now < self.surplus_until && below { 0.25 } else { 0.0 };
         Verdict {
             kbps: self.kbps,
-            offer: self.kbps,
-            padding: 0,
+            pace: self.pace(),
             probing: r.now < self.surplus_until,
             surplus,
             held_back: self.limited && below,
             climbing: (self.state == State::Startup || r.now < self.surplus_until) && below && !self.limited,
         }
+    }
+
+    /// No faster than the client's ceiling or the rate the link last failed at.
+    fn pace(&self) -> u32 {
+        self.pace.min(self.prev_cap.unwrap_or(HIGHEST)).min(self.ceiling).max(self.kbps * PACE)
     }
 
     fn step_span(&self, base_rtt: Duration) -> Duration {
@@ -744,6 +763,32 @@ mod tests {
     }
 
     #[test]
+    fn datagrams_leave_faster_once_the_link_proved_it_and_not_after_loss() {
+        let start = Instant::now();
+        let run = |chunk: u64, ceiling: u32| {
+            let mut c = Controller::new(start, ceiling, 0);
+            let (mut sent, mut now) = (0, start);
+            let mut v = c.step(&Reading { ceiling, ..udp(now, 0) });
+            for _ in 0..160 {
+                now += Duration::from_millis(25);
+                sent += chunk;
+                v = c.step(&Reading { written: sent, ceiling, ..udp(now, sent) });
+            }
+            (c, v, now, sent)
+        };
+        // A tenth of the starting rate: not enough to raise it, yet enough to show that the link is clean.
+        let (mut c, v, now, sent) = run(3 * 1024, HIGHEST);
+        assert_eq!(v.kbps, START);
+        assert!(v.pace > 5 * v.kbps, "{}", v.pace);
+        let lossy = Reading { written: sent, lost: Some(0.02), ..udp(now + Duration::from_millis(25), sent) };
+        let v = c.step(&lossy);
+        assert_eq!(v.pace, v.kbps * PACE);
+        // A few small updates prove nothing, and a ceiling holds.
+        assert_eq!(run(100, HIGHEST).1.pace, START * PACE);
+        assert_eq!(run(3 * 1024, 5_000).1.pace, START * PACE);
+    }
+
+    #[test]
     fn route_switch_from_lan_to_derp_rebases_base_rtt() {
         let start = Instant::now();
         let mut c = Controller::new(start, HIGHEST, 0);
@@ -769,7 +814,7 @@ mod tests {
     }
 
     #[test]
-    fn lan_startup_ramps_quickly_without_padding() {
+    fn lan_startup_ramps_quickly() {
         let start = Instant::now();
         let mut c = Controller::new(start, HIGHEST, 0);
         let mut sent = 0u64;
@@ -783,7 +828,6 @@ mod tests {
                 coarse: 1,
                 ..udp(now, sent)
             });
-            assert_eq!(v.padding, 0);
         }
         assert!(v.kbps >= 25_000, "expected fast LAN ramp, got {}", v.kbps);
     }

@@ -14,7 +14,8 @@ View only is sufficient for inspection. Never enable or upgrade your own access.
    zoom and the physical display resolution do not change these coordinates.
    For fine detail pass `region` with `x`, `y`, `width` and `height` to `screenshot`.
    Always send input in the full image's coordinates.
-2. Use a single tool for an isolated input. For a short, predictable group, call
+2. Every input returns the settled screen, so do not call `screenshot` after it.
+   Use a single tool for an isolated input. For a short, predictable group, call
    `sequence` with an ordered `actions` array. Use the tool names as step types.
    Use `modifiers` for modified clicks, scrolls or drags, `via` for drag waypoints
    and `press` with `ms` for a short hold. The server returns a completed count
@@ -30,6 +31,8 @@ within the same grant. Avoid polling in a tight loop. If the user enabled video
 and the tool is present, call `watch` before and after a broad visual change.
 It may miss small updates. Verify decisions against a fresh MCP screenshot.
 Never start recording or forwarding the feed.
+
+In `type_text` a line break presses Enter, which can submit a form or run a command.
 
 For example, after confirming that the intended Mac document has focus, open Find.
 

@@ -11,9 +11,13 @@ use std::time::Duration;
 pub(super) const MAX_SCROLL: i64 = 4000;
 pub(super) const MAX_ACTIONS: usize = 8;
 pub(super) const MAX_WAIT_MS: u64 = 1000;
+/// Characters of a call, typed in pieces of `typing::MOST`.
+pub(super) const MAX_TEXT: usize = 4000;
 pub(super) const MAX_VIA: usize = 64;
 const DRAG_STEPS: usize = 20;
 const STEP: Duration = Duration::from_millis(12);
+const ENTER: u16 = 28;
+const TAB: u16 = 15;
 const MAX_CHORD: usize = 5;
 
 type Point = (i32, i32);
@@ -77,7 +81,21 @@ impl Access {
         self.ensure_active(host)?;
         let _keys = Held::new(input, &action.held);
         match action.kind {
-            Step::Type(ref value) => input.text(value),
+            Step::Type(ref value) => {
+                for piece in value.split_inclusive(['\n', '\t']) {
+                    let text = piece.trim_end_matches(['\n', '\t']);
+                    for part in text.chars().collect::<Vec<_>>().chunks(typing::MOST) {
+                        input.text(&part.iter().collect::<String>());
+                        input.typed();
+                        self.ensure_active(host)?;
+                    }
+                    match piece.as_bytes().last() {
+                        Some(b'\n') => drop(Held::new(input, &[ENTER])),
+                        Some(b'\t') => drop(Held::new(input, &[TAB])),
+                        _ => {}
+                    }
+                }
+            }
             Step::Move(point) => {
                 move_to(point);
             }
@@ -134,7 +152,8 @@ fn parse_action(name: Option<&str>, args: &Value, (width, height): (usize, usize
     let kind = match name {
         "type_text" => {
             let Some(Value::String(text)) = fields.remove("text") else { return Err("Invalid text.".into()) };
-            if text.is_empty() || text.chars().count() > typing::MOST || text.contains(char::is_control) {
+            let typeable = |c: char| !c.is_control() || matches!(c, '\n' | '\t');
+            if text.is_empty() || text.chars().count() > MAX_TEXT || !text.chars().all(typeable) {
                 return Err("Invalid text.".into());
             }
             Step::Type(text)
@@ -228,8 +247,8 @@ fn shortcut(keys: &str) -> Result<Vec<u16>, String> {
             "alt" | "option" => ALT,
             "shift" => typing::SHIFT,
             "meta" | "cmd" | "super" => META,
-            "enter" | "return" => 28,
-            "tab" => 15,
+            "enter" | "return" => ENTER,
+            "tab" => TAB,
             "esc" | "escape" => 1,
             "space" => 57,
             "backspace" => 14,
@@ -299,6 +318,15 @@ mod tests {
         }
         for actions in [vec![], vec![first; MAX_ACTIONS + 1]] {
             assert!(plan("sequence", &json!({"actions":actions}), frame).is_err());
+        }
+    }
+
+    #[test]
+    fn text_may_hold_line_breaks_and_tabs_but_no_other_control_characters() {
+        let typed = |text: &str| plan("type_text", &json!({"text":text}), (1280, 720));
+        assert!(typed("a\tb\n").is_ok() && typed(&"ü".repeat(MAX_TEXT)).is_ok());
+        for bad in ["", "\u{1b}[A", "a\r\n", &"a".repeat(MAX_TEXT + 1)] {
+            assert!(typed(bad).is_err());
         }
     }
 

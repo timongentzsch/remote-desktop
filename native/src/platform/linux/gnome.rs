@@ -46,12 +46,16 @@ impl Service {
         self.send(message)
     }
 
-    /// The service's next signal, waiting up to `limit` for one.
-    pub fn signal(&mut self, limit: Duration) -> Result<Option<MarshalledMessage>, String> {
-        match self.bus.wait_signal(Timeout::Duration(limit)) {
-            Ok(signal) => Ok(Some(signal)),
-            Err(Error::TimedOut) => Ok(None),
-            Err(error) => Err(lost(error)),
+    /// The next signal of one of the service's objects, waiting up to `limit` for one. Mutter tells everyone what
+    /// happens to anyone's: that another client's session closed says nothing about this one's.
+    pub fn signal(&mut self, object: &str, limit: Duration) -> Result<Option<MarshalledMessage>, String> {
+        loop {
+            match self.bus.wait_signal(Timeout::Duration(limit)) {
+                Ok(signal) if signal.dynheader.object.as_deref() != Some(object) => {}
+                Ok(signal) => return Ok(Some(signal)),
+                Err(Error::TimedOut) => return Ok(None),
+                Err(error) => return Err(lost(error)),
+            }
         }
     }
 

@@ -96,23 +96,25 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for Capture {
         frame: &ExtImageCopyCaptureFrameV1,
         event: frame::Event,
         _: &(),
-        _: &Connection,
+        connection: &Connection,
         queue: &QueueHandle<Self>,
     ) {
+        if !matches!(event, frame::Event::Ready | frame::Event::Failed { .. }) {
+            return;
+        }
+        // The session makes no other frame while this one exists.
+        frame.destroy();
+        state.frame_pending = false;
         match event {
-            frame::Event::Ready => state.frame_ready(false),
+            frame::Event::Ready => state.frame_ready(false, connection, queue),
             // The buffer no longer fits; the session announces the new size and a new one is made.
             frame::Event::Failed { reason: WEnum::Value(frame::FailureReason::BufferConstraints) } => {}
             // One on the GPU it could not copy into gives way to one in memory.
             frame::Event::Failed { .. } if matches!(state.pixels, Some(Pixels { store: Store::Gpu(_), .. })) => {
-                frame.destroy();
-                state.frame_pending = false;
                 return state.refuse_gpu(queue);
             }
-            frame::Event::Failed { .. } => state.fail("the compositor could not capture a frame"),
-            _ => return,
+            _ => state.fail("the compositor could not capture a frame"),
         }
-        frame.destroy();
         state.frame_done(queue);
     }
 }

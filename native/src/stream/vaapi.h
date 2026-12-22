@@ -81,6 +81,10 @@ struct vaapi {
        the buffer, and each frame empties it by its size. And the quantiser and size of the last frame. */
     double allowance;
     int last_qp, last_bits;
+    /* The motion estimation the driver was last told to use, and the time a frame takes with the balanced one,
+       averaged from 0 up so that no single slow frame rules it out. */
+    int speed;
+    double balanced_ns;
     /* Frames since the last IDR, which is numbered by idr_id. */
     uint32_t frames, idr_id;
     /* The frames the next may refer to, newest first: the one it refers to, then those kept besides (see

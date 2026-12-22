@@ -53,27 +53,27 @@ fn cast(stream: &Stream, connector: &str, cursor: u32) -> Result<(Service, u32),
         .call("/org/gnome/Mutter/ScreenCast", SERVICE, "CreateSession", &[gnome::options(Vec::new())])
         .map_err(|_| unavailable)?;
     let session = gnome::path(&session)?;
-    let made = match stream.settings.virtual_window {
+    let (cast, made) = match stream.settings.virtual_window {
         // The virtual monitor counts as one of the machine's, not as a remote one beside them.
         Some(window) => {
             let before = display_config::current()?;
             let options = vec![("cursor-mode", cursor.into()), ("is-platform", true.into())];
-            mutter.call(&session, SESSION, "RecordVirtual", &[gnome::options(options)])?;
-            Some((window, before))
+            let made = mutter.call(&session, SESSION, "RecordVirtual", &[gnome::options(options)])?;
+            (gnome::path(&made)?, Some((window, before)))
         }
         // Mutter knows a monitor by the name of its connector, which is the name its output goes by. An empty
         // name stands for the primary monitor.
         None => {
             let options = vec![("cursor-mode", cursor.into())];
-            mutter.call(&session, SESSION, "RecordMonitor", &[connector.into(), gnome::options(options)])?;
-            None
+            let made = mutter.call(&session, SESSION, "RecordMonitor", &[connector.into(), gnome::options(options)])?;
+            (gnome::path(&made)?, None)
         }
     };
     mutter.call(&session, SESSION, "Start", &[])?;
 
     // Mutter announces the stream's PipeWire node once the session has started.
     let node = loop {
-        let signal = mutter.signal(STARTING)?.ok_or("GNOME did not start the screen cast")?;
+        let signal = mutter.signal(&cast, STARTING)?.ok_or("GNOME did not start the screen cast")?;
         if signal.dynheader.member.as_deref() == Some("PipeWireStreamAdded") {
             break signal.body.parser().get::<u32>().map_err(gnome::unreadable)?;
         }

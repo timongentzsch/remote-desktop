@@ -30,7 +30,7 @@ echo "== sway: client size";            run rd-test-sway ./client-size-test.sh s
 echo "== sway: sessions in a row";      run rd-test-sway ./sessions-test.sh 20 "" 0.6 | grep "host exited\|encoding" | sort | uniq -c
 echo "== sway: two viewers";            run rd-test-sway ./two-viewers.sh | grep "$keep"
 echo "== sway: picture stops";          run rd-test-sway ./problems-test.sh
-echo "== sway: no input device";        timeout 200 docker run --rm --cap-add SYS_NICE -v "$PWD":/test rd-test-sway ./problems-test.sh 2>&1
+echo "== sway: no input device";        timeout 200 docker run --rm --cap-add SYS_NICE --tmpfs /run/user/0:mode=0700 -v "$PWD":/test rd-test-sway ./problems-test.sh 2>&1
 echo "== older sway: motion";           run rd-test-oldsway ./motion-test.sh sway 3000 8 "" | grep "$keep"
 echo "== older sway: bursts";           run rd-test-oldsway ./motion-test.sh sway 3000 8 '"cursor":"yes",' 0.7 | grep "$keep"
 echo "== older sway: clipboard";        run rd-test-oldsway ./clipboard-test.sh sway | grep "$keep"

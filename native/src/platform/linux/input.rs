@@ -3,7 +3,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 
 use super::typing::Typist;
@@ -99,6 +99,8 @@ struct Devices {
     devices: OnceLock<[File; 2]>,
     gamepad: OnceLock<File>,
     modifiers: AtomicU8,
+    /// How many texts, and keys after them, wait to be typed.
+    typing: AtomicUsize,
 }
 
 impl Devices {
@@ -114,10 +116,30 @@ impl Devices {
     }
 }
 
+/// What is typed in the background, in order.
+enum Typing {
+    Text(String),
+    Key(u16, bool),
+    /// Closes its channel once all before it is typed.
+    Done(mpsc::Sender<()>),
+}
+
 pub struct Input {
     inner: Arc<Devices>,
     /// Background thread that owns `Typist` so 30–60 ms `SETTLE` sleeps never block the WS reader thread.
-    typing_tx: OnceLock<mpsc::SyncSender<String>>,
+    typing_tx: OnceLock<mpsc::SyncSender<Typing>>,
+}
+
+/// Types `text`, as keys where the desktop takes no text or a modifier is held.
+fn type_out(typist: &mut Typist, devices: &Devices, text: &str) {
+    if devices.modifiers.load(Ordering::Relaxed) == 0 {
+        match typist.write(text) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => warn!("typed text goes by the keyboard's keys: {error}"),
+        }
+    }
+    typing::by_keys(text, typist.layout(), |code, down| devices.key(code, down));
 }
 
 impl Input {
@@ -129,6 +151,7 @@ impl Input {
                 devices: OnceLock::new(),
                 gamepad: OnceLock::new(),
                 modifiers: AtomicU8::new(0),
+                typing: AtomicUsize::new(0),
             }),
             typing_tx: OnceLock::new(),
         };
@@ -157,32 +180,54 @@ impl Input {
         if self.make().is_ok() { Vec::new() } else { vec![NO_DEVICES] }
     }
 
-    /// Presses or releases a key or, for codes from BTN_LEFT up, a pointer button.
+    /// Presses or releases a key or, for codes from BTN_LEFT up, a pointer button: after text still being typed,
+    /// so that Enter does not come before it.
     pub fn key(&self, code: u16, down: bool) {
-        self.inner.key(code, down);
+        if self.inner.typing.load(Ordering::Acquire) > 0
+            && let Some(tx) = self.typing_tx.get()
+        {
+            self.inner.typing.fetch_add(1, Ordering::AcqRel);
+            let _ = tx.send(Typing::Key(code, down));
+        } else {
+            self.inner.key(code, down);
+        }
     }
 
     /// Types text (see typing.rs) on a dedicated worker thread so compositor `SETTLE` sleeps never stall input.
     pub fn text(&self, text: &str) {
         let tx = self.typing_tx.get_or_init(|| {
-            let (tx, rx) = mpsc::sync_channel::<String>(64);
+            let (tx, rx) = mpsc::sync_channel::<Typing>(64);
             let inner = self.inner.clone();
             std::thread::spawn(move || {
                 let mut typist = Typist::open();
-                while let Ok(chunk) = rx.recv() {
-                    if inner.modifiers.load(Ordering::Relaxed) == 0 {
-                        match typist.write(&chunk) {
-                            Ok(true) => continue,
-                            Ok(false) => {}
-                            Err(error) => warn!("typed text goes by the keyboard's keys: {error}"),
+                while let Ok(next) = rx.recv() {
+                    match next {
+                        Typing::Text(text) => type_out(&mut typist, &inner, &text),
+                        Typing::Key(code, down) => inner.key(code, down),
+                        Typing::Done(done) => {
+                            drop(done);
+                            continue;
                         }
                     }
-                    typing::by_keys(&chunk, typist.layout(), |code, down| inner.key(code, down));
+                    inner.typing.fetch_sub(1, Ordering::AcqRel);
                 }
             });
             tx
         });
-        let _ = tx.try_send(text.to_owned());
+        self.inner.typing.fetch_add(1, Ordering::AcqRel);
+        if tx.try_send(Typing::Text(text.to_owned())).is_err() {
+            self.inner.typing.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Waits until the text given so far is typed.
+    pub fn typed(&self) {
+        let (done, typed) = mpsc::channel();
+        if let Some(tx) = self.typing_tx.get()
+            && tx.send(Typing::Done(done)).is_ok()
+        {
+            let _ = typed.recv();
+        }
     }
 
     /// Moves the pointer to a position given in 0..=65535 on each axis.

@@ -500,7 +500,7 @@ fn send(
     let (mut written, mut patience) = (0, LOOK);
     let (mut reported, mut frames, mut sending, mut send) = (Instant::now(), 0, Duration::ZERO, 0.0);
     let mut datagrams = link.map(Datagrams::new);
-    let (mut by_udp, mut kbps, mut offer) = (false, rate::start(ceiling), rate::start(ceiling));
+    let (mut by_udp, mut kbps, mut pace) = (false, rate::start(ceiling), 0);
     // How many bytes of sound went out since the last report, and the rate that made, in kbit/s.
     let (mut spoken, mut sound) = (0, 0);
     let mut surplus = 0.0; // what a probe offers beyond the rate (see `rate::Verdict`)
@@ -548,14 +548,14 @@ fn send(
             (Next::Nothing, _) => {}
             (Next::Video(piece, ready, frame), Some(udp)) => {
                 (left, sending) = (1, sending + now.saturating_duration_since(ready));
-                udp.piece(piece, frame, kbps, offer, surplus, now);
+                udp.piece(piece, frame, kbps, pace, surplus, now);
             }
             (Next::Video(piece, ready, _), None) => {
                 (left, sending) = (1, sending + now.saturating_duration_since(ready));
                 written += write_binary(&piece)?;
             }
             (Next::Sound(packet), Some(udp)) => {
-                spoken += udp.sound(packet, kbps, offer, now);
+                spoken += udp.sound(packet, kbps, pace, now);
             }
             (Next::Sound(packet), None) => {
                 spoken += packet.len() as u64;
@@ -593,9 +593,9 @@ fn send(
             // What was measured on the way so far says nothing about this one: the rate is found anew.
             controller = Controller::new(now, ceiling, sent);
         }
-        let mut verdict = controller.step(&reading);
+        let verdict = controller.step(&reading);
         let cut = kbps.saturating_sub(verdict.kbps) > kbps / REPAIR_CUT_DIVISOR;
-        (kbps, offer, surplus) = (verdict.kbps, verdict.offer, verdict.surplus);
+        (kbps, pace, surplus) = (verdict.kbps, verdict.pace, verdict.surplus);
         // The rate is what the link is given in all. Sound takes its part of that, which on a slow link is
         // no small one, though never most; and over UDP the spare datagrams take their share of the rest.
         let share = udp.as_ref().map_or(1.0, |udp| udp.share());
@@ -609,7 +609,6 @@ fn send(
             if let Some(need) = need {
                 controller.recovering(&reading);
                 surplus = 0.0;
-                verdict.padding = 0;
                 match need {
                     Need::Keyframe => shared.fresh.store(true, Ordering::Release),
                     Need::Recover => shared.recover.store(true, Ordering::Release),
