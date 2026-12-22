@@ -52,20 +52,20 @@ fn replay(udp: bool, rtt_ms: u64, video: u64, bottleneck: u64) {
             ceiling: CEILING,
             patience: PATIENCE,
         });
-        let rate::Verdict { kbps, padding, probing, surplus, held_back, climbing, .. } = decision;
+        let rate::Verdict { kbps, probing, surplus, held_back, climbing, .. } = decision;
         assert!((rate::LOWEST..=CEILING).contains(&kbps));
         assert!((0.0..=1.0).contains(&surplus));
         if bottleneck == LOW && ms == 5000 {
             assert!(u64::from(kbps) < VIDEO, "missed drop at {rtt_ms} ms RTT, UDP={udp}");
         }
         println!(
-            "{udp},{rtt_ms},{video},{bottleneck},{ms},{kbps},{padding},{probing},{surplus},{held_back},{climbing}"
+            "{udp},{rtt_ms},{video},{bottleneck},{ms},{kbps},{probing},{surplus},{held_back},{climbing}"
         );
     }
 }
 
 fn main() {
-    println!("udp,rtt_ms,video_kbps,bottleneck_kbps,ms,kbps,padding,probing,surplus,held_back,climbing");
+    println!("udp,rtt_ms,video_kbps,bottleneck_kbps,ms,kbps,probing,surplus,held_back,climbing");
     for udp in [false, true] {
         for rtt in [20, 60, 100] {
             for (video, capacity) in [(VIDEO, LOW), (VIDEO, 3800), (VIDEO, 8000), (2000, 1800)] {

@@ -28,6 +28,7 @@ for (const [touch, choice, mode, limit] of [
 
 let timer, delay, shown;
 const hand = {
+  performance, path: null,
   TOUCH: true, BUTTONS: [0, 1, 2], touch: {}, positioned: true, moveKind: 0, send() {},
   moves: 0, moveTo() { hand.moves++; }, MASK24: 0xffffff, POINTER_RANGE: 65535,
   aim: {}, shownAt: {},
@@ -89,7 +90,7 @@ assert.equal(timer, undefined);
 
 // Press and release while a paint is pending. Each refresh gets one new position.
 for (const fps of [15, 30, 60, 120]) {
-  let paint, held = false, time = 0, closed = 0;
+  let paint, held = false, handsOn = false, time = 0, closed = 0, slow = 0;
   const drawn = [];
   let unpack;
   class VideoDecoder {
@@ -106,8 +107,8 @@ for (const fps of [15, 30, 60, 120]) {
     ({ player: videoPlayer(), tag, TAG_HEAD })`, {
       settings: { fps: { value: fps } }, VideoDecoder, EncodedVideoChunk: class { constructor(data) { return data; } },
       performance: { now: () => time }, requestAnimationFrame(resolve) { paint = resolve; }, clearInterval,
-      canvas: {}, context: { drawImage(frame) { drawn.push(frame.timestamp / 1000); } },
-      drag: new Map(), buttonHeld: () => held,
+      canvas: {}, context: { drawImage(frame) { drawn.push(frame.timestamp / 1000); time += slow; } },
+      drag: new Map(), buttonHeld: () => held, handsOn: () => handsOn,
       unpacker(frame) { frame.close(); return new Promise(resolve => { unpack = resolve; }); },
     });
   const tick = async () => {
@@ -166,8 +167,32 @@ for (const fps of [15, 30, 60, 120]) {
   time += 2 * step - 1;
   feed(latest + 4 * step);
   assert.equal(drawn.at(-1), latest + 4 * step);
+  // A link that keeps stalling has pictures held for even motion, until input wants its result at once.
+  let at = latest + 4 * step;
+  const steady = async () => { feed(at += step); await tick(); };
+  const behind = () => at - drawn.at(-1);
+  const stall = 100;
+  for (let stalls = 0; stalls < 3; stalls++) {
+    for (let i = 0; i * step < 500; i++) await steady();
+    for (let i = 0; i * step < stall; i++) await tick();
+    for (let i = 0; i * step < stall; i++) feed(at += step);
+  }
+  for (let i = 0; i < 4; i++) await steady();
+  const cushioned = behind();
+  // A draw that takes over half a refresh does not cost the next one.
+  slow = 0.6 * 1000 / fps;
+  const before = drawn.length;
+  for (let i = 0; i < 5; i++) { feed(at += step); time += 1000 / fps - slow; paint(time); await new Promise(setImmediate); }
+  slow = 0;
+  if (fps >= 60) assert.ok(drawn.length - before >= 4);
+  handsOn = true;
+  await steady();
+  await steady();
+  assert.ok(behind() <= 2 * step, `${behind()} ms behind at ${fps} fps with input`);
+  if (fps >= 60) assert.ok(cushioned > 2 * step, `no cushion at ${fps} fps`);
   player.close();
-  assert.equal(closed, 12);
+  await tick();
+  assert.equal(closed, 12 + (at - latest - 4 * step) / step);
 }
 
 let now = 0, closed = 0, connected;

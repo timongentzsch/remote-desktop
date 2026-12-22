@@ -25,14 +25,18 @@ View-only grants remain active. Physical input at the host does not revoke acces
 Take a screenshot first. Use its top-left origin and reported dimensions, even on a
 Retina display. The host returns a JPEG up to 1280 pixels on the long edge and a
 frame token. If you expect an update, pass the token to `screenshot` as
-`{"after":"0123456789abcdef"}`. If the frame still matches, the host waits about
-one second for a change. An unchanged result contains only text. Use a plain
-`screenshot` when you need an unconditional image.
+`{"after":"0123456789abcdef"}`. If the frame still matches, the host waits up to
+three seconds for a change and returns it once the screen is still. An unchanged result
+contains only text. Use a plain `screenshot` when you need an unconditional image.
 
 For small print, request `{"region":{"x":125,"y":80,"width":250,"height":100}}`.
 The host crops the original pixels before shrinking. Use the **full** screenshot's
 coordinates for all input, even after a crop. To wait for a small field to change,
 repeat the same region with its token as `after`.
+
+Every input tool returns the screen it led to. The host gives the application 300 ms
+to react and waits until the screen has been still for 150 ms, for two seconds at most.
+For something slower, call `screenshot` with the returned token as `after`.
 
 | Tool or sequence step | Arguments |
 |---|---|
@@ -41,7 +45,7 @@ repeat the same region with its token as `after`.
 | `drag` | `x, y, to_x, to_y` with optional `via` array of up to 64 intermediate `{"x":10,"y":20}` points, left button held |
 | `scroll` | `x, y, dx, dy` with integer deltas from −4000 to 4000, positive right and down |
 | `press` | `keys` such as `Cmd+f`, `Tab` or `Escape`, up to five distinct keys. Optional `ms` from 1 to 1000 holds the chord |
-| `type_text` | `text` of 1–500 printable characters |
+| `type_text` | `text` of 1–4000 characters. A line break presses Enter, a tab presses Tab |
 | `wait` | `ms` from 1 to 1000 |
 
 For `click`, `drag` and `scroll`, optional `modifiers` holds a chord such as
@@ -49,10 +53,10 @@ For `click`, `drag` and `scroll`, optional `modifiers` holds a chord such as
 The host releases the keys and buttons even if a hold or drag is interrupted.
 
 In control mode, `sequence` accepts one to eight steps. For example, after confirming
-the intended Mac document is focused, open Find and check the resulting image.
+the intended Mac document is focused, search in it and check the resulting image.
 
 ```json
-{"actions":[{"type":"press","keys":"Cmd+f"},{"type":"wait","ms":150}]}
+{"actions":[{"type":"press","keys":"Cmd+f"},{"type":"type_text","text":"invoice"}]}
 ```
 
 The server validates the whole group before sending input, rechecks access and
@@ -60,8 +64,9 @@ display selection between steps, and returns the completed count and one fresh
 screenshot. Optionally include `after` alongside `actions` to wait for a change
 from your previous full image. If unchanged you get the count and text only.
 Use one call at a time. Sequences cannot nest or contain screenshots.
-A step can finish before the application reacts. Verify focus after
-navigation and before typing. Keep irreversible actions separate for approval.
+Steps follow each other at once. Add a `wait` where the next one needs the application
+to have reacted. Verify focus after navigation and before typing. Keep irreversible
+actions separate for approval.
 
 On interruption, later steps are skipped. Earlier actions may already have taken
 effect. Check the screen again before retrying. If the display changes, stop and

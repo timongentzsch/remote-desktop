@@ -110,8 +110,8 @@ Tailscale user. MCP is unavailable on the login screen, on tagged clients and wi
    Other clients can use the Streamable HTTP URL.
 
 Start with `screenshot`. Request a `region` for fine detail or pass a frame token as `after` to skip
-duplicate images. Control adds mouse and keyboard input. `sequence` groups up to eight actions with one
-final observation. The optional [watch tool](docs/local-computer-use.md#live-video) uses local video
+duplicate images. Control adds mouse and keyboard input, which returns the settled screen. `sequence`
+groups up to eight actions with one final observation. The optional [watch tool](docs/local-computer-use.md#live-video) uses local video
 analysis to wait for large changes. See the [agent skill](.agents/skills/remote-desktop/SKILL.md).
 
 **Any app on the enabled device can use this access.** Clients and model providers may retain screen content.

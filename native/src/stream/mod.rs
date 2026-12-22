@@ -123,7 +123,7 @@ pub struct Stream {
     next_id: u64,
     /// Sample before conversion and encoding, keeping the same move on refinements of this picture.
     touch_move: u32,
-    /// How many encoders were opened, which tells a buffer on the GPU of an encoder gone (see `gpu_picture`).
+    /// How many encoders were opened, which tells a buffer on the GPU of an encoder gone (see `take_gpu_picture`).
     opened: u64,
     started: Instant,
     /// The pointer's shape as the session last heard of it.
@@ -202,7 +202,7 @@ impl Stream {
     pub fn wanted(&self) -> bool {
         !self.shared.stop.load(Ordering::Relaxed)
             && self.ended.is_none()
-            && self.shared.snapshot.as_ref().is_none_or(|shot| !shot.expired())
+            && self.shared.snapshot.as_ref().is_none_or(|shot| !shot.remaining().is_zero())
     }
 
     /// The time between two frames at the wanted frame rate.
@@ -227,6 +227,9 @@ impl Stream {
         if self.ended.is_some() {
             return Duration::ZERO;
         }
+        if let Some(shot) = &self.shared.snapshot {
+            return shot.remaining().min(LONGEST_WAIT);
+        }
         let refinement = if self.refinements_left > 0 {
             self.refinement_interval().saturating_sub(self.encoded.elapsed())
         } else {
@@ -241,8 +244,6 @@ impl Stream {
         if let Some(shot) = &self.shared.snapshot {
             if let Err(error) = shot.save(pixels, stride, width, height, self.red_first) {
                 self.ended = Some(Err(error));
-            } else if shot.picture.get().is_some() {
-                self.ended = Some(Ok(()));
             }
             return;
         }
@@ -370,17 +371,20 @@ impl Stream {
         true
     }
 
-    /// Return false if capture must request a fresh buffer after a resize or encoder change.
+    /// Take the picture out of the GPU buffer, which the next can then be copied into, and tell when that began.
+    /// None if capture must request a fresh buffer after a resize or encoder change.
     #[cfg(target_os = "linux")]
-    pub fn gpu_picture(&mut self, opened: u64, movement: u32) -> bool {
+    pub fn take_gpu_picture(&mut self, opened: u64) -> Option<Instant> {
         let started = Instant::now();
-        if opened != self.opened || self.reopen || !self.encoder.as_mut().is_some_and(Encoder::take_gpu_picture) {
-            return false;
-        }
+        let current = opened == self.opened && !self.reopen;
+        (current && self.encoder.as_mut().is_some_and(Encoder::take_gpu_picture)).then_some(started)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn encode_gpu_picture(&mut self, started: Instant, movement: u32) {
         let (gap, reopen) = self.adapt.note_motion(&mut self.settings, &self.shared, self.stacked, started);
         self.reopen |= reopen;
         self.encode_picture(started, gap, movement);
-        true
     }
 
     fn encode_picture(&mut self, started: Instant, gap: Option<Duration>, movement: u32) {

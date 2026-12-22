@@ -191,6 +191,9 @@ impl Input {
         }
     }
 
+    /// Text is typed at once here (see Linux).
+    pub fn typed(&self) {}
+
     pub fn move_to(&self, x: i32, y: i32) {
         let mut held = self.held.lock().unwrap();
         let (left, top, right, bottom) = cached_bounds(&mut held);

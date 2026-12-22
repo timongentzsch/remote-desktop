@@ -115,7 +115,7 @@ struct Pixels {
 }
 
 /// Memory shared with the compositor, or a buffer on the GPU of the encoder opened as `opened` (see
-/// `Stream::gpu_picture`).
+/// `Stream::take_gpu_picture`).
 enum Store {
     Memory(Memory),
     Gpu(u64),
@@ -247,10 +247,12 @@ impl Capture {
             return;
         }
         let now = Instant::now();
-        if now + Duration::from_micros(1500) < self.due {
+        // A frame comes with the display's refresh, a little early or late. Waiting out the difference here
+        // would miss the next refresh and hold a picture for two.
+        let interval = self.stream.frame_interval();
+        if now + interval / 4 < self.due {
             return;
         }
-        let interval = self.stream.frame_interval();
         match (&mut self.protocol, &self.pixels) {
             (Protocol::Standard(_), None) => return, // wait for the compositor's buffer requirements
             (Protocol::Standard(session), Some(pixels)) => {
@@ -266,7 +268,9 @@ impl Capture {
     }
 
     /// The compositor has copied the screen into the buffer, with the rows from the bottom up if `upside_down`.
-    fn frame_ready(&mut self, upside_down: bool) {
+    /// One on the GPU is free again once the encoder took it, so the next is asked for before encoding: an
+    /// encoder that takes most of a refresh would otherwise miss every other one.
+    fn frame_ready(&mut self, upside_down: bool, connection: &Connection, queue: &QueueHandle<Self>) {
         let Some(pixels) = &mut self.pixels else { return };
         let movement = self.stream.shared.movement();
         match &mut pixels.store {
@@ -286,16 +290,19 @@ impl Capture {
             }
             // A buffer of an encoder that is gone makes way for one of the new encoder's.
             &mut Store::Gpu(opened) => {
-                if !self.stream.gpu_picture(opened, movement) {
+                let Some(started) = self.stream.take_gpu_picture(opened) else {
                     self.pixels = None;
-                }
+                    return;
+                };
+                self.request_frame(queue);
+                let _ = connection.flush(); // a lost connection shows in the next turn
+                self.stream.encode_gpu_picture(started, movement);
             }
         }
     }
 
     /// A frame is over, with a picture or without: on to the next, in a new buffer where the last went.
     fn frame_done(&mut self, queue: &QueueHandle<Self>) {
-        self.frame_pending = false;
         if self.stream.ended.is_some() {
             return;
         }

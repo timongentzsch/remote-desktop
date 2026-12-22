@@ -96,8 +96,6 @@ const LEAST_ROOM: usize = 600;
 /// is hidden and says nothing.
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 
-/// Datagrams leave at `pacing_gain * kbps` so frames do not burst onto the bottleneck.
-const PACE: u64 = 2;
 /// The most that may leave at once, in bytes: small burst avoids shallow Wi-Fi/netem queue drops.
 const BURST: f64 = 6.0 * 1024.0;
 /// How much may wait to be sent to one client. More than this is older than is worth sending.
@@ -297,9 +295,9 @@ pub struct Link {
     waiting: Mutex<Waiting>,
     /// How many bytes are waiting there.
     queued: AtomicU64,
-    /// The session's bitrate in kbit/s, and the active probe offer if higher.
+    /// The session's bitrate in kbit/s, and how fast datagrams may leave (see `rate::Verdict`).
     kbps: AtomicU32,
-    offer: AtomicU32,
+    pace: AtomicU32,
     /// What the client's connection counts, while one is bound to this link.
     counts: Mutex<Option<Arc<Counts>>>,
     /// The largest datagram the connection takes, in bytes.
@@ -360,9 +358,9 @@ impl Link {
     }
 
     /// Whether the link has room to send another frame without exceeding the target delay budget.
-    pub fn send(&self, datagrams: impl IntoIterator<Item = Vec<u8>>, kbps: u32, offer: u32) -> usize {
+    pub fn send(&self, datagrams: impl IntoIterator<Item = Vec<u8>>, kbps: u32, pace: u32) -> usize {
         self.kbps.store(kbps, Ordering::Relaxed);
-        self.offer.store(offer, Ordering::Relaxed);
+        self.pace.store(pace, Ordering::Relaxed);
         let mut waiting = self.waiting.lock().unwrap();
         let mut bytes = 0;
         for datagram in datagrams {
@@ -402,7 +400,7 @@ impl Link {
     }
 
     /// A restart or repair only depends on pictures the client already has.
-    /// Drop stale video and probe padding, preserving prioritized audio.
+    /// Drop stale video, preserving prioritized audio.
     pub fn discard_video(&self) {
         let mut waiting = self.waiting.lock().unwrap();
         waiting.video.clear();
@@ -411,9 +409,9 @@ impl Link {
     }
 
     /// Prioritize sound over video without reversing a burst of audio packets.
-    pub fn send_sound(&self, datagram: Vec<u8>, kbps: u32, offer: u32) {
+    pub fn send_sound(&self, datagram: Vec<u8>, kbps: u32, pace: u32) {
         self.kbps.store(kbps, Ordering::Relaxed);
-        self.offer.store(offer, Ordering::Relaxed);
+        self.pace.store(pace, Ordering::Relaxed);
         let mut waiting = self.waiting.lock().unwrap();
         waiting.sound_bytes += datagram.len();
         waiting.sound.push_back(datagram);
@@ -527,7 +525,7 @@ impl Endpoint {
             waiting: Waiting::default().into(),
             queued: 0.into(),
             kbps: 0.into(),
-            offer: 0.into(),
+            pace: 0.into(),
             counts: None.into(),
             room: u32::from(SMALLEST_DATAGRAM).into(),
             status: u64::MAX.into(),
@@ -620,9 +618,8 @@ impl Client {
         let link = self.link.as_ref()?;
         // A burst of recovery packets can overflow the same queue that lost the picture.
         let kbps = link.kbps.load(Ordering::Relaxed);
-        let offer = link.offer.load(Ordering::Relaxed).max(kbps);
         let pace = if link.status().1 == NOTHING {
-            (crate::rate::bytes_per_second(kbps) * PACE).max(crate::rate::bytes_per_second(offer) * 5 / 4)
+            crate::rate::bytes_per_second(link.pace.load(Ordering::Relaxed))
         } else {
             crate::rate::bytes_per_second(kbps) * 5 / 4
         } as f64;

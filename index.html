@@ -827,12 +827,17 @@ function createDirectGL(target) {
       for (let r = 0; r < rh; r++) out.set(buf.subarray((rh - 1 - r) * rowBytes, (rh - r) * rowBytes), r * rowBytes);
       return new ImageData(out, rw, rh);
     },
-    async drawStacked(frame, onSize) {
+    async stageStacked(frame) {
       const started = performance.now(), [w, h] = [frame.displayWidth, frame.displayHeight / 2];
       const limited = frame.colorSpace?.fullRange === false ? 1 : 0;
       const size = frame.allocationSize();
       if (planes.length < size) planes = new Uint8Array(size);
       const layout = await frame.copyTo(planes).finally(() => frame.close());
+      return { w, h, limited, layout, cost: performance.now() - started };
+    },
+    presentStacked(staged, onSize) {
+      const started = performance.now();
+      const { w, h, limited, layout } = staged;
       const resize = target.width !== w || target.height !== h || lastW !== w || lastH !== h || planeCount !== layout.length;
       if (resize) {
         planeCount = layout.length; lastW = w; lastH = h;
@@ -862,7 +867,10 @@ function createDirectGL(target) {
         else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, tw, th, fmt, gl.UNSIGNED_BYTE, planes, offset);
       }
       gl.drawArrays(gl.TRIANGLES, 0, 3);
-      return performance.now() - started;
+      return staged.cost + (performance.now() - started);
+    },
+    async drawStacked(frame, onSize) {
+      return this.presentStacked(await this.stageStacked(frame), onSize);
     },
   };
 }
@@ -873,6 +881,17 @@ function casSharpness(upscaled, fullChroma) {
   if (mode === 'crisp') return 0.7;
   return upscaled || !fullChroma ? 0.35 : 0;
 }
+
+// How long to hold pictures so that a link that keeps stalling shows even motion, such as macOS Wi-Fi, which
+// leaves its channel twice a second. No longer than Priority allows, and not while someone waits for what
+// their input does.
+const RESPONSE_FIRST = 35, SPIKE_MEMORY = 4000;
+function spikeCushion(spikes, now, interval, patience, handsOn) {
+  while (spikes.length && now - spikes[0].t > SPIKE_MEMORY) spikes.shift();
+  if (handsOn || patience <= RESPONSE_FIRST || spikes.length < 2) return 0;
+  return Math.min(130, (patience || 100) + 25, Math.max(...spikes.map(spike => spike.d)) + interval * 0.5);
+}
+
 function videoPlayer(failed) {
   let frames = 0, decoded = 0, decodeTime = 0, codec = AVC, stacked = false, native444 = false, bit10 = false, decodeErrors = 0;
   const submitted = [];  // when each frame still inside the decoder was handed to it, plus format snapshot
@@ -909,9 +928,10 @@ function videoPlayer(failed) {
   // replay a backlog. A first update after idle goes straight to the canvas for click response.
   const pending = [], interval = 1000 / settings.fps.value;
   const jitterFloor = interval / 3;
-  let previous, jitter = 0, refresh, drops = 0;
+  let previous, minTransit = undefined, jitter = 0, refresh, drops = 0;
+  const spikes = [];  // recent transit delay spikes (e.g. periodic macOS Wi-Fi AWDL off-channel hops)
   const intervals = [];
-  let prevDraw = -Infinity;
+  let prevDraw = -Infinity, prevRaf = -Infinity, rafStep = interval, nextDue = -Infinity;
   const noteDraw = now => {
     if (prevDraw > -Infinity && now > prevDraw) {
       intervals.push(now - prevDraw);
@@ -919,6 +939,21 @@ function videoPlayer(failed) {
     }
     prevDraw = now;
   };
+  const cushionNow = now => spikeCushion(spikes, now, interval, +settings.patience?.value, drag.size > 0 || handsOn());
+  const waitRafUntil = async due => {
+    while (true) {
+      const ts = await new Promise(requestAnimationFrame);
+      if (prevRaf > -Infinity && ts > prevRaf && ts - prevRaf < 100) {
+        const dt = Math.min(34, Math.max(4, ts - prevRaf));
+        rafStep = rafStep * 0.8 + dt * 0.2;
+      }
+      prevRaf = ts;
+      if (!Number.isFinite(due) || ts >= due - rafStep * 0.45) return ts;
+    }
+  };
+  // Count from the refresh a picture was drawn for: from the end of a slow draw, the next refresh would seem
+  // too early and show the same picture again.
+  const dueAfter = (drawAt, hurry) => (drawAt - prevRaf < rafStep ? prevRaf : drawAt) + (hurry ? interval * 0.85 : interval);
   let presenting = false, generation = 0, lastDraw = -Infinity, lastStamp = -Infinity;
   const touchDrag = () => drag.size > 0;
   const dragging = () => drag.size || buttonHeld();
@@ -930,9 +965,12 @@ function videoPlayer(failed) {
     submitted.length = 0;
     decoded = decodeTime = drops = 0;
     intervals.length = 0;
+    spikes.length = 0;
     previous = undefined;
+    minTransit = undefined;
     jitter = 0;
-    lastDraw = lastStamp = prevDraw = -Infinity;
+    lastDraw = lastStamp = prevDraw = prevRaf = nextDue = -Infinity;
+    rafStep = interval;
   }
   async function enqueue(frame, move, cost, arrived, frameStacked = stacked, frameNative444 = native444, frameGen = generation) {
     if (frameGen !== generation) { frame.close(); return; }
@@ -943,47 +981,67 @@ function videoPlayer(failed) {
     decodeErrors = 0;
     decoded++;
     decodeTime += cost;
-    // Asymmetric transit-jitter EWMA (fast attack, slow decay) independent of host clock and capture cadence.
+    // Track both short-term transit jitter EWMA and periodic multi-frame Wi-Fi/AWDL blackout spikes.
     const transit = arrived - frame.timestamp / 1000;
+    if (minTransit === undefined || transit < minTransit) minTransit = transit;
+    else minTransit += (transit - minTransit) * 0.004;
+    const spike = transit - minTransit;
+    if (spike > interval * 1.25 && spike <= 150) {
+      const last = spikes[spikes.length - 1];
+      if (!last || arrived - last.t >= 200) spikes.push({ t: arrived, d: spike });
+      else if (spike > last.d) last.d = spike;
+    }
     if (previous !== undefined) {
       const delta = Math.min(interval, Math.abs(transit - previous));
       jitter += (delta - jitter) * (delta > jitter ? 0.25 : 0.05);
     }
     previous = transit;
-    // Stacked pictures already overlap unpacking with decoding. Only the newest needs unpacking.
-    if (pending.length >= (frameStacked ? 1 : 2)) drop();
+    const lowLatency = +settings.patience?.value <= RESPONSE_FIRST;
+    const cushion = cushionNow(arrived);
+    const targetDepth = cushion > 0 ? Math.ceil(cushion / interval) : 0;
+    const maxPending = cushion > 0 ? Math.min(10, targetDepth + 3) : (frameStacked ? 1 : 2);
+    if (pending.length >= maxPending) drop();
     pending.push({ frame, arrived, move, stacked: frameStacked, native444: frameNative444, gen: frameGen });
     if (presenting) return;
     presenting = true;
     try {
-      // Keep smooth VSync rAF pacing during desktop window drags; only touch drags bypass rAF for local cursor sync.
+      // Keep smooth VSync rAF pacing during desktop window drags and passive motion; only touch drags bypass rAF.
       const budget = interval + Math.max(jitterFloor, jitter);
-      const lowLatency = Number(settings.patience?.value) > 0 && Number(settings.patience?.value) <= 35;
-      const spaced = arrived - lastDraw >= interval && (frame.timestamp - lastStamp) / 1000 > budget;
-      if (!frameStacked && !lowLatency && !touchDrag() && !spaced && arrived - lastDraw < 2 * interval) {
-        await new Promise(requestAnimationFrame);
+      const spaced = !cushion && arrived - lastDraw >= interval && (frame.timestamp - lastStamp) / 1000 > budget;
+      if (!lowLatency && !touchDrag() && !spaced && arrived - lastDraw < 2 * interval && (!frameStacked || directGL)) {
+        await waitRafUntil(nextDue);
       }
       while (pending.length) {
         const active = dragging();
-        // After a stall the decoder may deliver widely spaced pictures together.
-        // Bound both the wait for paint and the time covered by the queue, with mild hysteresis against jitter spikes.
-        lastDraw = performance.now();
+        const curNow = performance.now();
+        const curCushion = cushionNow(curNow);
+        const curDepth = curCushion > 0 ? Math.ceil(curCushion / interval) : 0;
+        lastDraw = curNow;
+        if (!curCushion) while (pending.length > 2) drop();  // held for a cushion that is gone
         if (pending.length > 1) {
           const [first, latest] = pending;
           const span = (latest.frame.timestamp - first.frame.timestamp) / 1000;
-          const dropBudget = active ? budget : budget + interval * 0.25;
+          const dropBudget = active ? budget : curCushion > 0 ? Math.max(budget, curCushion + interval * 2) : budget + interval * 0.25;
           if (active || Math.max(lastDraw - first.arrived, span) > dropBudget) drop();
         }
         const next = pending.shift(), current = generation;
         if (next.gen !== current) { next.frame.close(); continue; }
         lastStamp = next.frame.timestamp;
         if (next.stacked && directGL) {
-          const cost = await directGL.drawStacked(next.frame, (w, h) => current === generation && resizeCanvas(w, h));
+          const staged = await directGL.stageStacked(next.frame);
+          if (current !== generation) continue;
+          if (prevDraw > -Infinity && (curCushion > 0 || performance.now() < nextDue - rafStep * 0.45)) {
+            await waitRafUntil(nextDue);
+            if (current !== generation) continue;
+          }
+          const cost = directGL.presentStacked(staged, (w, h) => current === generation && resizeCanvas(w, h));
           if (current === generation && decoded) {
+            const drawAt = performance.now();
             decodeTime += cost;
             if (drag.size) followDrag(next.move);
             frames++;
-            noteDraw(performance.now());
+            noteDraw(drawAt);
+            nextDue = dueAfter(drawAt, curCushion > 0 && pending.length > curDepth + 2);
           }
         } else if (next.stacked && unpacker) {
           const cost = await unpacker(next.frame, (...args) => {
@@ -993,16 +1051,20 @@ function videoPlayer(failed) {
         } else if (directGL) {
           directGL.fullChroma = next.stacked || next.native444;
           context.drawImage(next.frame, 0, 0);
+          const drawAt = performance.now();
           if (drag.size) followDrag(next.move);
           frames++;
-          noteDraw(performance.now());
+          noteDraw(drawAt);
+          nextDue = dueAfter(drawAt, curCushion > 0 && pending.length > curDepth + 2);
           next.frame.close();
-          if (active || pending.length) await new Promise(requestAnimationFrame);
+          if (active || pending.length) await waitRafUntil(nextDue);
         } else {
           draw(next.move, next.frame, next.frame.displayWidth, next.frame.displayHeight);
-          noteDraw(performance.now());
+          const drawAt = performance.now();
+          noteDraw(drawAt);
+          nextDue = dueAfter(drawAt, curCushion > 0 && pending.length > curDepth + 2);
           next.frame.close();
-          if (active || pending.length) await new Promise(requestAnimationFrame);
+          if (active || pending.length) await waitRafUntil(nextDue);
         }
       }
     } finally {
@@ -2221,14 +2283,34 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig
       const begins = ${begins.toString()};
       const after = ${after.toString()};
       ${pieceJoiner.toString()}
+      const RESPONSE_FIRST = ${RESPONSE_FIRST}, SPIKE_MEMORY = ${SPIKE_MEMORY}, HANDS_ON = ${HANDS_ON};
+      ${spikeCushion.toString()}
       let transport, writer, closed = false, timer = 0, identity, moveBuf, statusBuf, scrollBuf, relBuf, padBuf;
       let vdec = null, vActive = false, vSubmitted = [], vCodec = AVC, vChroma = 0, vErrors = 0;
-      let glCanvas = null, gl = null, glTex = null, glProg = null, glTexel = null, glSharp = null, glUpscale = null, wPending = null, wRaf = 0, wHidden = false, wSharpVal = 0.35;
-      const drawWorkerFrame = () => {
+      let glCanvas = null, gl = null, glTex = null, glProg = null, glTexel = null, glSharp = null, glUpscale = null, wQueue = [], wRaf = 0, wHidden = false, wSharpVal = 0.35;
+      const wInterval = ${1000 / settings.fps.value};
+      let wPatience = ${+settings.patience.value}, wHeld = false, wInputAt = -Infinity;
+      let wMinTransit = undefined, wSpikes = [], wPrevRaf = -Infinity, wRafStep = wInterval, wNextDue = -Infinity;
+      const wCushion = now => spikeCushion(wSpikes, now, wInterval, wPatience, wHeld || performance.now() - wInputAt < HANDS_ON);
+      const scheduleWorkerDraw = () => {
+        if (!wRaf && wQueue.length) wRaf = (!wHidden && typeof requestAnimationFrame === 'function') ? requestAnimationFrame(drawWorkerFrame) : setTimeout(() => drawWorkerFrame(performance.now()), 16);
+      };
+      const drawWorkerFrame = ts => {
         wRaf = 0;
-        if (!wPending || !gl) return;
-        const { f, m, d } = wPending;
-        wPending = null;
+        if (!wQueue.length || !gl) return;
+        const now = typeof ts === 'number' ? ts : performance.now();
+        if (wPrevRaf > -Infinity && now > wPrevRaf && now - wPrevRaf < 100) {
+          wRafStep = wRafStep * 0.8 + Math.min(34, Math.max(4, now - wPrevRaf)) * 0.2;
+        }
+        wPrevRaf = now;
+        const cushion = wCushion(now);
+        if (Number.isFinite(wNextDue) && now < wNextDue - wRafStep * 0.45) {
+          scheduleWorkerDraw();
+          return;
+        }
+        const targetDepth = cushion > 0 ? Math.ceil(cushion / wInterval) : 0;
+        if (!cushion) while (wQueue.length > 2) wQueue.shift().f.close();
+        const { f, m, d } = wQueue.shift();
         const w = f.displayWidth, h = f.displayHeight;
         if (glCanvas.width !== w || glCanvas.height !== h) { glCanvas.width = w; glCanvas.height = h; gl.viewport(0, 0, w, h); }
         gl.useProgram(glProg);
@@ -2240,7 +2322,9 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig
         gl.uniform1f(glSharp, wSharpVal);
         gl.uniform1f(glUpscale, 0);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
+        wNextDue = now + (cushion > 0 && wQueue.length > targetDepth + 2 ? wInterval * 0.85 : wInterval);
         postMessage({ t: 'wd', m, d });
+        scheduleWorkerDraw();
       };
       const initGL = off => {
         glCanvas = off;
@@ -2266,7 +2350,10 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig
       const resetVDec = (askRefresh = false) => {
         vActive = false;
         vSubmitted.length = 0;
-        if (wPending) { wPending.f.close(); wPending = null; }
+        while (wQueue.length) wQueue.shift().f.close();
+        wSpikes.length = 0;
+        wMinTransit = undefined;
+        wPrevRaf = wNextDue = -Infinity;
         if (vdec && vdec.state !== 'closed') { try { vdec.close(); } catch {} }
         vdec = null;
         if (askRefresh && !closed) postMessage({ t: 'vr' });
@@ -2280,9 +2367,21 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig
             if (!entry || closed) { frame.close(); return; }
             const d = performance.now() - entry.t;
             if (gl) {
-              if (wPending) wPending.f.close();
-              wPending = { f: frame, m: entry.m, d };
-              if (!wRaf) wRaf = (!wHidden && typeof requestAnimationFrame === 'function') ? requestAnimationFrame(drawWorkerFrame) : setTimeout(drawWorkerFrame, 16);
+              const arrived = performance.now();
+              const transit = arrived - frame.timestamp / 1000;
+              if (wMinTransit === undefined || transit < wMinTransit) wMinTransit = transit;
+              else wMinTransit += (transit - wMinTransit) * 0.004;
+              const spike = transit - wMinTransit;
+              if (spike > wInterval * 1.25 && spike <= 150) {
+                const last = wSpikes[wSpikes.length - 1];
+                if (!last || arrived - last.t >= 200) wSpikes.push({ t: arrived, d: spike });
+                else if (spike > last.d) last.d = spike;
+              }
+              const cushion = wCushion(arrived);
+              const maxQ = cushion > 0 ? Math.min(10, Math.ceil(cushion / wInterval) + 3) : 2;
+              if (wQueue.length >= maxQ) wQueue.shift().f.close();
+              wQueue.push({ f: frame, m: entry.m, d });
+              scheduleWorkerDraw();
               return;
             }
             postMessage({ t: 'vf', f: frame, m: entry.m, d, c: entry.c }, [frame]);
@@ -2437,6 +2536,11 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig
           }
         } else if (data.t === 'sh') {
           wSharpVal = data.v;
+        } else if (data.t === 'p') {
+          wPatience = data.v;
+        } else if (data.t === 'in') {
+          wHeld = data.h;
+          wInputAt = performance.now();
         } else if (data.t === 'vis') {
           wHidden = data.h;
         } else if (data.t === 'r') {
@@ -2477,6 +2581,8 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig
       gamepad: (buttons, axes, triggers) => worker.postMessage({ t: 'gp', b: buttons, a: axes, tr: triggers }),
       sharp: v => worker.postMessage({ t: 'sh', v }),
       vis: h => worker.postMessage({ t: 'vis', h }),
+      patience: v => worker.postMessage({ t: 'p', v }),
+      input: h => worker.postMessage({ t: 'in', h }),
       restart: number => worker.postMessage({ t: 'r', n: number }),
       close: () => { worker.postMessage({ t: 'c' }); worker.terminate(); },
     };
@@ -2788,6 +2894,14 @@ const KEYS = { MetaLeft: 125, MetaRight: 126, ContextMenu: 127 };
 ).split(' ').forEach((code, i) => { if (code !== '-') KEYS[code] = i + 1; });
 
 const held = new Set();  // keys and buttons that are down on the remote side
+// Someone is waiting for what their input does. Moving the pointer alone does not count.
+const HANDS_ON = 1000;
+let inputAt = -Infinity;
+const handsOn = () => held.size > 0 || performance.now() - inputAt < HANDS_ON;
+function noteInput() {
+  inputAt = performance.now();
+  path?.input?.(held.size > 0);
+}
 function key(code, down) {
   const button = BUTTONS.includes(code);
   // Allow a delayed picture after release, but never anchor the next drag to it.
@@ -2797,6 +2911,7 @@ function key(code, down) {
   }
   if (down) held.add(code);
   else held.delete(code);
+  noteInput();
   if (button) {
     if (TOUCH && down) {
       if (touch) touch.button = true;
@@ -2856,11 +2971,13 @@ function moveTo(x, y, forceTcp = false) {
 }
 function sendScroll(h, v) {
   if (!h && !v) return;
+  noteInput();
   if (udpReady && path?.scroll) path.scroll(h, v);
   else send('scroll', h, v);
 }
 function sendRel(dx, dy) {
   if (!dx && !dy) return;
+  noteInput();
   if (udpReady && path?.rel) path.rel(dx, dy);
   else send('rel', dx, dy);
 }
@@ -2898,6 +3015,7 @@ canvas.oncontextmenu = event => event.preventDefault();
 // machine's trackpad in steps so small that they are sent WHEEL_PINCH times as large.
 const WHEEL_PINCH = 10;
 const pinchScroll = (x, y) => {
+  noteInput();
   send('key', CONTROL, 1);
   send('scroll', x, y);
   send('key', CONTROL, 0);
@@ -2947,6 +3065,7 @@ function pollGamepad() {
   const keyStr = `${buttons}:${axes.join(',')}:${triggers.join(',')}`;
   if (keyStr !== lastPadKey) {
     lastPadKey = keyStr;
+    noteInput();
     if (udpReady && path?.gamepad) path.gamepad(buttons, axes, triggers);
     else send('gamepad', buttons, ...axes, ...triggers);
   }
@@ -3201,6 +3320,7 @@ typing.oninput = event => {
   while (same < typed.length && typed[same] === now[same]) same++;
   for (let gone = typed.length; gone > same; gone--) tap(BACKSPACE);
   if (now.length > same) {
+    noteInput();
     send('text', now.slice(same));
     letGo();
   }
@@ -3430,6 +3550,7 @@ settings.onchange = event => {
   } catch {}
   const { name } = event.target;
   showChoices();
+  if (name === 'patience') path?.patience?.(+settings.patience.value);
   if (name === 'bitrate' || name === 'patience') send(name, +settings[name].value);  // take effect in the running stream
   else if (name === 'screen' && connected() && !virtualDisplay()) send('screen', settings.screen.value); // live zero-reconnect switch
   else if (name === 'sharpness') { path?.sharp?.(casSharpness(false, false)); } // applied live on the next frame in WebGL2 CAS shader

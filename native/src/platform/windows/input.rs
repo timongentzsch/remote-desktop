@@ -152,6 +152,9 @@ impl Input {
         }
     }
 
+    /// Text is typed at once here (see Linux).
+    pub fn typed(&self) {}
+
     pub fn move_to(&self, x: i32, y: i32) {
         send(&[mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, x, y, 0)]);
     }
