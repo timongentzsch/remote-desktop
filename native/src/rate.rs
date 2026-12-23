@@ -608,7 +608,9 @@ impl Controller {
         self.kbps = next.max(LOWEST);
         self.limited = true;
         self.state = State::Drain;
-        self.elevated = None;
+        if self.kbps < was {
+            self.elevated = None; // the queue has yet to answer
+        }
         self.prev_cap = Some(self.prev_cap.unwrap_or(0).max(was));
         let drain = (self.srtt.unwrap_or_default() * 2).max(DRAIN_MIN);
         self.drain_until = r.now + drain;
@@ -898,6 +900,25 @@ mod tests {
             }
         }
         assert!(lowest >= 3_000, "still at {lowest} after 3 s on the new route");
+    }
+
+    #[test]
+    fn cuts_that_change_nothing_do_not_put_off_the_new_route() {
+        let start = Instant::now();
+        let mut c = Controller::new(start, HIGHEST, 0);
+        c.step(&udp(start, 0));
+        c.kbps = LOWEST;
+        for step in 1..100u64 {
+            let got = bytes_per_second(LOWEST) * step / 40;
+            let now = start + Duration::from_millis(step * 25);
+            let r = Reading { written: got, round_trip: Some(Duration::from_millis(90)), ..udp(now, got) };
+            c.kbps = LOWEST;
+            if step % 20 == 0 {
+                c.enter_drain(&r, None, 0.0, true, false, false);
+            }
+            c.step(&r);
+        }
+        assert!(c.base_rtt.get().unwrap() > Duration::from_millis(80));
     }
 
     #[test]
