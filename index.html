@@ -29,10 +29,10 @@
      around it only where it is too small to hold the mark. */
   :focus-visible { outline: 2px solid var(--text); outline-offset: -2px; }
   .primary:focus-visible, .slow .pill:focus-visible, .offer button:focus-visible { outline-color: var(--ground); outline-offset: -4px; }
-  :is(.option, .steps, .setting) input:focus-visible { outline-offset: 2px; }
+  .option input:focus-visible { outline-offset: 2px; }
 
   /* Connect screen */
-  .connect { position: fixed; inset: 0; box-sizing: border-box; padding: 24px; display: flex; flex-direction: column; align-items: center; justify-content: safe center; gap: 32px; overflow-y: auto; }
+  .connect { position: fixed; inset: 0; box-sizing: border-box; padding: 24px; display: flex; flex-direction: column; align-items: center; justify-content: safe center; gap: 24px; overflow-y: auto; }
   .card { width: 100%; max-width: 360px; display: flex; flex-direction: column; gap: 32px; }
   .host { display: flex; align-items: center; gap: var(--edge); }
   .host h1 { margin: 0; font-size: 16px; font-weight: 500; letter-spacing: .08em; text-transform: uppercase; }
@@ -48,27 +48,29 @@
   .open .field { grid-template-columns: 1fr; }
   .open .field label, .open .field input { display: none; }
   .option { display: flex; align-items: flex-start; gap: 14px; cursor: pointer; }
-  .option input, .setting input { appearance: none; flex: none; width: 18px; height: 18px; margin: 0; border: 1px solid var(--text); background: var(--ground); cursor: pointer; }
-  :is(.option, .setting) input:checked { background: var(--text); box-shadow: inset 0 0 0 4px var(--ground); }
+  .option input { appearance: none; flex: none; width: 18px; height: 18px; margin: 0; border: 1px solid var(--text); background: var(--ground); cursor: pointer; }
+  .option input:checked { background: var(--text); box-shadow: inset 0 0 0 4px var(--ground); }
   .option small { display: block; margin-top: 4px; }
-  .summary { margin: 0; max-width: 360px; min-height: 1.4em; text-align: center; white-space: pre-line; }
+  .summary { margin: 0; max-width: 360px; text-align: center; white-space: pre-line; }
   .problem { color: var(--text); }
+  .summary:empty { display: none; }
   .summary.warning, .warned :is(.amiss, .pill) { color: var(--warn); }
   /* Which version runs, and a newer one, in the corner of the login page. */
   .version { position: absolute; right: max(var(--edge), env(safe-area-inset-right)); bottom: max(var(--edge), env(safe-area-inset-bottom)); margin: 0; display: flex; gap: 12px; }
-  .connect:has(#agent[open]) .version { position: static; align-self: flex-end; }
+  .connect:has(details[open]) .version { position: static; align-self: flex-end; }
   .version a { text-decoration: none; }
   .version a:hover { text-decoration: underline; }
-  /* Before connecting, the panel has only its settings, under the login. */
-  .connect .panel { flex: none; max-width: 360px; }
-  .connect .panel > :is(.amiss, .notice, .stats, .delay, .actions) { display: none; }
+  /* Before connecting, the panel has only its settings, all of them, among the options. */
+  .connect .panel { max-width: none; border: 0; }
+  .connect .panel > :is(.amiss, .notice, .stats, .transfer, .delay, .actions), .connect .turn { display: none; }
 
-  #agent { border: 1px solid var(--line); }
-  #agent summary { padding: 10px var(--inset); cursor: pointer; }
+  .fold { box-sizing: border-box; width: 100%; max-width: 360px; border: 1px solid var(--line); }
+  .fold summary { padding: 10px var(--inset); cursor: pointer; }
+  .fold > .option { padding: 10px var(--inset); }
   #agent.active { border-color: var(--warn); }
   #agent.active summary { color: var(--warn); }
-  #agent .setup { padding: 0 var(--inset) var(--inset); display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
-  #agent .setting { height: auto; padding: 0; }
+  .setup { padding: 0 var(--inset) var(--inset); display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  #agent .setting { border: 0; padding: 0; }
   #agent select { padding: 6px 0; margin: 0; text-decoration: underline; }
   #agent button { border: 1px solid var(--text); background: var(--ground); height: var(--control); }
   #agent code { font: inherit; overflow-wrap: anywhere; user-select: all; }
@@ -107,14 +109,17 @@
   [data-pin^="top"].panel-open .pill svg { rotate: none; }
 
   .panel { width: 100%; max-width: 400px; box-sizing: border-box; display: flex; flex-direction: column; border: 1px solid var(--text); background: var(--ground); }
-  .panel > * { border-bottom: 1px solid var(--line); }
+  .overlay .panel { max-height: calc(100dvh - var(--control) - 2 * var(--edge) - 8px); overflow-y: auto; overscroll-behavior: contain; }
+  .panel > * { flex: none; border-bottom: 1px solid var(--line); }
+  /* The menu shows what is changed in the middle of things, or all the rest. */
+  .overlay .panel:not(.all) > .rest, .overlay .panel.all > :is(.first, .stats, .delay) { display: none; }
   .amiss, .notice { margin: 0; padding: 8px var(--inset); }
   .amiss { white-space: pre-line; }  /* each thing the host says on a line of its own */
   .amiss::before { content: "! "; font-weight: 500; }
   .notice { display: none; background: var(--text); color: var(--ground); }
   .slow .notice { display: block; }
   /* A warning about the host colours the whole frame, the menu's edges and the pill, never a block inside it. */
-  .warned :is(.panel, .pill), .warned .settings { border-color: var(--warn); }
+  .warned :is(.panel, .pill) { border-color: var(--warn); }
   .warned .actions button + button { border-left-color: var(--warn); }
   .newer { color: var(--newer); }
   .newer::before { content: "↑ "; }
@@ -133,7 +138,11 @@
   .offer button { align-self: stretch; padding: 0 14px; border: 0; border-left: 1px solid var(--text); background: var(--text); color: var(--ground); font-weight: 500; }
   .drop { position: fixed; inset: var(--edge); border: 1px dashed var(--text); display: flex; align-items: flex-end; justify-content: center; padding-bottom: var(--edge); pointer-events: none; z-index: 2; }
   .drop span { padding: 6px 10px; background: var(--ground); }
-  .now { display: flex; gap: 18px; font-size: 16px; font-weight: 500; white-space: nowrap; }
+  .health { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 500; }
+  .health::before { content: ""; width: 8px; height: 8px; background: var(--newer); }
+  .slow .health::before { background: var(--warn); }
+  .now { display: flex; gap: 18px; color: var(--muted); white-space: nowrap; }
+  body:not(.detailed) :is(#now-picture, .delay) { display: none; }
   .delay { gap: 6px; }
   .bar { display: flex; gap: 2px; height: 6px; }
   .bar i { flex: var(--weight, 1) 1 0; min-width: 2px; background: var(--text); transition: flex-grow .8s ease; }
@@ -146,25 +155,29 @@
   .legend { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
   .legend span:nth-child(even) { color: var(--muted); }
   .legend span { white-space: nowrap; }
-  .priority { padding: 0 var(--inset) 8px; display: flex; flex-direction: column; }
-  .steps { display: flex; align-items: center; }
-  .steps span { flex: 1 1 0; }
-  .steps span:last-child { text-align: right; }
-  .steps label { width: 28px; height: var(--control); display: flex; align-items: center; justify-content: center; cursor: pointer; }
-  .steps input { appearance: none; width: 12px; height: 12px; margin: 0; border: 1px solid var(--text); background: none; cursor: pointer; }
-  .steps input:checked { background: var(--text); }
-  /* The lines between the settings are the grid's own ground showing through its gaps. */
-  .settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22ch), 1fr)); gap: 1px; background: var(--line); border-bottom-color: var(--text); }
-  .setting { min-width: 0; height: var(--control); padding: 0 var(--inset); display: flex; align-items: center; gap: 8px; background: var(--ground); color: var(--muted); white-space: nowrap; }
-  .setting.wide { grid-column: 1 / -1; }
+  .modes { padding: var(--inset) var(--inset) 8px; display: flex; flex-wrap: wrap; }
+  .modes label { position: relative; flex: 1 1 0; height: var(--control); display: flex; align-items: center; justify-content: center; border: 1px solid var(--text); cursor: pointer; }
+  .modes label + label { border-left: 0; }
+  .modes label:has(:checked) { background: var(--text); color: var(--ground); font-weight: 500; }
+  .modes label:has(:focus-visible) { outline: 2px solid var(--newer); outline-offset: 1px; z-index: 1; }
+  .modes input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
+  .modes .says { flex: 1 0 100%; margin-top: 8px; min-height: 2.8em; }
+  .group { margin: 0; padding: 12px var(--inset) 6px; border-top: 1px solid var(--text); font-size: inherit; font-weight: 500; }
+  .setting { min-height: var(--row, var(--control)); box-sizing: border-box; padding: 0 var(--inset); display: flex; align-items: center; gap: 12px; border-top: 1px solid var(--line); color: var(--muted); }
+  .setting > :first-child { flex: 1 1 0; min-width: 0; padding: 6px 0; }
+  .setting small { display: block; font-size: 12px; }
+  .setting button { flex: none; white-space: nowrap; }
+  .setting select { min-height: var(--row, var(--control)); }
+  .turn { width: 100%; min-height: var(--row, var(--control)); padding: 0 var(--inset); display: flex; justify-content: space-between; align-items: center; border: 0; background: var(--ground); font-weight: 500; }
+  .first .turn { border-top: 1px solid var(--line); }
+  .touch { --row: 44px; }
   .display-info { margin: 0; padding: 8px var(--inset); }
   #pointer-info { margin-top: 4px; }
   :is(#list-screens, #lock-pointer) { border: 0; background: none; padding: 0; text-decoration: underline; }
-  #lock-pointer { margin-left: auto; color: var(--text); }
+  #lock-pointer { min-height: var(--row, var(--control)); color: var(--text); }
   .connect #screen { margin-right: 0; padding-right: 0; }
   .connected #list-screens { display: none; }
-  .setting input { margin-left: auto; }
-  .setting select { appearance: none; flex: 1 1 0; min-width: 0; height: 100%; margin-right: calc(-1 * var(--inset)); padding: 0 var(--inset) 0 0; border: 0; background: var(--ground); color: var(--text); text-align: right; text-align-last: right; text-overflow: ellipsis; cursor: pointer; }
+  .setting select { appearance: none; flex: 0 1 auto; min-width: 0; max-width: 60%; margin-right: calc(-1 * var(--inset)); padding: 0 var(--inset) 0 0; border: 0; background: var(--ground); color: var(--text); text-align: right; text-align-last: right; text-overflow: ellipsis; cursor: pointer; }
   /* A setting is marked as a whole, its name included, while its select has the focus or its list is open. */
   .setting:has(:is(select:focus-visible, select:open)) { outline: 2px solid var(--text); outline-offset: -2px; }  /* :is passes over :open where it is unknown */
   .setting select:focus-visible { outline: none; }
@@ -210,10 +223,9 @@
   .touch.side #keys { width: var(--control); padding: 0; }
   .pad .pill { min-width: 0; margin-left: auto; }
   .pad #pill-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .touch .overlay .panel { touch-action: pan-y; overflow-y: auto; overscroll-behavior: contain; }
-  .touch .panel > * { flex: none; }
+  .touch .overlay .panel { max-height: none; touch-action: pan-y; }
   .touch .overlay :is(.stats, .delay, .display-info) { padding-block: 5px; }
-  .touch .actions { position: sticky; bottom: 0; border-top: 1px solid var(--line); }
+  .touch .actions button { height: var(--row); }
   .touch :is(.now, .legend) { flex-wrap: wrap; row-gap: 2px; }
   .touch.connected:not(.no-local-pointer) .point { display: block; }
   .point { width: 16px; height: 24px; background: 0 0 / 100% 100% no-repeat url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 21"><path d="M.5.9v17l4.500-4 3.500 6.600 3-1.600-3.500-6.400h5.500z" fill="white" stroke="black"/></svg>'); }
@@ -223,7 +235,7 @@
   :is(.pad, .keybar) button[aria-pressed="true"], .pad .buttons button.down { background: var(--text); color: var(--ground); font-weight: 500; }
   /* The field the phone's keyboard types into: out of sight, and large enough in type that Safari does not zoom to it. */
   .touch .typing { user-select: text; -webkit-user-select: text; display: block; position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; font-size: 16px; }
-  .actions { display: flex; border-bottom: 0; }
+  .actions { position: sticky; bottom: 0; display: flex; border-top: 1px solid var(--text); border-bottom: 0; }
   .actions button { flex: 1 1 0; height: var(--control); border: 0; background: var(--ground); }
   .actions button + button { border-left: 1px solid var(--text); }
   .hud { position: fixed; top: 10px; left: 10px; z-index: 4; pointer-events: none; padding: 4px 10px; border: 1px solid var(--line); background: rgb(0 0 0 / .72); backdrop-filter: blur(8px); font: 11px/1.4 var(--mono); font-variant-numeric: tabular-nums; color: var(--text); display: flex; align-items: center; gap: 7px; white-space: nowrap; }
@@ -272,47 +284,50 @@
       <input id="password" name="password" type="password" autocomplete="current-password" autofocus required>
       <button class="primary">Connect</button>
     </div>
-    <details id="agent" hidden>
-      <summary>Connect a coding agent (MCP)</summary>
-      <div class="setup">
-        <label class="setting">Agent
-          <select id="agent-client">
-            <option value="claude">Claude Code</option>
-            <option value="codex">Codex</option>
-            <option value="opencode">OpenCode</option>
-            <option value="url">Other · HTTP URL</option>
-          </select>
-        </label>
-        <label class="setting">Access
-          <select id="agent-mode">
-            <option value="view" selected>View only</option>
-            <option value="control">View and control</option>
-          </select>
-        </label>
-        <label class="option"><input id="agent-live" type="checkbox" autocomplete="off">Allow live video for compatible agents</label>
-        <span class="says">All apps on this Tailscale device get access. Screen content can go to your AI provider. Control applies to the entire desktop.</span>
-        <button type="button" id="agent-toggle">Enable MCP</button>
-        <span class="says" id="agent-note" role="status"></span>
-        <div id="agent-adapter" hidden>
-          <label class="option"><input id="agent-watch" type="checkbox" autocomplete="off">Add the local watch tool</label>
-          <span class="says" id="agent-download" hidden>Save <a href="/live-mcp.mjs" download>live-mcp.mjs</a> in Downloads.
-            Requires Node.js 22+ and FFmpeg on the agent device. Review the script before running it.</span>
-        </div>
-        <span class="says" id="agent-hint"></span>
-        <code id="agent-command"></code>
-        <button type="button" id="agent-copy">Copy command</button>
-      </div>
-    </details>
+  </form>
+  <p class="summary" id="summary"></p>
+  <details class="fold" id="options">
+    <summary>Options</summary>
     <label class="option">
-      <input type="checkbox" name="fullscreen" checked>
+      <input type="checkbox" name="fullscreen" form="login" checked>
       <span>Open in full screen <small>Sends system shortcuts to the remote computer. Hold Esc to leave.</small></span>
     </label>
     <label class="option">
-      <input type="checkbox" name="auto">
+      <input type="checkbox" name="auto" form="login">
       <span>Connect on open <small>Skips this page from the next visit on. Full screen then begins with the first click.</small></span>
     </label>
-  </form>
-  <p class="summary" id="summary"></p>
+  </details>
+  <details class="fold" id="agent" hidden>
+    <summary>Give a coding agent access (MCP)</summary>
+    <div class="setup">
+      <label class="setting">Agent
+        <select id="agent-client">
+          <option value="claude">Claude Code</option>
+          <option value="codex">Codex</option>
+          <option value="opencode">OpenCode</option>
+          <option value="url">Other · HTTP URL</option>
+        </select>
+      </label>
+      <label class="setting">Access
+        <select id="agent-mode">
+          <option value="view" selected>View only</option>
+          <option value="control">View and control</option>
+        </select>
+      </label>
+      <label class="option"><input id="agent-live" type="checkbox" autocomplete="off">Allow live video for compatible agents</label>
+      <span class="says">All apps on this Tailscale device get access. Screen content can go to your AI provider. Control applies to the entire desktop.</span>
+      <button type="button" id="agent-toggle">Enable MCP</button>
+      <span class="says" id="agent-note" role="status"></span>
+      <div id="agent-adapter" hidden>
+        <label class="option"><input id="agent-watch" type="checkbox" autocomplete="off">Add the local watch tool</label>
+        <span class="says" id="agent-download" hidden>Save <a href="/live-mcp.mjs" download>live-mcp.mjs</a> in Downloads.
+          Requires Node.js 22+ and FFmpeg on the agent device. Review the script before running it.</span>
+      </div>
+      <span class="says" id="agent-hint"></span>
+      <code id="agent-command"></code>
+      <button type="button" id="agent-copy">Copy command</button>
+    </div>
+  </details>
   <p class="version"><span id="running"></span><a class="newer" id="newer-here" target="_blank" rel="noopener" hidden></a></p>
 </main>
 
@@ -321,6 +336,7 @@
     <p class="amiss" id="amiss" hidden></p>
     <p class="notice" id="notice"></p>
     <div class="stats">
+      <strong class="health" id="health">Good connection</strong>
       <div class="now"><output id="now-fps">–</output><output id="now-delay">–</output><output id="now-bitrate">–</output></div>
       <small id="now-picture">–</small>
     </div>
@@ -340,125 +356,38 @@
         <span>Decode <output class="decode">–</output> ms</span>
       </div>
     </div>
-    <div class="priority">
-      <div class="steps" role="radiogroup" aria-label="What gives way when the connection is not enough">
-        <span>Response</span>
-        <label><input type="radio" name="patience" value="25" aria-label="Response first"></label>
-        <label><input type="radio" name="patience" value="50" aria-label="Response"></label>
-        <label><input type="radio" name="patience" value="100" aria-label="Balanced" checked></label>
-        <label><input type="radio" name="patience" value="200" aria-label="Quality"></label>
-        <label><input type="radio" name="patience" value="400" aria-label="Quality first"></label>
-        <span>Quality</span>
+    <div class="first">
+      <div class="modes" role="radiogroup" aria-label="What matters most">
+        <label><input type="radio" name="patience" value="25">Fast</label>
+        <label><input type="radio" name="patience" value="100" checked>Balanced</label>
+        <label><input type="radio" name="patience" value="400">Sharp</label>
+        <span class="says" id="patience-says"></span>
       </div>
-      <span class="says" id="patience-says"></span>
-    </div>
-    <div class="settings">
-      <label class="setting">Bitrate
-        <select name="bitrate">
-          <option value="">Auto</option>
-          <option value="2000">2 Mbit/s</option>
-          <option value="5000">5 Mbit/s</option>
-          <option value="10000">10 Mbit/s</option>
-          <option value="20000">20 Mbit/s</option>
-          <option value="40000">40 Mbit/s</option>
-        </select>
-      </label>
-      <label class="setting">Frame rate
-        <select name="fps" title="120/144 fps where the host's screen changes that often and its encoder keeps up; 60 otherwise.">
-          <option value="60">60 fps</option>
-          <option value="90">90 fps</option>
-          <option value="120">120 fps</option>
-          <option value="144">144 fps</option>
-          <option value="30">30 fps</option>
-          <option value="15">15 fps</option>
-        </select>
-      </label>
-      <label class="setting">Size
-        <select name="size" title="Auto adapts video resolution. Host keeps the original resolution. Client requests a desktop sized to this window.">
-          <option value="auto">Auto</option>
-          <option value="host">Host</option>
-          <option value="client">Client</option>
-        </select>
-      </label>
-      <label class="setting">Codec
-        <select name="codec" title="Auto selects the best codec supported by both ends (AV1, HEVC, or H.264).">
-          <option value="auto">Auto</option>
-          <option value="av1">AV1</option>
-          <option value="hevc">HEVC</option>
-          <option value="h264">H.264</option>
-        </select>
-      </label>
-      <label class="setting">Colour depth
-        <select name="depth" title="10-bit reduces banding on gradients and dark UIs when supported by both ends.">
-          <option value="auto">Auto</option>
-          <option value="10">10-bit</option>
-          <option value="8">8-bit</option>
-        </select>
-      </label>
-      <label class="setting">Colour detail
-        <select name="chroma" title="Full keeps coloured text and thin lines crisp, for more work on both ends and more data. Reduced halves colour detail. Auto reduces colour during motion and sharpens stationary text.">
-          <option value="auto">Auto</option>
-          <option value="444">Full</option>
-          <option value="420">Reduced</option>
-        </select>
-      </label>
-      <label class="setting">Sharpness
-        <select name="sharpness" title="AMD FidelityFX CAS text sharpening applied on the GPU. Auto applies subtle sharpening for 4:2:0 or upscaled frames.">
-          <option value="auto">Auto</option>
-          <option value="off">Off</option>
-          <option value="subtle">Subtle</option>
-          <option value="crisp">Crisp</option>
-        </select>
-      </label>
-      <label class="setting">Render
-        <select name="render" title="Main WebGL2 works everywhere. Worker OffscreenCanvas isolates video decode and render from main-thread jank.">
-          <option value="auto">Main WebGL2</option>
-          <option value="worker">Worker OffscreenCanvas</option>
-        </select>
-      </label>
-      <label class="setting">Pointer lock
-        <button type="button" id="lock-pointer" title="Capture relative mouse movement for 3D, CAD, or games (Esc to release).">Lock</button>
-      </label>
-      <label class="setting">Pointer
-        <select name="cursor" aria-describedby="pointer-info">
-          <option value="auto">Auto</option>
-          <option value="no">Local</option>
-          <option value="yes">Streamed</option>
-        </select>
-      </label>
-      <label class="setting">Sound
-        <select name="sound">
-          <option value="on">On</option>
-          <option value="off">Off</option>
-        </select>
-      </label>
-      <label class="setting">Menu
-        <select name="pin" title="Where this menu and its numbers stand: at the middle of the bottom edge, or in a corner.">
-          <option value="bottom">Bottom</option>
-          <option value="top-left">Top left</option>
-          <option value="top-right">Top right</option>
-          <option value="bottom-left">Bottom left</option>
-          <option value="bottom-right">Bottom right</option>
-        </select>
-      </label>
-      <label class="setting" title="Keeps the frame rate, delay and bitrate in view. Otherwise they slide in when the pointer comes near.">Always shown
-        <input type="checkbox" name="shown">
-      </label>
-      <label class="setting" title="Show a compact live performance overlay in the corner (Ctrl+Alt+S).">Stats HUD
-        <input type="checkbox" name="hud">
-      </label>
-      <div class="setting wide" id="screens">
+      <div class="setting" id="screens">
         <label for="screen">Screen</label>
-        <select name="screen" id="screen" title="Switch monitors live with Ctrl+Alt+1..9"><option value="">First available</option></select>
+        <select name="screen" id="screen"><option value="">First available</option></select>
         <button type="button" id="list-screens">List screens</button>
       </div>
+      <div id="everyday"></div>
+      <div class="display-info says" id="display-info" aria-live="polite"></div>
+      <button type="button" class="turn" id="more">All settings <span aria-hidden="true">›</span></button>
     </div>
-    <div class="display-info says" aria-live="polite">
-      <div id="display-info"></div>
-      <div id="pointer-info"></div>
+    <div class="rest">
+      <button type="button" class="turn" id="back">‹ Back</button>
+      <h2 class="group">Picture</h2>
+      <div id="picture"></div>
+      <h2 class="group">Mouse</h2>
+      <div id="mouse"></div>
+      <label class="setting"><span>Capture mouse <small>For games and 3D. Esc releases it.</small></span>
+        <button type="button" id="lock-pointer">Capture</button>
+      </label>
+      <div class="display-info says" id="pointer-info" aria-live="polite"></div>
+      <h2 class="group">This menu</h2>
+      <div id="menu"></div>
+      <div class="display-info says">* The picture pauses for a moment while this changes.</div>
     </div>
     <div class="actions">
-      <button type="button" id="upload">Upload</button>
+      <button type="button" id="upload">Send files</button>
       <button type="button" id="fullscreen">Full screen</button>
       <button type="button" id="leave">Disconnect</button>
     </div>
@@ -477,7 +406,49 @@
 <script>
 const $ = id => document.getElementById(id);
 const canvas = document.querySelector('canvas'), login = $('login'), settings = $('settings');
-const SAVED = ['bitrate', 'patience', 'fps', 'size', 'codec', 'depth', 'chroma', 'sharpness', 'render', 'cursor', 'sound', 'pin', 'screen'];
+// A device that is worked with fingers and has no pointer of its own gets the trackpad (see "Fingers").
+const TOUCH = matchMedia('(hover: none) and (pointer: coarse)').matches;
+
+// The settings besides mode and screen, by the part of the menu they stand in. A choice is the value, which the
+// host or this script knows, and its words; the first is the default. One that `restarts` needs a new session.
+const SETTINGS = {
+  everyday: [
+    { name: 'size', label: 'Desktop size', restarts: true, help: 'The picture pauses briefly while this changes.', choices: [['auto', 'Automatic'],
+      ...(TOUCH ? [['compact', 'Compact'], ['host', 'Same as host']] : [['host', 'Same as host'], ['client', 'Fit my window']])] },
+    { name: 'sound', label: 'Sound', choices: [['on', 'On'], ['off', 'Off']] },
+  ],
+  picture: [
+    { name: 'bitrate', label: 'Data limit', choices: [['', 'Automatic'], ...[2, 5, 10, 20, 40].map(rate => [rate * 1000, `${rate} Mbit/s`])] },
+    { name: 'fps', label: 'Frame rate', restarts: true, help: 'Up to what the host’s screen and encoder manage.', choices: [60, 90, 120, 144, 30, 15].map(rate => [rate, `${rate} fps`]) },
+    { name: 'chroma', label: 'Colour detail', restarts: true, help: 'Full keeps thin coloured text crisp, for more data.', choices: [['auto', 'Automatic'], ['444', 'Full'], ['420', 'Reduced']] },
+    { name: 'sharpness', label: 'Sharpening', choices: [['auto', 'Automatic'], ['off', 'Off'], ['subtle', 'Subtle'], ['crisp', 'Crisp']] },
+    { name: 'codec', label: 'Video format', restarts: true, help: 'Change it only if the picture fails.', choices: [['auto', 'Automatic'], ['av1', 'AV1'], ['hevc', 'HEVC'], ['h264', 'H.264']] },
+    { name: 'depth', label: 'Colour depth', restarts: true, help: '10-bit smooths gradients.', choices: [['auto', 'Automatic'], ['10', '10-bit'], ['8', '8-bit']] },
+  ],
+  mouse: [
+    { name: 'cursor', label: 'Pointer drawn by', restarts: true, choices: [['auto', 'Automatic'], ['no', 'This device'], ['yes', 'The host']] },
+  ],
+  menu: [
+    // A phone's menu stays above the trackpad, and its pill in sight.
+    ...(TOUCH ? [] : [{ name: 'pin', label: 'Position', choices: [['bottom', 'Bottom'], ['top-left', 'Top left'], ['top-right', 'Top right'], ['bottom-left', 'Bottom left'], ['bottom-right', 'Bottom right']] }]),
+    { name: 'numbers', label: 'Numbers on screen', help: TOUCH ? '' : 'Ctrl+Alt+S switches the detailed ones.',
+      choices: [['near', TOUCH ? 'Short' : 'When near'], ...(TOUCH ? [] : [['always', 'Always']]), ['detailed', 'Detailed']] },
+  ],
+};
+for (const [part, list] of Object.entries(SETTINGS)) {
+  $(part).append(...list.map(({ name, label, help, restarts, choices }) => {
+    const row = document.createElement('label'), words = document.createElement('span'), select = document.createElement('select');
+    row.className = 'setting';
+    words.textContent = label + (restarts && part !== 'everyday' ? ' *' : '');
+    if (help) words.append(Object.assign(document.createElement('small'), { textContent: help }));
+    select.name = name;
+    select.append(...choices.map(([value, text]) => new Option(text, value)));
+    row.append(words, select);
+    return row;
+  }));
+}
+const RESTARTS = Object.values(SETTINGS).flat().filter(setting => setting.restarts).map(setting => setting.name);
+const SAVED = ['patience', 'screen', ...Object.values(SETTINGS).flat().map(setting => setting.name)];
 
 // What the host sends, as native/src/ws.rs and stream/flv.rs say: a binary message's first byte tells its kind,
 // and video goes in FLV, a header that begins with "F" and then tags of [type, size:3, time:3+1, stream:3,
@@ -501,8 +472,6 @@ let socket, stop, greeted, udpReady = false;  // commands must follow the login,
 let path = null;    // its session to the host's UDP side, where there is one
 let moves = 0;      // how many moves of the pointer were sent
 const connected = () => document.body.classList.contains('connected');
-// A device that is worked with fingers and has no pointer of its own gets the trackpad (see "Fingers").
-const TOUCH = matchMedia('(hover: none) and (pointer: coarse)').matches;
 document.body.classList.toggle('touch', TOUCH);
 const SETTINGS_KEY = TOUCH ? 'touchSettings' : 'settings';
 const utf8 = new TextEncoder();
@@ -1649,9 +1618,16 @@ if (!TOUCH) {
 
 function showPanel(open) {
   settings.hidden = !open;
-  if (open) settings.scrollTop = 0;
+  if (open) showAll(false);
   document.body.classList.toggle('panel-open', open);
 }
+
+function showAll(all) {
+  settings.classList.toggle('all', all);
+  settings.scrollTop = 0;
+}
+$('more').onclick = () => { showAll(true); $('back').focus(); };
+$('back').onclick = () => { showAll(false); $('more').focus(); };
 
 // The login's button while a login is out, which ends when the session begins or ends.
 function setConnecting(on) {
@@ -1678,7 +1654,7 @@ function setConnected(on, problem = '', warning = false) {
     document.body.classList.remove('slow', 'waiting');
     $('hud').hidden = true;
     showPanel(false);
-    login.after(settings);
+    $('options').append(settings);
     settings.hidden = false;
   }
   showDisplay();
@@ -1716,6 +1692,7 @@ function showStatistics(frames, parts, received, allowed, heldBack, way) {
   const mbps = kbps => (kbps / 1000).toFixed(1) + ' Mbit/s';
   const rate = mbps(received), limit = mbps(allowed);
   document.body.classList.toggle('slow', slow);
+  $('health').textContent = slow ? 'Slow connection' : 'Good connection';
   statOut.fps.textContent = `${frames} fps`;
   statOut.delay.textContent = `${delay} ms`;
   statOut.bitrate.textContent = rate;
@@ -1752,7 +1729,7 @@ function showStatistics(frames, parts, received, allowed, heldBack, way) {
     el.out.textContent = value.toFixed(value < 10 ? 1 : 0);
   }
   const hudEl = $('hud');
-  if (hudEnabled && hudEl && connected()) {
+  if (settings.numbers.value === 'detailed' && connected()) {
     hudEl.hidden = false;
     hudEl.classList.toggle('bad', slow || (host.loss || 0) >= 5);
     hudEl.classList.toggle('warn', !slow && ((host.loss || 0) >= 1 || delay >= 45 || pacingStats.drops > 2));
@@ -1769,8 +1746,6 @@ function showStatistics(frames, parts, received, allowed, heldBack, way) {
     dot.className = 'dot';
     dot.setAttribute('aria-hidden', 'true');
     hudEl.replaceChildren(dot, document.createTextNode(partsHud.join(' · ')));
-  } else if (hudEl && !hudEl.hidden) {
-    hudEl.hidden = true;
   }
 }
 
@@ -2011,6 +1986,7 @@ $('transfer-cancel').onclick = () => cancelTransfer();
 // have restarted, or have handed over between the login screen and the desktop behind it.
 const RETRY = 30000, RECONNECT = 1000;  // ms
 let retryUntil = 0, leaving = false;
+let hearing = null;  // switches the session's sound on or off
 // What the host says is wrong with it: what keeps it from controlling its desktop (`problems`, while that is
 // so), and why it does not show its screen (`ended`, until it shows it again). Both stand at the menu's top.
 let problems = [], ended = '';
@@ -2055,14 +2031,14 @@ const pointer = (() => {
   };
   function describe(global = shared) {
     shared = global;
-    const local = 'Local · Moves immediately. Uses the host shape when available.';
-    const video = 'Streamed · Shows the host pointer with the video.';
+    const local = 'Drawn by this device: it moves at once, in the host’s shape where that is known.';
+    const video = 'Drawn by the host: it comes with the video.';
     const preferred = settings.cursor.value;
-    const auto = 'Auto uses Local for control and Streamed for view-only sessions.';
+    const auto = 'Automatic: this device draws it, or the host while you can only watch.';
     const choice = preferred === 'auto' ? auto : preferred === 'yes' ? video : local;
     let active = streamed ? video : local;
-    const note = shared ? ' Hyprland shares one mode across viewers. Local hides the host pointer.' : '';
-    if (TOUCH && shared) active = streamed ? 'Streamed ·' : 'Local ·';
+    const note = shared ? ' Hyprland shares one mode across viewers. Drawn here, it is hidden on the host.' : '';
+    if (TOUCH && shared) active = streamed ? 'Drawn by the host.' : 'Drawn by this device.';
     info.textContent = (connected() ? active : choice) + note;
   }
   function resize() {
@@ -2612,7 +2588,14 @@ function connect(retrying = false) {
     else undecoded = true;
     ws.close();
   };
-  const video = videoPlayer(onDecodeFail), sound = soundPlayer();
+  const video = videoPlayer(onDecodeFail);
+  let sound = soundPlayer(), sends = false;
+  // Muting takes effect here at once. The host sends no sound to a session that began without it.
+  hearing = on => {
+    if (on && !sends) return connect();
+    sound?.close();
+    sound = soundPlayer();
+  };
   let live = false, refused = false;
   greeted = false;
   let bytes = 0, received = 0, roundTrip = 0, quietest = Infinity;
@@ -2801,6 +2784,7 @@ function connect(retrying = false) {
       ...Object.fromEntries(new FormData(settings)), ...videoSize(),
     };
     if (!unpacker) hello.chroma = REDUCED;
+    sends = hello.sound === 'on';
     if (hello.size === 'client') {
       clientWindow = hello.window;
       // Disabled controls are omitted by FormData. Keep the selected fallback display.
@@ -2829,7 +2813,7 @@ function connect(retrying = false) {
   };
   // Closing can take a while on a congested link, so a replaced session is silenced at once rather than in onclose.
   stop = () => {
-    stop = null;
+    stop = hearing = null;
     clearTimeout(resizing);
     clearInterval(ping);
     clearInterval(report);
@@ -2928,11 +2912,8 @@ const releaseAll = () => held.forEach(code => key(code, false));
 function onKey(event) {
   if (connected() && event.type === 'keydown' && event.ctrlKey && event.altKey && event.code === 'KeyS') {
     event.preventDefault();
-    hudEnabled = !hudEnabled;
-    if (settings.hud) settings.hud.checked = hudEnabled;
-    try { localStorage.hud = hudEnabled; } catch {}
-    const hudEl = $('hud');
-    if (hudEl && !hudEnabled) hudEl.hidden = true;
+    settings.numbers.value = settings.numbers.value === 'detailed' ? 'near' : 'detailed';
+    settings.numbers.dispatchEvent(new Event('change', { bubbles: true }));
     return;
   }
   if (connected() && event.type === 'keydown' && event.ctrlKey && event.altKey && /^Digit[1-9]$/.test(event.code)) {
@@ -3042,7 +3023,7 @@ if (lockBtn) {
   if (TOUCH || !canvas.requestPointerLock) lockBtn.closest('label').hidden = true;
   else {
     lockBtn.onclick = () => document.pointerLockElement === canvas ? document.exitPointerLock?.() : canvas.requestPointerLock?.();
-    document.addEventListener('pointerlockchange', () => { lockBtn.textContent = document.pointerLockElement === canvas ? 'Unlock' : 'Lock'; });
+    document.addEventListener('pointerlockchange', () => { lockBtn.textContent = document.pointerLockElement === canvas ? 'Release' : 'Capture'; });
   }
 }
 document.addEventListener('visibilitychange', () => path?.vis?.(document.hidden));
@@ -3397,8 +3378,8 @@ function agentState(note) {
   liveVideo.disabled = mode.disabled = settings.inert = active;
   toggle.disabled = !active && (!settings.screen.value || virtualDisplay());
   toggle.textContent = active ? 'Stop MCP' : 'Enable MCP';
-  $('agent-note').textContent = note || (virtualDisplay() ? 'Choose Auto or Host size to share a screen.' :
-    settings.screen.value ? 'Share ' + settings.screen.value + '. Choose a different screen in the settings below.' : 'List screens to choose a display.');
+  $('agent-note').textContent = note || (virtualDisplay() ? 'To share a screen, set Desktop size to Automatic or Same as host.' :
+    settings.screen.value ? 'Share ' + settings.screen.value + '. Choose another under Options.' : 'Choose a screen under Options.');
 }
 function stopAgent() {
   grant?.close();
@@ -3466,11 +3447,12 @@ function showDisplay() {
     const { size, display } = videoSize();
     shared += size === 'host' ? ' Full host resolution.' : ` Video adapts up to ${display} px on the long edge.`;
   }
-  displayWarning = [displayFallback && 'Client sizing unavailable. Showing a host display.', missingScreen && !virtualDisplay() &&
+  displayWarning = [displayFallback && 'Could not fit the desktop to your window. Showing a host display.', missingScreen && !virtualDisplay() &&
     'Selected screen unavailable. Using the first available screen.'].filter(Boolean).join(' ');
   const message = client && !displayFallback ?
-    displayNotes[displayKind] ?? 'Client sizing may change or turn off local displays. Do not assume privacy.' : shared;
+    displayNotes[displayKind] ?? 'This may change or turn off the host’s displays. Do not assume privacy.' : shared;
   $('display-info').textContent = connected() || !displayWarning ? message : displayWarning + ' ' + message;
+  if (displayWarning && !connected()) $('options').open = true;
   showProblems();
   $('screens').hidden = virtualDisplay() || connected() && !settings.screen.value;
   settings.screen.disabled = virtualDisplay();
@@ -3525,29 +3507,24 @@ login.onsubmit = event => {
 };
 settings.onsubmit = event => event.preventDefault();
 // What the choice between response and quality means, in words, and where the menu stands and whether it stays.
-const PATIENCE_SAYS = {
-  25: 'Response first: lowest latency, 4:2:0 colour, shrinks size first (25 ms budget).',
-  50: 'Response: low latency, shrinks size under load, 4:4:4 when idle and fast (50 ms budget).',
-  100: 'Balanced: adapts resolution to 540p, sharpens idle text in 4:4:4 (100 ms budget).',
-  200: 'Quality: prefers dropping frame rate over resolution, keeps ≥720p and crisp text (200 ms budget).',
-  400: 'Quality first: keeps native resolution and full 4:4:4 colour, drops frame rate first (400 ms budget).',
+const MODE_SAYS = {
+  25: 'Quickest reaction. The picture softens when the connection is busy. Best for games.',
+  100: 'Quick reaction, and text sharpens as soon as the screen is still.',
+  400: 'Full detail, always. Motion may lag on a slow connection.',
 };
-let hudEnabled = false;
 function showChoices() {
   showDisplay();
-  const chosen = settings.querySelector('[name=patience]:checked');
-  $('patience-says').textContent = PATIENCE_SAYS[chosen.value] ?? `${chosen.ariaLabel}: video may run ${chosen.value} ms behind.`;
-  document.body.dataset.pin = settings.pin.value;
-  document.body.classList.toggle('pinned', settings.shown.checked);
-  hudEnabled = !!settings.hud?.checked;
-  if (!hudEnabled) $('hud').hidden = true;
+  $('patience-says').textContent = MODE_SAYS[settings.patience.value];
+  document.body.dataset.pin = settings.pin?.value ?? 'bottom';
+  const numbers = settings.numbers.value;
+  document.body.classList.toggle('pinned', numbers === 'always');
+  document.body.classList.toggle('detailed', numbers === 'detailed');
+  if (numbers !== 'detailed') $('hud').hidden = true;
 }
 settings.onchange = event => {
   if (event.target === settings.screen) missingScreen = false;
   try {
     localStorage[SETTINGS_KEY] = JSON.stringify(Object.fromEntries(SAVED.map(name => [name, settings[name].value])));
-    localStorage.shown = settings.shown.checked;
-    if (settings.hud) localStorage.hud = settings.hud.checked;
   } catch {}
   const { name } = event.target;
   showChoices();
@@ -3555,7 +3532,8 @@ settings.onchange = event => {
   if (name === 'bitrate' || name === 'patience') send(name, +settings[name].value);  // take effect in the running stream
   else if (name === 'screen' && connected() && !virtualDisplay()) send('screen', settings.screen.value); // live zero-reconnect switch
   else if (name === 'sharpness') { path?.sharp?.(casSharpness(false, false)); } // applied live on the next frame in WebGL2 CAS shader
-  else if (name !== 'pin' && name !== 'shown' && name !== 'hud' && connected()) connect();              // the others when the capture starts
+  else if (name === 'sound') hearing?.(settings.sound.value === 'on');
+  if (RESTARTS.includes(name) && connected()) connect();
 };
 $('pill').onclick = () => showPanel(settings.hidden);
 $('leave').onclick = () => {
@@ -3566,30 +3544,20 @@ $('leave').onclick = () => {
 };
 $('fullscreen').onclick = () => document.fullscreenElement ? document.exitFullscreen() : enterFullscreen();
 
-if (TOUCH) {
-  settings.size.querySelector('[value=client]').remove();
-  settings.size.add(new Option('Compact', 'compact'), settings.size.querySelector('[value=host]'));
-  settings.size.title = 'Auto and Compact adapt video resolution. Host keeps all pixels for zooming in.';
-}
 try {
   const stored = localStorage[SETTINGS_KEY];
   const saved = JSON.parse(stored ?? localStorage.settings);
   // Earlier phone sessions saved a forced Host size even when only the sound changed.
   if (TOUCH && !stored) delete saved.size;
+  // What earlier versions had: five steps for three modes, and two boxes for the numbers.
+  saved.patience = { 50: 25, 200: 400 }[saved.patience] ?? saved.patience;
+  saved.numbers ??= localStorage.hud === 'true' ? 'detailed' : localStorage.shown === 'true' ? 'always' : 'near';
   if (saved.screen) settings.screen.add(new Option(saved.screen));
   for (const name of SAVED) {
-    if (name in saved) settings[name].value = saved[name];
+    if (saved[name] !== undefined) settings[name].value = saved[name];
     if (settings[name].selectedIndex < 0) settings[name].selectedIndex = 0;  // a saved choice that no longer exists
   }
 } catch {}
-try { settings.shown.checked = localStorage.shown === 'true'; } catch {}
-try { if (settings.hud) settings.hud.checked = localStorage.hud === 'true'; } catch {}
-// The phone menu stays above the trackpad.
-if (TOUCH) {
-  settings.pin.value = 'bottom';
-  settings.pin.closest('label').hidden = settings.shown.closest('label').hidden = true;
-  settings.hud.closest('label').classList.add('wide');  // the last of an odd number
-}
 if (!document.documentElement.requestFullscreen) login.fullscreen.closest('label').hidden = $('fullscreen').hidden = true;
 showChoices();
 try { login.password.value = localStorage.password ?? ''; } catch {}
