@@ -306,7 +306,9 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
             let (order, held) = &mut *keys;
             if order.early(place, (code, down)) {
                 mcp::take_over(&host_k);
-                moved_k(count, x.into(), y.into());
+                if typing::button(code) {
+                    moved_k(count, x.into(), y.into());
+                }
                 press(held, (code, down));
             }
         }));
@@ -370,7 +372,11 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
             }
             _ => {}
         }
-        let Ok(Value::Array(parts)) = serde_json::from_slice(&message) else { continue };
+        let Ok(Value::Array(parts)) = serde_json::from_slice(&message) else {
+            // The client has counted it, as text with half a character.
+            order.read(None);
+            continue;
+        };
         let number = |index: usize| parts.get(index).and_then(Value::as_i64).unwrap_or(0);
         let kind = parts.first().and_then(Value::as_str);
         let key = (kind == Some("key")).then(|| (number(1) as u16, number(2) != 0));

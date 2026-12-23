@@ -52,7 +52,8 @@ const MAX_DECODE_ERRORS = 3;
 const PAIRED = 0x80, EXTRA_ROW = 64;
 const HEAD = 13, NOTHING = 0xFFFFFFFF, DATAGRAM_BACKLOG = 4096;
 // Datagrams to the host, as quic.rs reads them: the token, a kind, and what that kind tells in words of 4 bytes.
-const TOKEN_LENGTH = 16, STATUS_KIND = 0, SCROLL_KIND = 1, REL_KIND = 2, GAMEPAD_KIND = 3, KEY_KIND = 4, FIRST_MOVE = 5;
+const TOKEN_LENGTH = 16, STATUS_KIND = 0, SCROLL_KIND = 1, REL_KIND = 2, GAMEPAD_KIND = 3, FIRST_MOVE = 4;
+const KEY_KIND = FIRST_MOVE;  // a key is known by its length
 function toHost(token, kind, ...words) {
   const datagram = new Uint8Array(TOKEN_LENGTH + 1 + 4 * words.length), view = new DataView(datagram.buffer);
   datagram.set(token);

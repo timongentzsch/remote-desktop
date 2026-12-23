@@ -439,7 +439,8 @@ typing.oninput = event => {
   const now = typing.value;
   let same = 0;
   while (same < typed.length && typed[same] === now[same]) same++;
-  for (let gone = typed.length; gone > same; gone--) tap(BACKSPACE);
+  if (/[\uD800-\uDBFF]/.test(typed[same - 1])) same--;  // half a character is none
+  for (const _ of typed.slice(same)) tap(BACKSPACE);
   if (now.length > same) {
     noteInput();
     send('text', now.slice(same));

@@ -63,7 +63,8 @@ const WRAPPING: u64 = 30;
 /// A client's datagrams begin with the token and a byte that says what follows. How it is doing: the number
 /// of the last piece of video it could use, and that of the first it is missing (`NOTHING` if none). Or where
 /// the pointer goes: the count of this move, then x and y. Or a key or button, with where the pointer was then:
-/// its place among the client's messages, its code, whether it is down, and that move.
+/// its place among the client's messages, its code, whether it is down, and that move. A key is known by its
+/// length, so the moves of a page from before there were keys still count.
 /// client/shared.js makes them alike.
 const TOKEN: usize = 16;
 const TOLD: usize = 8;
@@ -71,8 +72,7 @@ const STATUS: u8 = 0;
 const SCROLL: u8 = 1;
 const REL: u8 = 2;
 const GAMEPAD: u8 = 3;
-const KEY: u8 = 4;
-const FIRST_MOVE: u8 = 5;
+const FIRST_MOVE: u8 = 4;
 pub const NOTHING: u32 = u32::MAX;
 
 /// What a session does with a move of the pointer that came over UDP: its count, x and y.
@@ -584,8 +584,8 @@ impl Client {
             self.link = Some(link.clone());
         }
         let Some(link) = &self.link else { return };
-        if *kind == KEY {
-            if let (Ok(bytes), Some(pressed)) = (<[u8; 2 * TOLD]>::try_from(rest), &*link.pressed.lock().unwrap()) {
+        if let Ok(bytes) = <[u8; 2 * TOLD]>::try_from(rest) {
+            if let Some(pressed) = &*link.pressed.lock().unwrap() {
                 let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
                 let (key, place) = (word(4), word(12));
                 pressed(word(0), (key >> 16) as u16, key & 1 != 0, (word(8), (place >> 16) as u16, place as u16));
