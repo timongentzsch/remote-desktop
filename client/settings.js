@@ -59,4 +59,16 @@ document.body.classList.toggle('touch', TOUCH);
 const SETTINGS_KEY = TOUCH ? 'touchSettings' : 'settings';
 const utf8 = new TextEncoder();
 const canSend = (way = socket) => greeted && way === socket && way.readyState === WebSocket.OPEN;
-const send = (...message) => canSend() && socket.send(JSON.stringify(message));
+// A key goes over UDP as well, with its place among the messages that count (session/keys.rs in the host has the
+// same list), so that the host does it in its turn whichever way is quicker.
+const UNCOUNTED = ['ping', 'decode', 'display', 'move', 'refresh', 'udp'];
+let sentCount = 0;
+function sendTo(way, data) {
+  sentCount++;
+  way.send(data);
+}
+const send = (...message) => {
+  if (!canSend()) return;
+  if (UNCOUNTED.includes(message[0])) socket.send(JSON.stringify(message));
+  else sendTo(socket, JSON.stringify(message));
+};

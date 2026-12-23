@@ -1,7 +1,7 @@
 // Runs off the page's own thread, after shared.js: receives the datagrams, puts the stream's pieces together and
 // decodes them. The page and it talk in messages, whose `t` says what they are.
 
-let transport, writer, closed = false, timer = 0, identity, moveBuf, statusBuf, scrollBuf, relBuf, padBuf;
+let transport, writer, closed = false, timer = 0, identity;
 let vdec = null, vActive = false, vSubmitted = [], vCodec = AVC, vChroma = 0, vErrors = 0;
 const hasVDec = typeof VideoDecoder === 'function' && typeof EncodedVideoChunk === 'function';
 const resetVDec = (askRefresh = false) => {
@@ -87,32 +87,19 @@ const feedWorker = bytes => {
   }
   return handled;
 };
-const write = (buf, kind, first, second) => {
-  if (!writer || closed) return;
-  buf[TOKEN_LENGTH] = kind;
-  buf[TOKEN_LENGTH + 1] = first >>> 24; buf[TOKEN_LENGTH + 2] = first >>> 16;
-  buf[TOKEN_LENGTH + 3] = first >>> 8;  buf[TOKEN_LENGTH + 4] = first;
-  buf[TOKEN_LENGTH + 5] = second >>> 24; buf[TOKEN_LENGTH + 6] = second >>> 16;
-  buf[TOKEN_LENGTH + 7] = second >>> 8;  buf[TOKEN_LENGTH + 8] = second;
-  writer.write(buf).catch(() => {});
-};
+const tell = (...said) => { if (writer && !closed) writer.write(toHost(identity, ...said)).catch(() => {}); };
 const joiner = pieceJoiner(bytes => {
   if (feedWorker(bytes)) return;
   const copy = bytes.slice();
   postMessage({ t: 'v', b: copy.buffer }, [copy.buffer]);
 }, () => {
   const [u, m] = joiner.status();
-  write(statusBuf, STATUS_KIND, u, m);
+  tell(STATUS_KIND, u, m);
 });
 onmessage = async ({ data }) => {
   if (data.t === 'open') {
     const bytes = hex => Uint8Array.from(hex.match(/../g), p => parseInt(p, 16));
     identity = bytes(data.token);
-    moveBuf = new Uint8Array(DATAGRAM_LENGTH); moveBuf.set(identity);
-    statusBuf = new Uint8Array(DATAGRAM_LENGTH); statusBuf.set(identity);
-    scrollBuf = new Uint8Array(DATAGRAM_LENGTH); scrollBuf.set(identity);
-    relBuf = new Uint8Array(DATAGRAM_LENGTH); relBuf.set(identity);
-    padBuf = new Uint8Array(DATAGRAM_LENGTH); padBuf.set(identity);
     try {
       if (typeof WebTransport === 'undefined') throw Error();
       const url = 'https://' + data.host + ':' + data.port + '/';
@@ -147,26 +134,9 @@ onmessage = async ({ data }) => {
     }
   } else if (data.t === 's') {
     const [u, m] = joiner.status();
-    write(statusBuf, STATUS_KIND, u, m);
-  } else if (data.t === 'm') {
-    write(moveBuf, data.k, data.c, data.p);
-  } else if (data.t === 'sc') {
-    write(scrollBuf, SCROLL_KIND, data.h, data.v);
-  } else if (data.t === 'rl') {
-    write(relBuf, REL_KIND, data.x, data.y);
-  } else if (data.t === 'gp') {
-    if (writer && !closed) {
-      padBuf[TOKEN_LENGTH] = GAMEPAD_KIND;
-      padBuf[TOKEN_LENGTH + 1] = (data.b >>> 8) & 0xFF;
-      padBuf[TOKEN_LENGTH + 2] = data.b & 0xFF;
-      padBuf[TOKEN_LENGTH + 3] = data.a[0] & 0xFF;
-      padBuf[TOKEN_LENGTH + 4] = data.a[1] & 0xFF;
-      padBuf[TOKEN_LENGTH + 5] = data.a[2] & 0xFF;
-      padBuf[TOKEN_LENGTH + 6] = data.a[3] & 0xFF;
-      padBuf[TOKEN_LENGTH + 7] = data.tr[0] & 0xFF;
-      padBuf[TOKEN_LENGTH + 8] = data.tr[1] & 0xFF;
-      writer.write(padBuf).catch(() => {});
-    }
+    tell(STATUS_KIND, u, m);
+  } else if (data.t === 'tell') {
+    tell(...data.said);
   } else if (data.t === 'r') {
     resetVDec();
     joiner.restart(data.n);

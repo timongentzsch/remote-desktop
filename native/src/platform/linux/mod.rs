@@ -68,6 +68,17 @@ fn tool<T>(command: &mut Command, read: impl FnOnce(&Output) -> Option<T>) -> Re
     })
 }
 
+/// The window that has the keyboard, where the desktop tells: the name of its screen, and its title and program.
+pub fn focused() -> Option<(String, String)> {
+    if hyprland::running() {
+        hyprland::focused()
+    } else if sway::running() {
+        sway::focused()
+    } else {
+        None
+    }
+}
+
 /// The desktop's screens, as its compositor or X server tells them.
 pub fn screens() -> Result<Vec<Screen>, String> {
     if compositor::available() { compositor::screens() } else { xserver::screens() }

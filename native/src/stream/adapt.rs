@@ -42,6 +42,8 @@ const CHROMA_REST: Duration = Duration::from_secs(8);
 const CHROMA_REST_LIMIT: Duration = Duration::from_secs(30);
 const CHROMA_SETTLE: Duration = Duration::from_secs(20);
 const CUT_DWELL: Duration = Duration::from_secs(2);
+/// This many poor frames in a row decide where a slow link lets few through.
+const FEW_POOR: u32 = 4;
 const RESIZE_SHARE: f64 = 0.8;
 const UPSCALE_SHARE: f64 = 0.7;
 const RECOVERY_GAIN: f64 = 1.5;
@@ -297,6 +299,10 @@ pub(super) struct Adapter {
     pub(super) effort: u32,
     pub(super) effort_rest: Rest,
     pub(super) weighed: Weighed,
+    /// The latest frames, as long as each was poor.
+    poor_run: Weighed,
+    /// The bitrate `fit_cut` saw last. The encoder may have taken a cut before that.
+    pub(super) judged: u32,
     pub(super) motion_fps: u32,
     pub(super) last_picture: Option<Instant>,
     pub(super) last_motion: Instant,
@@ -323,6 +329,8 @@ impl Adapter {
             effort: FIRST_EFFORT,
             effort_rest: Rest::new(now, REST, REST_LIMIT),
             weighed: Weighed::default(),
+            poor_run: Weighed::default(),
+            judged: 0,
             motion_fps: 0,
             last_picture: None,
             last_motion: now,
@@ -343,7 +351,7 @@ impl Adapter {
 
     pub(super) fn reset_on_open(&mut self, fps: u32, stacked: bool, now: Instant) {
         self.needs_rate = false;
-        self.weighed = Weighed::default();
+        (self.weighed, self.poor_run) = (Weighed::default(), Weighed::default());
         self.opened_at = now;
         self.warmup_frames = 0;
         self.chroma_entered_at = stacked.then_some(now);
@@ -501,8 +509,10 @@ impl Adapter {
         reopen
     }
 
+    /// Whether the bitrate, now `rate`, was cut so far that it calls for a smaller picture at once.
     pub(super) fn fit_cut(&mut self, cx: &mut Context<'_>, has_h264_vaapi: bool, rate: u32, now: Instant) -> bool {
-        if !cx.settings.auto_size || rate == 0 || rate >= cx.settings.kbps / 2 {
+        let was = std::mem::replace(&mut self.judged, rate);
+        if !cx.settings.auto_size || rate == 0 || rate >= was / 2 {
             return false;
         }
         let pol = policy(priority_of(cx.shared));
@@ -612,6 +622,14 @@ impl Adapter {
         self.weighed.coarse += u32::from(coarse && !climbing && !warming_up);
         self.weighed.poor += u32::from(poor && !climbing && !warming_up);
         self.weighed.time += took;
+        if poor && !climbing && !warming_up {
+            self.poor_run.frames += 1;
+            self.poor_run.poor += 1;
+            self.poor_run.time += took;
+            self.poor_run.span += gap.unwrap_or(interval);
+        } else {
+            self.poor_run = Weighed::default();
+        }
 
         let pol = policy(priority_of(cx.shared));
         let window = EFFORT_FRAMES.min(cx.settings.fps);
@@ -622,13 +640,14 @@ impl Adapter {
                 && cx.settings.height != pol.min_auto_height(cx.settings.kbps)
                 && cx.settings.height != HEIGHTS.last().copied()
                 && now.duration_since(self.opened_at) >= pol.downscale_dwell);
+        let few_but_poor = self.poor_run.frames >= FEW_POOR && self.poor_run.span >= CUT_DWELL;
         if cx.settings.auto_size
             && !climbing
             && can_degrade
-            && self.weighed.poor >= window / 2
-            && self.weighed.poor * 2 > self.weighed.frames
+            && (few_but_poor || (self.weighed.poor >= window / 2 && self.weighed.poor * 2 > self.weighed.frames))
         {
-            let sample = std::mem::take(&mut self.weighed);
+            let (weighed, run) = (std::mem::take(&mut self.weighed), std::mem::take(&mut self.poor_run));
+            let sample = if few_but_poor { run } else { weighed };
             let cost = (sample.time / sample.frames)
                 .max(Duration::from_micros(cx.shared.decode_micros.load(Ordering::Relaxed).into()));
             let mut reopen = false;

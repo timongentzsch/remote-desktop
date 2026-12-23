@@ -18,6 +18,7 @@ use std::sync::{
 
 pub const PATH: &str = "/mcp";
 pub const MAX_REQUEST: usize = 64 * 1024;
+const LONGEST_TITLE: usize = 120;
 const PROTOCOLS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const STOPPED: &str = "MCP access stopped.";
 
@@ -252,6 +253,19 @@ fn region(value: &Value, full: Option<(usize, usize)>) -> Result<snapshot::Regio
     Ok(r)
 }
 
+/// Where typing goes, for the agent: it cannot always tell from the picture. Of a window on a screen it was not
+/// granted it learns only that it is there. The title is the application's, so it is cut and kept on its line.
+fn focus(focused: Option<(String, String)>, granted: &str) -> String {
+    match focused {
+        Some((screen, name)) if screen == granted => {
+            let name: String = name.chars().filter(|c| !c.is_control()).take(LONGEST_TITLE).collect();
+            format!("\nKeyboard focus: {name:?}")
+        }
+        Some(_) => "\nKeyboard focus: a window on another screen. Click here before typing.".into(),
+        None => String::new(),
+    }
+}
+
 impl Access {
     fn call(&self, host: &Host, name: &str, args: &Value) -> Result<Vec<Value>, String> {
         if name != "screenshot" && !self.control {
@@ -330,7 +344,7 @@ impl Access {
             )
         } else {
             *size = Some(picture.size);
-            format!("{width} x {height} pixels, origin at top left")
+            format!("{width} x {height} pixels, origin at top left{}", focus(platform::focused(), &self.screen.name))
         };
         Ok(vec![
             text(&info),
@@ -343,6 +357,15 @@ impl Access {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tells_the_focused_window_of_the_granted_screen_only() {
+        let on = |screen: &str, name: &str| Some((screen.to_owned(), name.to_owned()));
+        assert_eq!(focus(on("A", "a\nb"), "A"), "\nKeyboard focus: \"ab\"");
+        assert!(focus(on("A", &"x".repeat(500)), "A").len() < 200);
+        assert!(!focus(on("B", "secret"), "A").contains("secret"));
+        assert_eq!(focus(None, "A"), "");
+    }
 
     #[test]
     fn only_the_granted_device_until_revocation() {

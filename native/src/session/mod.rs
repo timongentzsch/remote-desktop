@@ -24,6 +24,7 @@ use crate::{hex, screen, typing, ws};
 mod datagrams;
 mod files;
 mod incoming;
+mod keys;
 mod login;
 pub mod mcp;
 
@@ -277,7 +278,40 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
             }
         }
     });
+    // Presses or releases a key or button; `held` is what is down.
+    let press = {
+        let (host, shared, link) = (host.clone(), shared.clone(), link.clone());
+        move |held: &mut HashSet<u16>, (code, down): keys::Key| {
+            if down {
+                held.insert(code)
+            } else {
+                held.remove(&code)
+            };
+            host.input.key(code, down);
+            shared.button_held.store(held.iter().any(|&c| typing::button(c)), Ordering::Relaxed);
+            shared.wake_capture();
+            if let Some(link) = &link
+                && typing::button(code)
+            {
+                link.button();
+            }
+        }
+    };
+    let keys = Arc::new(Mutex::new((keys::Order::default(), HashSet::new())));
     if let Some(link) = &link {
+        let (host_k, moved_k, press, keys) = (host.clone(), moved.clone(), press.clone(), keys.clone());
+        link.on_key(Box::new(move |place, code, down, (count, x, y)| {
+            // While the reader is at work with an earlier message, this key's copy comes right after it.
+            let Ok(mut keys) = keys.try_lock() else { return };
+            let (order, held) = &mut *keys;
+            if order.early(place, (code, down)) {
+                mcp::take_over(&host_k);
+                if typing::button(code) {
+                    moved_k(count, x.into(), y.into());
+                }
+                press(held, (code, down));
+            }
+        }));
         let moved = moved.clone();
         link.on_move(Box::new(move |count, x, y| moved(count, x.into(), y.into())));
         let (host_s, shared_s) = (host.clone(), shared.clone());
@@ -299,7 +333,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
             shared_g.wake_capture();
         }));
     }
-    let (mut held, mut pasted) = (HashSet::new(), Incoming::default());
+    let mut pasted = Incoming::default();
     let (mut upload, mut sending) = (Upload::default(), Sending::default());
     // Each file saved is told to the client, and a whole batch goes on the desktop's clipboard.
     let uploaded = |result: Result<Option<Saved>, String>| match result {
@@ -321,41 +355,39 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
         if connection.take_reply_pending() {
             outbox.push_control(Vec::new());
         }
+        let mut keys = keys.lock().unwrap();
+        let (order, held) = &mut *keys;
         match message.split_first() {
             Some((&ws::CLIPBOARD, piece)) => {
+                order.read(None);
                 if let (Some(inbox), Some(png)) = (&inbox, pasted.add(piece)) {
                     inbox.put(Clip::Image(png));
                 }
                 continue;
             }
             Some((&ws::FILE, piece)) => {
+                order.read(None);
                 uploaded(upload.add(piece));
                 continue;
             }
             _ => {}
         }
-        let Ok(Value::Array(parts)) = serde_json::from_slice(&message) else { continue };
+        let Ok(Value::Array(parts)) = serde_json::from_slice(&message) else {
+            // The client has counted it, as text with half a character.
+            order.read(None);
+            continue;
+        };
         let number = |index: usize| parts.get(index).and_then(Value::as_i64).unwrap_or(0);
-        if matches!(parts.first().and_then(Value::as_str), Some("key" | "text" | "scroll" | "rel" | "gamepad")) {
+        let kind = parts.first().and_then(Value::as_str);
+        let key = (kind == Some("key")).then(|| (number(1) as u16, number(2) != 0));
+        if keys::counts(kind) && !order.read(key) {
+            continue;
+        }
+        if matches!(kind, Some("key" | "text" | "scroll" | "rel" | "gamepad")) {
             mcp::take_over(host);
         }
-        match parts.first().and_then(Value::as_str) {
-            Some("key") => {
-                let (code, down) = (number(1) as u16, number(2) != 0);
-                if down {
-                    held.insert(code)
-                } else {
-                    held.remove(&code)
-                };
-                host.input.key(code, down);
-                shared.button_held.store(held.iter().any(|&c| typing::button(c)), Ordering::Relaxed);
-                shared.wake_capture();
-                if let Some(link) = &link
-                    && typing::button(code)
-                {
-                    link.button();
-                }
-            }
+        match kind {
+            Some("key") => press(held, key.unwrap()),
             Some("text") => {
                 host.input.text(parts.get(1).and_then(Value::as_str).unwrap_or(""));
                 shared.wake_capture();
@@ -467,7 +499,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
     if let Some(link) = link {
         link.close();
     }
-    for code in held {
+    for code in std::mem::take(&mut keys.lock().unwrap().1) {
         host.input.key(code, false);
     }
     if made.is_some() {

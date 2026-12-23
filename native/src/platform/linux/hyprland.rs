@@ -8,6 +8,8 @@ use std::process::{Command, Output};
 use std::sync::Once;
 use std::thread;
 
+use serde_json::Value;
+
 const SIGNATURE: &str = "HYPRLAND_INSTANCE_SIGNATURE";
 /// How Hyprland announces, on its socket for events, that it has read its configuration anew.
 const RELOADED: &str = "configreloaded>>";
@@ -62,6 +64,20 @@ pub fn is_on(name: &str) -> Option<bool> {
         _ => None,
     };
     super::tool(Command::new("hyprctl").args(["getoption", name]), said).ok()
+}
+
+/// The screen and the name of the window that has the keyboard.
+pub fn focused() -> Option<(String, String)> {
+    let ask = |what| {
+        let read = |output: &Output| serde_json::from_slice::<Value>(&output.stdout).ok();
+        super::tool(Command::new("hyprctl").args(["-j", what]), read).ok()
+    };
+    let window = ask("activewindow")?;
+    let id = window["monitor"].as_i64()?;
+    let monitors = ask("monitors")?;
+    let monitor = monitors.as_array()?.iter().find(|monitor| monitor["id"].as_i64() == Some(id))?;
+    let name = format!("{} ({})", window["title"].as_str()?, window["class"].as_str()?);
+    Some((monitor["name"].as_str()?.to_owned(), name))
 }
 
 /// Runs `hyprctl`, which says "ok" when it did what it was told.

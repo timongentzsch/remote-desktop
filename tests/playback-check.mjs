@@ -28,7 +28,7 @@ for (const [touch, choice, mode, limit] of [
 
 let timer, delay, shown;
 const hand = {
-  performance, path: null,
+  performance, path: null, udpReady: false,
   TOUCH: true, BUTTONS: [0, 1, 2], touch: {}, positioned: true, moveKind: 0, send() {},
   moves: 0, moveTo() { hand.moves++; }, MASK24: 0xffffff, POINTER_RANGE: 65535,
   aim: {}, shownAt: {},

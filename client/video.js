@@ -650,6 +650,7 @@ function datagramPath(port, fingerprint, token, take, failed) {
   const bytes = hex => Uint8Array.from(hex.match(/../g), pair => parseInt(pair, 16));
   const identity = bytes(token);
   let transport, writer, closed = false, timer = 0;
+  const tell = (...said) => { if (writer && !closed) writer.write(toHost(identity, ...said)).catch(() => {}); };
   (async () => {
     try {
       const url = `https://${location.hostname}:${port}/`;
@@ -679,49 +680,10 @@ function datagramPath(port, fingerprint, token, take, failed) {
       timer = setTimeout(failed, AGAIN);
     }
   })();
-  // What goes to the host (quic.rs) begins with the token, which says who this is, and a byte for what follows;
-  // `fill` writes the rest.
-  // Preallocate reusable buffers for zero-alloc UDP status and pointer moves.
-  const moveBuf = new Uint8Array(DATAGRAM_LENGTH), statusBuf = new Uint8Array(DATAGRAM_LENGTH);
-  moveBuf.set(identity);
-  statusBuf.set(identity);
-  const write = (buf, kind, first, second) => {
-    if (!writer || closed) return;
-    buf[TOKEN_LENGTH] = kind;
-    buf[TOKEN_LENGTH + 1] = first >>> 24;
-    buf[TOKEN_LENGTH + 2] = first >>> 16;
-    buf[TOKEN_LENGTH + 3] = first >>> 8;
-    buf[TOKEN_LENGTH + 4] = first;
-    buf[TOKEN_LENGTH + 5] = second >>> 24;
-    buf[TOKEN_LENGTH + 6] = second >>> 16;
-    buf[TOKEN_LENGTH + 7] = second >>> 8;
-    buf[TOKEN_LENGTH + 8] = second;
-    writer.write(buf).catch(() => {});
-  };
-  const scrollBuf = new Uint8Array(DATAGRAM_LENGTH), relBuf = new Uint8Array(DATAGRAM_LENGTH), padBuf = new Uint8Array(DATAGRAM_LENGTH);
-  scrollBuf.set(identity);
-  relBuf.set(identity);
-  padBuf.set(identity);
   return {
     // How the video fares: the last piece used and the first missing.
-    say: (used, missing) => write(statusBuf, STATUS_KIND, used, missing),
-    // Where the pointer goes: the count of this move, then x and y.
-    move: (count, x, y) => write(moveBuf, moveKind, count, x << 16 | (y & 0xFFFF)),
-    scroll: (h, v) => write(scrollBuf, SCROLL_KIND, h | 0, v | 0),
-    rel: (dx, dy) => write(relBuf, REL_KIND, dx | 0, dy | 0),
-    gamepad: (buttons, axes, triggers) => {
-      if (!writer || closed) return;
-      padBuf[TOKEN_LENGTH] = GAMEPAD_KIND;
-      padBuf[TOKEN_LENGTH + 1] = (buttons >>> 8) & 0xFF;
-      padBuf[TOKEN_LENGTH + 2] = buttons & 0xFF;
-      padBuf[TOKEN_LENGTH + 3] = axes[0] & 0xFF;
-      padBuf[TOKEN_LENGTH + 4] = axes[1] & 0xFF;
-      padBuf[TOKEN_LENGTH + 5] = axes[2] & 0xFF;
-      padBuf[TOKEN_LENGTH + 6] = axes[3] & 0xFF;
-      padBuf[TOKEN_LENGTH + 7] = triggers[0] & 0xFF;
-      padBuf[TOKEN_LENGTH + 8] = triggers[1] & 0xFF;
-      writer.write(padBuf).catch(() => {});
-    },
+    say: (used, missing) => tell(STATUS_KIND, used, missing),
+    tell,
     close() {
       closed = true;
       clearTimeout(timer);
@@ -752,10 +714,7 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig
     worker.postMessage({ t: 'open', host: location.hostname, port, fp: fingerprint, token });
     return {
       say: () => worker.postMessage({ t: 's' }),
-      move: (count, x, y) => worker.postMessage({ t: 'm', k: moveKind, c: count, p: x << 16 | (y & 0xFFFF) }),
-      scroll: (h, v) => worker.postMessage({ t: 'sc', h: h | 0, v: v | 0 }),
-      rel: (dx, dy) => worker.postMessage({ t: 'rl', x: dx | 0, y: dy | 0 }),
-      gamepad: (buttons, axes, triggers) => worker.postMessage({ t: 'gp', b: buttons, a: axes, tr: triggers }),
+      tell: (...said) => worker.postMessage({ t: 'tell', said }),
       restart: number => worker.postMessage({ t: 'r', n: number }),
       close: () => { worker.postMessage({ t: 'c' }); worker.terminate(); },
     };

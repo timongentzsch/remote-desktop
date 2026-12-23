@@ -113,6 +113,14 @@ pub use os::input::Input;
 pub use os::audio::run as record_sound;
 pub use os::clipboard;
 
+// The window that has the keyboard: the name of its screen, and its title and program.
+#[cfg(target_os = "linux")]
+pub use os::focused;
+#[cfg(not(target_os = "linux"))]
+pub fn focused() -> Option<(String, String)> {
+    None
+}
+
 #[cfg(target_os = "linux")]
 pub use os::greeter::run as login_screen;
 pub use os::install;
