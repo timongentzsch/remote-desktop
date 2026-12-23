@@ -1124,13 +1124,6 @@ function videoPlayer(failed) {
       frames = decoded = decodeTime = drops = 0;
       return measured;
     },
-    noteWorkerFrame(move, ms) {
-      decoded++;
-      decodeTime += ms;
-      frames++;
-      noteDraw(performance.now());
-      if (drag.size) followDrag(move);
-    },
     close() {
       discard();
       if (decoder.state !== 'closed') decoder.close();
@@ -2209,24 +2202,9 @@ function reportDisplay() {
 if (typeof ResizeObserver === 'function') new ResizeObserver(reportDisplay).observe(document.documentElement);
 visualViewport?.addEventListener('resize', reportDisplay);
 
-let workerView = null, workerSurfaceTransferred = false;
-function getWorkerOffscreen() {
-  if (settings.render?.value !== 'worker' || typeof OffscreenCanvas !== 'function' || typeof canvas.transferControlToOffscreen !== 'function') return null;
-  if (!workerView) {
-    workerView = document.createElement('canvas');
-    workerView.id = 'worker-view';
-    workerView.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;object-fit:contain;pointer-events:none;z-index:1;';
-    canvas.after(workerView);
-  }
-  if (workerSurfaceTransferred) { workerView.hidden = true; return null; }
-  workerView.hidden = false;
-  workerSurfaceTransferred = true;
-  return workerView.transferControlToOffscreen();
-}
 // Inline Blob Web Worker running WebTransport datagrams + Cauchy GF(256) FEC pieceJoiner off the main thread.
-function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig, onAudio, onBytes, onFailed, onDecodeError, onWorkerDraw) {
+function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig, onAudio, onBytes, onFailed, onDecodeError) {
   if (typeof Worker !== 'function' || !window.WebTransport || typeof Blob !== 'function') return null;
-  const offscreen = getWorkerOffscreen();
   try {
     const src = `
       const FLV_SIGNATURE = ${FLV_SIGNATURE}, FLV_HEADER = ${FLV_HEADER}, TAG_TAIL = ${TAG_TAIL};
@@ -2260,77 +2238,12 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig
       const begins = ${begins.toString()};
       const after = ${after.toString()};
       ${pieceJoiner.toString()}
-      const RESPONSE_FIRST = ${RESPONSE_FIRST}, SPIKE_MEMORY = ${SPIKE_MEMORY}, HANDS_ON = ${HANDS_ON};
-      ${spikeCushion.toString()}
       let transport, writer, closed = false, timer = 0, identity, moveBuf, statusBuf, scrollBuf, relBuf, padBuf;
       let vdec = null, vActive = false, vSubmitted = [], vCodec = AVC, vChroma = 0, vErrors = 0;
-      let glCanvas = null, gl = null, glTex = null, glProg = null, glTexel = null, glSharp = null, glUpscale = null, wQueue = [], wRaf = 0, wHidden = false, wSharpVal = 0.35;
-      const wInterval = ${1000 / settings.fps.value};
-      let wPatience = ${+settings.patience.value}, wHeld = false, wInputAt = -Infinity;
-      let wMinTransit = undefined, wSpikes = [], wPrevRaf = -Infinity, wRafStep = wInterval, wNextDue = -Infinity;
-      const wCushion = now => spikeCushion(wSpikes, now, wInterval, wPatience, wHeld || performance.now() - wInputAt < HANDS_ON);
-      const scheduleWorkerDraw = () => {
-        if (!wRaf && wQueue.length) wRaf = (!wHidden && typeof requestAnimationFrame === 'function') ? requestAnimationFrame(drawWorkerFrame) : setTimeout(() => drawWorkerFrame(performance.now()), 16);
-      };
-      const drawWorkerFrame = ts => {
-        wRaf = 0;
-        if (!wQueue.length || !gl) return;
-        const now = typeof ts === 'number' ? ts : performance.now();
-        if (wPrevRaf > -Infinity && now > wPrevRaf && now - wPrevRaf < 100) {
-          wRafStep = wRafStep * 0.8 + Math.min(34, Math.max(4, now - wPrevRaf)) * 0.2;
-        }
-        wPrevRaf = now;
-        const cushion = wCushion(now);
-        if (Number.isFinite(wNextDue) && now < wNextDue - wRafStep * 0.45) {
-          scheduleWorkerDraw();
-          return;
-        }
-        const targetDepth = cushion > 0 ? Math.ceil(cushion / wInterval) : 0;
-        if (!cushion) while (wQueue.length > 2) wQueue.shift().f.close();
-        const { f, m, d } = wQueue.shift();
-        const w = f.displayWidth, h = f.displayHeight;
-        if (glCanvas.width !== w || glCanvas.height !== h) { glCanvas.width = w; glCanvas.height = h; gl.viewport(0, 0, w, h); }
-        gl.useProgram(glProg);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, glTex);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, f);
-        f.close();
-        gl.uniform2f(glTexel, 1 / w, 1 / h);
-        gl.uniform1f(glSharp, wSharpVal);
-        gl.uniform1f(glUpscale, 0);
-        gl.drawArrays(gl.TRIANGLES, 0, 3);
-        wNextDue = now + (cushion > 0 && wQueue.length > targetDepth + 2 ? wInterval * 0.85 : wInterval);
-        postMessage({ t: 'wd', m, d });
-        scheduleWorkerDraw();
-      };
-      const initGL = off => {
-        glCanvas = off;
-        gl = off.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, desynchronized: true, preserveDrawingBuffer: false, powerPreference: 'high-performance' });
-        if (!gl) return;
-        if ('drawingBufferColorSpace' in gl) { try { gl.drawingBufferColorSpace = 'display-p3'; } catch { gl.drawingBufferColorSpace = 'srgb'; } }
-        const c = (t, s) => { const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh); return sh; };
-        glProg = gl.createProgram();
-        gl.attachShader(glProg, c(gl.VERTEX_SHADER, '#version 300 es\\nconst vec2 p[3]=vec2[3](vec2(-1,-1),vec2(3,-1),vec2(-1,3));out vec2 uv;void main(){gl_Position=vec4(p[gl_VertexID],0,1);uv=vec2(p[gl_VertexID].x*.5+.5,.5-p[gl_VertexID].y*.5);}'));
-        gl.attachShader(glProg, c(gl.FRAGMENT_SHADER, '#version 300 es\\nprecision highp float;uniform sampler2D tex;uniform vec2 texel;uniform float sharp;uniform float upscale;in vec2 uv;out vec4 o;vec3 bic(vec2 u){vec2 tc=u/texel-.5,f=fract(tc);tc-=f;vec2 f2=f*f,f3=f2*f,w0=f2-.5*(f3+f),w1=1.5*f3-2.5*f2+1.,w3=.5*(f3-f2),w2=1.-w0-w1-w3,s0=w0+w1,s1=w2+w3,f0=w1/max(s0,1e-5),f1=w3/max(s1,1e-5),t0=(tc-.5+f0)*texel,t1=(tc+1.5+f1)*texel;return(texture(tex,vec2(t0.x,t0.y)).rgb*s0.x+texture(tex,vec2(t1.x,t0.y)).rgb*s1.x)*s0.y+(texture(tex,vec2(t0.x,t1.y)).rgb*s0.x+texture(tex,vec2(t1.x,t1.y)).rgb*s1.x)*s1.y;}void main(){vec3 c=upscale>.5?bic(uv):texture(tex,uv).rgb;if(sharp<=.001){o=vec4(c,1);return;}vec3 n=texture(tex,uv+vec2(0,-texel.y)).rgb,s=texture(tex,uv+vec2(0,texel.y)).rgb,e=texture(tex,uv+vec2(texel.x,0)).rgb,w=texture(tex,uv+vec2(-texel.x,0)).rgb;vec3 mn=min(min(min(n,s),min(e,w)),c),mx=max(max(max(n,s),max(e,w)),c);vec3 wt=-sqrt(clamp(min(mn,1.-mx)/max(mx,1e-4),0.,1.))*mix(.125,.2,sharp);o=vec4(clamp((c+(n+s+e+w)*wt)/(1.+4.*wt),0.,1.),1);}'));
-        gl.linkProgram(glProg);
-        glTex = gl.createTexture();
-        gl.bindTexture(gl.TEXTURE_2D, glTex);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        glTexel = gl.getUniformLocation(glProg, 'texel');
-        glSharp = gl.getUniformLocation(glProg, 'sharp');
-        glUpscale = gl.getUniformLocation(glProg, 'upscale');
-      };
       const hasVDec = typeof VideoDecoder === 'function' && typeof EncodedVideoChunk === 'function';
       const resetVDec = (askRefresh = false) => {
         vActive = false;
         vSubmitted.length = 0;
-        while (wQueue.length) wQueue.shift().f.close();
-        wSpikes.length = 0;
-        wMinTransit = undefined;
-        wPrevRaf = wNextDue = -Infinity;
         if (vdec && vdec.state !== 'closed') { try { vdec.close(); } catch {} }
         vdec = null;
         if (askRefresh && !closed) postMessage({ t: 'vr' });
@@ -2343,24 +2256,6 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig
             const entry = vSubmitted.shift();
             if (!entry || closed) { frame.close(); return; }
             const d = performance.now() - entry.t;
-            if (gl) {
-              const arrived = performance.now();
-              const transit = arrived - frame.timestamp / 1000;
-              if (wMinTransit === undefined || transit < wMinTransit) wMinTransit = transit;
-              else wMinTransit += (transit - wMinTransit) * 0.004;
-              const spike = transit - wMinTransit;
-              if (spike > wInterval * 1.25 && spike <= 150) {
-                const last = wSpikes[wSpikes.length - 1];
-                if (!last || arrived - last.t >= 200) wSpikes.push({ t: arrived, d: spike });
-                else if (spike > last.d) last.d = spike;
-              }
-              const cushion = wCushion(arrived);
-              const maxQ = cushion > 0 ? Math.min(10, Math.ceil(cushion / wInterval) + 3) : 2;
-              if (wQueue.length >= maxQ) wQueue.shift().f.close();
-              wQueue.push({ f: frame, m: entry.m, d });
-              scheduleWorkerDraw();
-              return;
-            }
             postMessage({ t: 'vf', f: frame, m: entry.m, d, c: entry.c }, [frame]);
           },
           error() {
@@ -2455,8 +2350,6 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig
           scrollBuf = new Uint8Array(DATAGRAM_LENGTH); scrollBuf.set(identity);
           relBuf = new Uint8Array(DATAGRAM_LENGTH); relBuf.set(identity);
           padBuf = new Uint8Array(DATAGRAM_LENGTH); padBuf.set(identity);
-          if (data.offscreen) initGL(data.offscreen);
-          if (typeof data.sharp === 'number') wSharpVal = data.sharp;
           try {
             if (typeof WebTransport === 'undefined') throw Error();
             const url = 'https://' + data.host + ':' + data.port + '/';
@@ -2511,15 +2404,6 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig
             padBuf[TOKEN_LENGTH + 8] = data.tr[1] & 0xFF;
             writer.write(padBuf).catch(() => {});
           }
-        } else if (data.t === 'sh') {
-          wSharpVal = data.v;
-        } else if (data.t === 'p') {
-          wPatience = data.v;
-        } else if (data.t === 'in') {
-          wHeld = data.h;
-          wInputAt = performance.now();
-        } else if (data.t === 'vis') {
-          wHidden = data.h;
         } else if (data.t === 'r') {
           resetVDec();
           joiner.restart(data.n);
@@ -2538,7 +2422,6 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig
     worker.onmessage = ({ data }) => {
       if (data.t === 'v') onPiece(new Uint8Array(data.b));
       else if (data.t === 'vf') onFrame(data.f, data.m, data.d, data.c);
-      else if (data.t === 'wd') onWorkerDraw?.(data.m, data.d);
       else if (data.t === 'vc') onConfig(data.c);
       else if (data.t === 'vr') send('refresh');
       else if (data.t === 've') onDecodeError(data.hevc);
@@ -2547,19 +2430,13 @@ function workerDatagramPath(port, fingerprint, token, onPiece, onFrame, onConfig
       else if (data.t === 'f') onFailed();
     };
     worker.onerror = () => { worker.terminate(); onFailed(); };
-    const openMsg = { t: 'open', host: location.hostname, port, fp: fingerprint, token, sharp: casSharpness(false, false) };
-    if (offscreen) { openMsg.offscreen = offscreen; worker.postMessage(openMsg, [offscreen]); }
-    else worker.postMessage(openMsg);
+    worker.postMessage({ t: 'open', host: location.hostname, port, fp: fingerprint, token });
     return {
       say: () => worker.postMessage({ t: 's' }),
       move: (count, x, y) => worker.postMessage({ t: 'm', k: moveKind, c: count, p: x << 16 | (y & 0xFFFF) }),
       scroll: (h, v) => worker.postMessage({ t: 'sc', h: h | 0, v: v | 0 }),
       rel: (dx, dy) => worker.postMessage({ t: 'rl', x: dx | 0, y: dy | 0 }),
       gamepad: (buttons, axes, triggers) => worker.postMessage({ t: 'gp', b: buttons, a: axes, tr: triggers }),
-      sharp: v => worker.postMessage({ t: 'sh', v }),
-      vis: h => worker.postMessage({ t: 'vis', h }),
-      patience: v => worker.postMessage({ t: 'p', v }),
-      input: h => worker.postMessage({ t: 'in', h }),
       restart: number => worker.postMessage({ t: 'r', n: number }),
       close: () => { worker.postMessage({ t: 'c' }); worker.terminate(); },
     };
@@ -2621,21 +2498,23 @@ function connect(retrying = false) {
       at += length;
     }
   }
+  function goLive() {
+    if (live) return;
+    live = true;
+    retryUntil = 0;
+    ended = '';
+    showProblems();
+    document.body.classList.remove('waiting');
+    setConnected(true);
+    if (TOUCH) place();  // remeasure the trackpad even when reconnecting at the same resolution
+    // Kept in this browser so the next visit only needs a click. Anyone using this browser profile can read it.
+    try { localStorage.password = login.password.value; } catch {}
+    // A phone asks before the page reads its clipboard: not as the session starts, over the picture, but
+    // when the page is come back to, as after copying in another app.
+    if (!TOUCH) offerClipboard();
+  }
   function show(piece) {
-    if (!live) {
-      live = true;
-      retryUntil = 0;
-      ended = '';
-      showProblems();
-      document.body.classList.remove('waiting');
-      setConnected(true);
-      if (TOUCH) place();  // remeasure the trackpad even when reconnecting at the same resolution
-      // Kept in this browser so the next visit only needs a click. Anyone using this browser profile can read it.
-      try { localStorage.password = login.password.value; } catch {}
-      // A phone asks before the page reads its clipboard: not as the session starts, over the picture, but
-      // when the page is come back to, as after copying in another app.
-      if (!TOUCH) offerClipboard();
-    }
+    goLive();
     video.feed(piece);
   }
 
@@ -2717,39 +2596,14 @@ function connect(retrying = false) {
         piece => { byUdp = udpReady = true; show(piece); },
         (frame, move, ms, mode) => {
           byUdp = udpReady = true;
-          if (!live) {
-            live = true;
-            retryUntil = 0;
-            ended = '';
-            showProblems();
-            document.body.classList.remove('waiting');
-            setConnected(true);
-            if (TOUCH) place();
-            try { localStorage.password = login.password.value; } catch {}
-            if (!TOUCH) offerClipboard();
-          }
+          goLive();
           video.presentFrame(frame, move, ms, mode);
         },
         byte => { byUdp = udpReady = true; video.noteConfig(byte); },
         hear,
         n => { bytes += n; },
         () => send('udp'),
-        onDecodeFail,
-        (move, ms) => {
-          byUdp = udpReady = true;
-          if (!live) {
-            live = true;
-            retryUntil = 0;
-            ended = '';
-            showProblems();
-            document.body.classList.remove('waiting');
-            setConnected(true);
-            if (TOUCH) place();
-            try { localStorage.password = login.password.value; } catch {}
-            if (!TOUCH) offerClipboard();
-          }
-          video.noteWorkerFrame(move, ms);
-        });
+        onDecodeFail);
       if (!path) {
         path = datagramPath(port, fingerprint, token, datagram => {
           if (datagram[0] === SOUND) return hear(datagram);
@@ -2823,7 +2677,6 @@ function connect(retrying = false) {
     joiner.close();
     held.clear();
     if (document.pointerLockElement === canvas) document.exitPointerLock?.();
-    if (workerView) workerView.hidden = true;
     stopInertia();
     if (TOUCH) resetFingers();
     pointer.reset();
@@ -2885,7 +2738,6 @@ let inputAt = -Infinity;
 const handsOn = () => held.size > 0 || performance.now() - inputAt < HANDS_ON;
 function noteInput() {
   inputAt = performance.now();
-  path?.input?.(held.size > 0);
 }
 function key(code, down) {
   const button = BUTTONS.includes(code);
@@ -3026,7 +2878,6 @@ if (lockBtn) {
     document.addEventListener('pointerlockchange', () => { lockBtn.textContent = document.pointerLockElement === canvas ? 'Release' : 'Capture'; });
   }
 }
-document.addEventListener('visibilitychange', () => path?.vis?.(document.hidden));
 
 // Gamepad passthrough: poll standard Xbox-layout controllers only while one is connected and state changes.
 let padRaf = 0, lastPadKey = '';
@@ -3528,10 +3379,8 @@ settings.onchange = event => {
   } catch {}
   const { name } = event.target;
   showChoices();
-  if (name === 'patience') path?.patience?.(+settings.patience.value);
   if (name === 'bitrate' || name === 'patience') send(name, +settings[name].value);  // take effect in the running stream
   else if (name === 'screen' && connected() && !virtualDisplay()) send('screen', settings.screen.value); // live zero-reconnect switch
-  else if (name === 'sharpness') { path?.sharp?.(casSharpness(false, false)); } // applied live on the next frame in WebGL2 CAS shader
   else if (name === 'sound') hearing?.(settings.sound.value === 'on');
   if (RESTARTS.includes(name) && connected()) connect();
 };
