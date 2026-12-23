@@ -234,6 +234,7 @@ function startInertia() {
   inertiaRaf = requestAnimationFrame(tick);
 }
 function fingerDown(event) {
+  const rolling = !!inertiaRaf;  // a tap that stops the scrolling is not a click
   stopInertia();
   const on = under(event);
   if (!connected() || on.closest(CONTROLS)) return;
@@ -246,7 +247,7 @@ function fingerDown(event) {
     touch = null;
   }
   fingers.set(event.pointerId, { x: event.clientX, y: event.clientY });
-  if (fingers.size === 1) touch = { onPad: pad.contains(on), since: event.timeStamp, button: buttonHeld(), strayed: 0, most: 1 };
+  if (fingers.size === 1) touch = { onPad: pad.contains(on), since: event.timeStamp, button: buttonHeld(), strayed: rolling ? SLOP : 0, most: 1 };
   else if (touch) Object.assign(touch, { most: fingers.size, two: apart(), does: null });
 }
 // Send every move immediately. During a drag only pan and draw the pointer when presenting the

@@ -24,7 +24,7 @@ await withPhone(process.argv[2], async ({ command, connect, evaluate, reload }) 
   await evaluate(`window.sent = []; socket.send = data => {
     if (typeof data !== 'string') return;
     const message = JSON.parse(data);
-    if (!['ping', 'decode'].includes(message[0])) sent.push(message);
+    if (!['ping', 'decode', 'display'].includes(message[0])) sent.push(message);
   }; true`);
   const clear = () => evaluate('sent.length = 0');
   const kinds = '[...new Set(sent.map(m => m[0]))]';
@@ -35,7 +35,10 @@ await withPhone(process.argv[2], async ({ command, connect, evaluate, reload }) 
   const touch = (type, points) => command('Input.dispatchTouchEvent', { type, touchPoints: points.map(([x, y, id], index) => ({ x, y, id: id ?? index })) });
   // A finger put down on a point and lifted, then a wait in ms.
   const tap = async (point, wait) => { await touch('touchStart', [point]); await touch('touchEnd', []); await sleep(wait); };
+  // Scrolling rolls on for a while after the fingers lift.
+  const still = async () => { while (await evaluate('!!inertiaRaf')) await sleep(50); };
   const gesture = async (frames) => {
+    await still();
     await clear();
     await touch('touchStart', frames[0]);
     for (const frame of frames.slice(1)) { await touch('touchMove', frame); await sleep(12); }
@@ -77,27 +80,32 @@ await withPhone(process.argv[2], async ({ command, connect, evaluate, reload }) 
   await sleep(120);
   r = await evaluate(kinds);
   say('trackpad, a finger joins a resting one and both move: scrolls, no button', r, r.join() === 'scroll');
-  // The buttons along the trackpad's bottom edge: down while a finger is on them.
+  await gesture(drag2(padY, 60));
+  r = await evaluate('!!inertiaRaf');
+  await tap([150, padY], 120);
+  const clicked = await evaluate(`sent.some(m => m[0] === 'key')`);
+  say('trackpad, a tap while scrolling rolls on: stops it, no click', [r, clicked], r && !clicked && !await evaluate('!!inertiaRaf'));
+  // The buttons along the trackpad's bottom edge: down while a finger is on them. The pointer's place goes first.
   const [left, right] = await evaluate(`Array.from(document.querySelectorAll('[data-button]'), ${centre})`);
   const keys = () => evaluate(`sent.map(m => m[0] === 'key' ? m.slice(1).join(':') : m[0])`);
   await clear();
   await touch('touchStart', [[...left, 0]]);
-  r = await keys(); say('Left button, finger down: the button is down', r, r.join() === '272:1');
+  r = await keys(); say('Left button, finger down: the button is down', r, r.join() === 'move,272:1');
   await touch('touchStart', [[...left, 0], [200, padY, 1]]);
   for (let x = 200; x <= 300; x += 10) await touch('touchMove', [[...left, 0], [x, padY, 1]]);
   await touch('touchEnd', [[300, padY, 1]]);
   await sleep(120);
-  r = [...new Set(await keys())]; say('Left button held, another finger moved and lifted: the pointer moves, the button stays down', r, r.join() === '272:1,move');
+  r = [...new Set(await keys())]; say('Left button held, another finger moved and lifted: the pointer moves, the button stays down', r, r.join() === 'move,272:1');
   await touch('touchStart', [[...left, 0], [200, padY, 1]]);
   await touch('touchEnd', [[200, padY, 1]]);
   await sleep(120);
-  r = [...new Set(await keys())]; say('Left button held, a tap on the trackpad: no click of its own', r, r.join() === '272:1,move');
+  r = [...new Set(await keys())]; say('Left button held, a tap on the trackpad: no click of its own', r, r.join() === 'move,272:1');
   await touch('touchEnd', []);
   await sleep(120);
   r = await keys(); say('Left button, finger up: the button is let go', r.slice(-1), r.at(-1) === '272:0' && r.filter(k => k === '272:0').length === 1);
   await clear();
   await tap(right, 120);
-  r = await keys(); say('Right button, pressed and let go: a right click', r, r.join() === '273:1,273:0');
+  r = await keys(); say('Right button, pressed and let go: a right click', r, r.join() === 'move,273:1,move,273:0');
   await sleep(600);
   // The page's own controls still take a tap: the pill opens the panel.
   await tap(await middle(`$('pill')`), 300);
