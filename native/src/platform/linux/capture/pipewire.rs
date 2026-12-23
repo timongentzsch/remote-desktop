@@ -28,6 +28,8 @@ pub fn run(
     let mut last: Option<(Vec<u8>, usize, usize, usize)> = None;
     let started = Instant::now();
     let mut due = started;
+    // A picture comes a little early or late; one dropped for being early would hold the last for two.
+    let early = stream.frame_interval() / 4;
     while stream.wanted() {
         if stream.sync_screen() {
             return Ok(Some(stream));
@@ -37,7 +39,7 @@ pub fn run(
                 retry = None;
                 let now = Instant::now();
                 last = Some((picture.pixels.to_vec(), picture.stride, picture.width, picture.height));
-                if now >= due {
+                if now + early >= due {
                     due = crate::capture::next_frame(due, now, stream.frame_interval());
                     stream.picture(
                         picture.pixels,
@@ -51,7 +53,7 @@ pub fn run(
             Ok(Some(Frame::DmaBuf(dmabuf, width, height))) => {
                 retry = None;
                 let now = Instant::now();
-                if now >= due {
+                if now + early >= due {
                     due = crate::capture::next_frame(due, now, stream.frame_interval());
                     let handle = (&dmabuf as *const GpuBuffer).cast::<c_void>() as *mut c_void;
                     if stream.gpu_import_picture(handle, width, height, stream.shared.movement()) {

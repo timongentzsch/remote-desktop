@@ -159,7 +159,8 @@
   .setting.wide { grid-column: 1 / -1; }
   .display-info { margin: 0; padding: 8px var(--inset); }
   #pointer-info { margin-top: 4px; }
-  #list-screens { border: 0; background: none; padding: 0; text-decoration: underline; }
+  :is(#list-screens, #lock-pointer) { border: 0; background: none; padding: 0; text-decoration: underline; }
+  #lock-pointer { margin-left: auto; color: var(--text); }
   .connect #screen { margin-right: 0; padding-right: 0; }
   .connected #list-screens { display: none; }
   .setting input { margin-left: auto; }
@@ -3587,6 +3588,7 @@ try { if (settings.hud) settings.hud.checked = localStorage.hud === 'true'; } ca
 if (TOUCH) {
   settings.pin.value = 'bottom';
   settings.pin.closest('label').hidden = settings.shown.closest('label').hidden = true;
+  settings.hud.closest('label').classList.add('wide');  // the last of an odd number
 }
 if (!document.documentElement.requestFullscreen) login.fullscreen.closest('label').hidden = $('fullscreen').hidden = true;
 showChoices();
