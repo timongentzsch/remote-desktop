@@ -38,6 +38,9 @@ Every input tool returns the screen it led to. The host gives the application 30
 to react and waits until the screen has been still for 150 ms, for two seconds at most.
 For something slower, call `screenshot` with the returned token as `after`.
 
+On Hyprland and Sway a full picture comes with a `Keyboard focus` line: the title and program of the
+window that typing goes to. If that window is on a screen you did not grant, the line only says so.
+
 | Tool or sequence step | Arguments |
 |---|---|
 | `move` | `x, y` |

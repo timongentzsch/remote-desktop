@@ -44,8 +44,43 @@ pub fn outputs() -> Result<Vec<(String, bool)>, String> {
         .collect())
 }
 
+/// The screen and the name of the window that has the keyboard.
+pub fn focused() -> Option<(String, String)> {
+    window_in(&swaymsg(&["-t", "get_tree"]).ok()?, None)
+}
+
+/// The focused window at or below `node` of Sway's tree. `output` is the one it is on.
+fn window_in(node: &Value, output: Option<&str>) -> Option<(String, String)> {
+    let output = if node["type"] == "output" { node["name"].as_str() } else { output };
+    if node["focused"] == true && node["pid"].is_i64() {
+        let program = node["app_id"].as_str().or_else(|| node["window_properties"]["class"].as_str());
+        return Some((output?.to_owned(), format!("{} ({})", node["name"].as_str()?, program.unwrap_or("unknown"))));
+    }
+    let below = ["nodes", "floating_nodes"].into_iter().filter_map(|kind| node[kind].as_array()).flatten();
+    below.into_iter().find_map(|child| window_in(child, output))
+}
+
 fn swaymsg(arguments: &[&str]) -> Result<Value, String> {
     let socket = socket().ok_or("Sway does not run here")?;
     let read = |output: &Output| serde_json::from_slice(&output.stdout).ok();
     super::tool(Command::new("swaymsg").arg("-r").arg("-s").arg(socket).args(arguments), read)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn finds_the_focused_window_and_its_screen() {
+        let window =
+            |focused: bool| json!({"type": "con", "pid": 7, "focused": focused, "name": "notes", "app_id": "foot"});
+        let tree = |there: bool| {
+            json!({"type": "root", "nodes": [
+                {"type": "output", "name": "A", "nodes": [{"type": "workspace", "nodes": [window(false)]}]},
+                {"type": "output", "name": "B", "nodes": [{"type": "workspace", "focused": !there, "floating_nodes": [window(there)]}]},
+            ]})
+        };
+        assert_eq!(super::window_in(&tree(true), None), Some(("B".into(), "notes (foot)".into())));
+        assert_eq!(super::window_in(&tree(false), None), None, "an empty workspace has the keyboard");
+    }
 }
