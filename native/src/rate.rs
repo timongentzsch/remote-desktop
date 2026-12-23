@@ -30,7 +30,7 @@ const HEAVY_LOSS: f64 = 0.10;
 const SHALLOW_LOSS: f64 = 0.25;
 
 const BASE_MEMORY: Duration = Duration::from_secs(15);
-const REBASE_AFTER: Duration = Duration::from_millis(2500);
+const REBASE_AFTER: Duration = Duration::from_millis(1500);
 const REBASE_DELTA: Duration = Duration::from_millis(20);
 const STANDING_WINDOW: Duration = Duration::from_millis(100);
 const MAX_JITTER: Duration = Duration::from_millis(100);
@@ -38,7 +38,6 @@ const JITTERY_SWING: Duration = Duration::from_millis(8);
 const OVERUSE_CONFIRM: Duration = Duration::from_millis(100);
 const TREND_SAMPLES: usize = 16;
 const TREND_OVERUSE: f64 = 0.04;
-const TREND_FLAT: f64 = 0.008;
 
 const STARTUP_MIN_SPAN: Duration = Duration::from_millis(100);
 const CRUISE_STEP_SPAN: Duration = Duration::from_millis(500);
@@ -248,7 +247,7 @@ pub struct Controller {
     base_rtt: Fastest,
     srtt: Option<Duration>,
     jitter: Duration,
-    flat_elevated_since: Option<Instant>,
+    elevated: Option<(Instant, Duration)>,
     overuse_since: Option<Instant>,
     drain_until: Instant,
     rest_until: Instant,
@@ -272,7 +271,7 @@ impl Controller {
             base_rtt: Fastest::new(now, BASE_MEMORY),
             srtt: None,
             jitter: Duration::ZERO,
-            flat_elevated_since: None,
+            elevated: None,
             overuse_since: None,
             drain_until: now,
             rest_until: now,
@@ -392,30 +391,27 @@ impl Controller {
         (span >= SHORTEST_MEASURE).then(|| kbps(to.1.saturating_sub(from.1), span))
     }
 
-    fn maybe_rebase_rtt(&mut self, r: &Reading, written: f64, delivered: Option<f64>) {
+    /// A queue of ours shrinks as the rate is cut, or grows. A round trip that is longer than it was and stays so is
+    /// that of another route, as from Wi-Fi to mobile: what that one carries is found out as at the start.
+    fn maybe_rebase_rtt(&mut self, r: &Reading) {
         let (Some(base), Some(stand)) = (self.base_rtt.get(), self.standing_rtt()) else {
-            self.flat_elevated_since = None;
+            self.elevated = None;
             return;
         };
-        let elevated = stand > base + REBASE_DELTA;
-        let flat = self.trend.slope().abs() <= TREND_FLAT;
-        let keeping_up = match delivered {
-            Some(d) => written <= 0.0 || d >= written * 0.85,
-            None => true,
-        };
-        let clean = r.lost.is_none_or(|l| l < 0.01);
-        if elevated && flat && keeping_up && clean {
-            let since = *self.flat_elevated_since.get_or_insert(r.now);
-            if r.now.saturating_duration_since(since) >= REBASE_AFTER {
-                // Route shifted (e.g. Tailscale direct -> DERP); rebase without starving the stream.
-                self.base_rtt.reset(r.now, stand);
-                self.trend.clear();
-                self.flat_elevated_since = None;
-                self.overuse_since = None;
-                self.rest_until = r.now;
-            }
-        } else {
-            self.flat_elevated_since = None;
+        if stand <= base + REBASE_DELTA || r.lost.is_some_and(|lost| lost > HEAVY_LOSS) {
+            self.elevated = None;
+            return;
+        }
+        let (since, level) = *self.elevated.get_or_insert((r.now, stand));
+        if stand.abs_diff(level) > REBASE_DELTA.max(self.jitter) {
+            self.elevated = Some((r.now, stand));
+        } else if r.now.saturating_duration_since(since) >= REBASE_AFTER {
+            self.base_rtt.reset(r.now, stand);
+            self.trend.clear();
+            (self.elevated, self.overuse_since) = (None, None);
+            (self.state, self.limited, self.prev_cap) = (State::Startup, false, None);
+            (self.rest_until, self.backoff) = (r.now, REST_INITIAL);
+            self.window = Window::from_reading(r);
         }
     }
 
@@ -424,6 +420,7 @@ impl Controller {
             self.kbps = self.kbps.min(DISTANT_START);
         }
         self.update_model(r);
+        self.maybe_rebase_rtt(r);
         if !r.held_up.is_zero() && self.window.held_up.is_zero() {
             self.window = Window::from_reading(r);
         }
@@ -466,8 +463,6 @@ impl Controller {
         let win_deliv = self.window_delivery(r);
         let arrived = short_deliv.map(|(d, _)| d).or(win_deliv);
 
-        self.maybe_rebase_rtt(r, written, arrived);
-
         // Overuse detection: trendline slope + standing queue + shallow-queue loss shedding.
         let trend_up = active && q_delay > queue_warn && self.trend.slope() > TREND_OVERUSE;
         let queued = active && (q_delay > queue_limit || trend_up);
@@ -488,6 +483,11 @@ impl Controller {
             && r.lost.is_some_and(|l| l > HEAVY_LOSS);
         let late = self.window.frames > 0 && q_delay > late_limit;
         let deficit = win_deliv.or(arrived).is_some_and(|rate| rate < demand * USED);
+        // Over UDP frames also wait for the rate itself, as a whole picture does at a low one. That is the link's
+        // doing only if it delivers less, or nothing, or has a queue.
+        let silent = r.received.is_none_or(|(at, _)| r.now.saturating_duration_since(at) >= STALE_FEEDBACK);
+        let behind = deficit && lasted >= (base * 2).max(STARTUP_MIN_SPAN); // a raised rate shows a round trip later
+        let backed_up = backed_up && (r.lost.is_none() || q_delay > queue_warn || behind || silent);
         let win_deficit =
             confirmed && win_deliv.is_some_and(|rate| active && rate < written * SHARE && q_delay > queue_warn);
         let overuse = backed_up
@@ -853,6 +853,45 @@ mod tests {
             rate = at(step * 50, bytes_per_second(rate) / 20).kbps;
         }
         assert!(rate >= 30_000, "only {rate} after 1.5 s");
+    }
+
+    #[test]
+    fn finds_the_rate_anew_when_the_route_changes_to_a_slower_uneven_one() {
+        let start = Instant::now();
+        let mut c = Controller::new(start, HIGHEST, 0);
+        let (mut sent, mut got, mut rate, mut lowest) = (0u64, 0u64, START, u32::MAX);
+        for step in 0..320u64 {
+            let far = step >= 80;
+            let round_trip = if far { 88 + step * 7 % 13 } else { 1 };
+            sent += bytes_per_second(rate) / 40;
+            got += bytes_per_second(rate.min(if far { 8_000 } else { HIGHEST })) / 40;
+            let now = start + Duration::from_millis(step * 25);
+            let r = Reading { written: sent, lost: Some(if far { 0.02 } else { 0.0 }), coarse: 1, ..udp(now, got) };
+            rate = c.step(&Reading { round_trip: Some(Duration::from_millis(round_trip)), ..r }).kbps;
+            if step >= 200 {
+                lowest = lowest.min(rate);
+            }
+        }
+        assert!(lowest >= 3_000, "still at {lowest} after 3 s on the new route");
+    }
+
+    #[test]
+    fn frames_that_wait_for_a_low_rate_do_not_keep_it_low() {
+        let start = Instant::now();
+        let run = |capacity: u32| {
+            let mut c = Controller::new(start, HIGHEST, 0);
+            c.kbps = LOWEST;
+            let (mut sent, mut rate) = (0u64, LOWEST);
+            for step in 0..200u64 {
+                sent += bytes_per_second(rate.min(capacity)) / 40;
+                let now = start + Duration::from_millis(step * 25);
+                let r = Reading { written: sent, held_up: Duration::from_millis(25), ..udp(now, sent) };
+                rate = c.step(&r).kbps;
+            }
+            rate
+        };
+        assert!(run(HIGHEST) >= 8_000);
+        assert!(run(2_000) <= 4_000, "a link that carries less still holds the rate back");
     }
 
     #[test]

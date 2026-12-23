@@ -27,10 +27,6 @@ const BURST_MAX: u8 = 4;
 /// Match the browser’s recovery history (MOST_OPEN).
 const MOST_CARRIED: usize = 512;
 
-fn repair_delay(bytes: usize, kbps: u32) -> Duration {
-    Duration::from_secs_f64(bytes as f64 / rate::bytes_per_second(kbps).max(1) as f64).min(STUCK).saturating_sub(ASKED)
-}
-
 /// What a client that lost its place in the stream needs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Need {
@@ -89,6 +85,9 @@ pub(super) struct Datagrams<'a> {
     /// The piece from which on the frame to begin or go on with that was last asked for makes good what is
     /// lost, and if that was one to go on with, the last piece the client had used then.
     fresh_from: u32,
+    /// How many bytes of video were handed to the link, and how many up to the end of the last such frame.
+    video: u64,
+    fresh_until: u64,
     recovering: Option<u32>,
     carried: Carried,
     spoken: Audio,
@@ -116,6 +115,8 @@ impl<'a> Datagrams<'a> {
             lately: 0.0,
             counted: (now, 0, 0),
             fresh_from: 0,
+            video: 0,
+            fresh_until: 0,
             recovering: None,
             carried: Carried::default(),
             spoken: Audio::default(),
@@ -197,9 +198,11 @@ impl<'a> Datagrams<'a> {
             self.link.discard_video();
         }
         let took = self.send(datagrams, kbps, pace);
+        self.video += took as u64;
         if standalone {
-            self.since = now + repair_delay(took, kbps);
-        } else if !self.behind() {
+            self.fresh_until = self.video;
+        }
+        if standalone || !self.behind() {
             self.since = now;
         }
         if surplus == 0.0 {
@@ -268,7 +271,8 @@ impl<'a> Datagrams<'a> {
     /// Resolve one status report into the latest usable frame and any repair it needs.
     pub(super) fn feedback(&mut self, now: Instant, round_trip: Duration, cut: bool) -> (Option<u64>, Option<Need>) {
         let (used, missing) = self.link.status();
-        if (used, missing) != self.status {
+        // Nor can it have what has not left yet, as most of a whole picture at a low rate.
+        if (used, missing) != self.status || self.video.saturating_sub(self.link.video_waiting()) < self.fresh_until {
             self.status = (used, missing);
             self.since = now;
         }
@@ -337,13 +341,6 @@ impl Audio {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn repair_wait_tracks_the_wire_size_but_has_a_deadline() {
-        assert_eq!(repair_delay(1_000, 1000), Duration::ZERO);
-        assert_eq!(repair_delay(10_000, 1000), Duration::from_millis(80) - ASKED);
-        assert_eq!(repair_delay(100_000, 500), STUCK - ASKED);
-    }
 
     #[test]
     fn sound_protects_bursts_without_crowding_out_the_current_packet() {

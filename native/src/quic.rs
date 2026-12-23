@@ -405,6 +405,11 @@ impl Link {
         })
     }
 
+    /// How many bytes of the video handed to `send` have not left yet.
+    pub fn video_waiting(&self) -> u64 {
+        self.waiting.lock().unwrap().video_bytes as u64
+    }
+
     /// A restart or repair only depends on pictures the client already has.
     /// Drop stale video, preserving prioritized audio.
     pub fn discard_video(&self) {
