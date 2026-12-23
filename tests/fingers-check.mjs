@@ -111,6 +111,7 @@ await withPhone(process.argv[2], async ({ command, connect, evaluate, reload }) 
   await tap(await middle(`$('pill')`), 300);
   r = await evaluate(`document.body.classList.contains('panel-open')`);
   say('a tap on the pill opens the panel', r, r === true);
+  await tap(await middle(`$('more')`), 300);
   r = await evaluate(`(() => {
     const info = $('pointer-info');
     info.style.minHeight = '100vh'; // Force overflow even on a tall phone.
