@@ -301,16 +301,7 @@ impl Stream {
             }
         }
         if self.encoder.is_some() {
-            let h264_vaapi =
-                self.encoder.as_ref().is_some_and(|e| e.name == encode::VAAPI && e.codec == encode::Codec::H264);
-            let native = self.native_height();
-            let mut cx = adapt::Context {
-                settings: &mut self.settings,
-                shared: &self.shared,
-                native_height: native,
-                stacked: self.stacked,
-            };
-            self.reopen |= self.adapt.fit_cut(&mut cx, h264_vaapi, self.shared.kbps.load(Ordering::Relaxed), now);
+            self.fit_cut(self.shared.kbps.load(Ordering::Relaxed), now);
         }
         if (self.encoder.is_none() || self.screen != (width, height) || self.reopen)
             && let Err(reason) = self.open(width, height)
@@ -319,6 +310,19 @@ impl Stream {
             return false;
         }
         true
+    }
+
+    fn fit_cut(&mut self, rate: u32, now: Instant) {
+        let h264_vaapi =
+            self.encoder.as_ref().is_some_and(|e| e.name == encode::VAAPI && e.codec == encode::Codec::H264);
+        let native = self.native_height();
+        let mut cx = adapt::Context {
+            settings: &mut self.settings,
+            shared: &self.shared,
+            native_height: native,
+            stacked: self.stacked,
+        };
+        self.reopen |= self.adapt.fit_cut(&mut cx, h264_vaapi, rate, now);
     }
 
     /// Offer a GPU buffer and its encoder generation. Snapshots and stacked colour require CPU pixels.
@@ -728,10 +732,8 @@ mod tests {
     }
 
     fn cut_rate(stream: &mut Stream, rate: u32) {
-        let h264_vaapi =
-            stream.encoder.as_ref().is_some_and(|e| e.name == encode::VAAPI && e.codec == encode::Codec::H264);
-        let mut cx = adapt_cx!(stream);
-        stream.reopen |= stream.adapt.fit_cut(&mut cx, h264_vaapi, rate, Instant::now());
+        stream.adapt.judged = stream.settings.kbps;
+        stream.fit_cut(rate, Instant::now());
     }
 
     #[test]
@@ -904,6 +906,34 @@ mod tests {
         stream.settings.kbps = 3_000;
         step_effort(&mut stream, interval, Duration::ZERO, false, false);
         assert_eq!(stream.settings.height, Some(540));
+    }
+
+    #[test]
+    fn a_cut_that_comes_while_a_picture_waits_shrinks_the_next() {
+        let (mut stream, shared) = test_stream(Settings { kbps: 27_000, ..auto_size_settings() }, 50);
+        feed_picture(&mut stream, 1920, 1080);
+        stream.adapt.opened_at = Instant::now() - Duration::from_secs(10);
+        stream.adapt.weighed =
+            Weighed { frames: 30, bytes: 2 << 20, span: Duration::from_secs(1), ..Weighed::default() };
+        stream.adapt.judged = 27_000;
+        shared.kbps.store(500, Ordering::Relaxed);
+        stream.encode_picture(Instant::now(), None, 0);
+        assert_eq!(stream.settings.kbps, 500, "the encoder has the cut before the picture's size was judged");
+        stream.fit_cut(500, Instant::now());
+        assert!(stream.reopen);
+        assert_eq!(stream.settings.height, Some(720));
+    }
+
+    #[test]
+    fn a_few_poor_frames_a_second_are_enough_to_shrink_the_picture() {
+        let (mut stream, _) = test_stream(Settings { kbps: 500, ..auto_size_settings() }, 50);
+        stream.screen = (1920, 1080);
+        stream.adapt.opened_at = Instant::now() - Duration::from_secs(10);
+        stream.adapt.warmup_frames = IDR_WARMUP_FRAMES;
+        for _ in 0..6 {
+            step_effort(&mut stream, Duration::from_millis(500), Duration::from_millis(1), true, true);
+        }
+        assert_eq!(stream.settings.height, Some(720));
     }
 
     #[test]
