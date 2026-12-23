@@ -234,6 +234,16 @@ impl Window {
     }
 }
 
+/// A round trip longer than the base: since when, how long, and then what had arrived, how long video has waited
+/// since, and the bitrate then.
+struct Elevated {
+    since: Instant,
+    level: Duration,
+    arrived: u64,
+    held_up: Duration,
+    kbps: u32,
+}
+
 pub struct Controller {
     kbps: u32,
     pace: u32,
@@ -247,7 +257,7 @@ pub struct Controller {
     base_rtt: Fastest,
     srtt: Option<Duration>,
     jitter: Duration,
-    elevated: Option<(Instant, Duration)>,
+    elevated: Option<Elevated>,
     overuse_since: Option<Instant>,
     drain_until: Instant,
     rest_until: Instant,
@@ -392,7 +402,8 @@ impl Controller {
     }
 
     /// A queue of ours shrinks as the rate is cut, or grows. A round trip that is longer than it was and stays so is
-    /// that of another route, as from Wi-Fi to mobile: what that one carries is found out as at the start.
+    /// that of another route, as from Wi-Fi to mobile: what that one carries is found out as at the start, if the
+    /// bitrate suffered. Where video waits for a link that carries less than the bitrate, the queue is ours still.
     fn maybe_rebase_rtt(&mut self, r: &Reading) {
         let (Some(base), Some(stand)) = (self.base_rtt.get(), self.standing_rtt()) else {
             self.elevated = None;
@@ -402,14 +413,27 @@ impl Controller {
             self.elevated = None;
             return;
         }
-        let (since, level) = *self.elevated.get_or_insert((r.now, stand));
-        if stand.abs_diff(level) > REBASE_DELTA.max(self.jitter) {
-            self.elevated = Some((r.now, stand));
-        } else if r.now.saturating_duration_since(since) >= REBASE_AFTER {
+        let arrived = r.received.map_or(0, |mark| mark.1);
+        let kbps_now = self.kbps;
+        let begin = || Elevated { since: r.now, level: stand, arrived, held_up: Duration::ZERO, kbps: kbps_now };
+        let elevated = self.elevated.get_or_insert_with(begin);
+        elevated.held_up += r.held_up;
+        let lasted = r.now.saturating_duration_since(elevated.since);
+        if stand.abs_diff(elevated.level) > REBASE_DELTA.max(self.jitter) {
+            *elevated = begin();
+        } else if lasted >= REBASE_AFTER {
+            let delivered = kbps(arrived.saturating_sub(elevated.arrived), lasted);
+            if elevated.held_up > REPORT_INTERVAL && delivered < f64::from(self.kbps) * CARRIED {
+                *elevated = begin();
+                return;
+            }
+            let suffered = self.kbps < elevated.kbps || self.kbps == LOWEST;
             self.base_rtt.reset(r.now, stand);
             self.trend.clear();
             (self.elevated, self.overuse_since) = (None, None);
-            (self.state, self.limited, self.prev_cap) = (State::Startup, false, None);
+            if suffered {
+                (self.state, self.limited, self.prev_cap) = (State::Startup, false, None);
+            }
             (self.rest_until, self.backoff) = (r.now, REST_INITIAL);
             self.window = Window::from_reading(r);
         }
@@ -584,6 +608,7 @@ impl Controller {
         self.kbps = next.max(LOWEST);
         self.limited = true;
         self.state = State::Drain;
+        self.elevated = None;
         self.prev_cap = Some(self.prev_cap.unwrap_or(0).max(was));
         let drain = (self.srtt.unwrap_or_default() * 2).max(DRAIN_MIN);
         self.drain_until = r.now + drain;
@@ -873,6 +898,21 @@ mod tests {
             }
         }
         assert!(lowest >= 3_000, "still at {lowest} after 3 s on the new route");
+    }
+
+    #[test]
+    fn a_queue_that_cannot_shrink_is_not_another_route() {
+        let start = Instant::now();
+        let mut c = Controller::new(start, HIGHEST, 0);
+        c.step(&udp(start, 0));
+        c.kbps = LOWEST;
+        for step in 1..400u64 {
+            let got = bytes_per_second(300) * step / 40;
+            let r = Reading { written: got, held_up: Duration::from_millis(25), coarse: 1, ..udp(start, got) };
+            let now = start + Duration::from_millis(step * 25);
+            c.step(&Reading { now, round_trip: Some(Duration::from_millis(900)), ..r });
+        }
+        assert!(c.base_rtt.get().unwrap() < Duration::from_millis(500), "300 kbit/s, and the lowest bitrate is 500");
     }
 
     #[test]
