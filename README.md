@@ -46,7 +46,7 @@ Append options to the Windows install command. For the shell installer, replace 
 | Host | Requirements and limits |
 |---|---|
 | Linux | x86_64 or aarch64 with glibc 2.28+. X11, GNOME, KDE, or Wayland with `ext-image-copy-capture-v1` or `wlr-screencopy`. Input needs `/dev/uinput`. Audio needs PipeWire or PulseAudio. |
-| macOS | Apple Silicon, macOS 12.3+ for screen capture and 13+ for audio. Allow screen recording and Accessibility. Client sizing uses a private virtual display API. |
+| macOS | Apple Silicon, macOS 12.3+ for screen capture and 13+ for audio. Allow screen recording and Accessibility. **Fit my window** uses a private virtual display API. |
 | Windows | x86_64, Windows 10 version 2004+ or Windows 11. One viewer per display. Login, consent prompts and input into elevated apps are unsupported. |
 
 The client needs WebCodecs. Full-screen shortcuts depend on Keyboard Lock. Some Linux applications
@@ -58,20 +58,20 @@ receive phone text as keystrokes, so the host keyboard layout can limit which ch
 can wake the display. Choosing a screen limits the picture. Keyboard, pointer and clipboard access
 extend across the desktop.
 
-Choose **Screen** before connecting. If prompted for a password, enter it and click **List screens**.
+Choose **Screen** before connecting. It is under **Options**. If prompted for a password, enter it and click **List screens**.
 Changing screens during a session switches live without reconnecting (`Ctrl+Alt+1..9` selects a monitor directly).
 If a saved screen is missing, the client reports the fallback and shows the first available screen.
 
-For **Size**, **Auto** can lower video resolution during motion and restore detail as capacity
-returns. **Host** keeps the selected screen's resolution. Both leave local displays unchanged.
-**Client** requests a desktop sized to the browser window.
+For **Desktop size**, **Automatic** can lower video resolution during motion and restore detail as capacity
+returns. **Same as host** keeps the selected screen's resolution. Both leave local displays unchanged.
+**Fit my window** requests a desktop sized to the browser window.
 
-On phones, **Auto** adapts up to 1920 pixels on the longer edge and **Compact** up to 1280,
-both limited by the phone display. Try **Compact** if motion looks blocky. Choose **Host**
+On phones, **Automatic** adapts up to 1920 pixels on the longer edge and **Compact** up to 1280,
+both limited by the phone display. Try **Compact** if motion looks blocky. Choose **Same as host**
 for finer detail when zooming in. It can require more bandwidth and decoding power.
 All three leave the host display unchanged.
 
-| Host | What Client sizing does |
+| Host | What **Fit my window** does |
 |---|---|
 | Windows | Uses a supported mode on the selected display and may change its scale. |
 | macOS | Mirrors a virtual desktop on the Mac’s displays. |
@@ -84,11 +84,11 @@ one. The host attempts to restore the layout on disconnect. No mode guarantees a
 
 ### Pointer
 
-**Auto** chooses **Local** when you can control the desktop and **Streamed** for view-only sessions.
-Local uses the host's cursor shape when available, otherwise an arrow. If GNOME sends cursor
+**Pointer drawn by** is under **All settings**. **Automatic** chooses **This device** when you can control the
+desktop and **The host** for view-only sessions. This device uses the host's cursor shape when available, otherwise an arrow. If GNOME sends cursor
 updates without a picture, the host retries the same display once without shape updates.
-Streamed shows the actual pointer in the video, including movement by someone at the host.
-The session menu shows the active mode. Changing the setting reconnects.
+The host shows the actual pointer in the video, including movement by someone at the host.
+The session menu shows the active mode. Changing the setting reconnects, as does every one marked with a star.
 
 On a phone, pinch the picture to zoom the desktop and pointer together. To drag, hold the left
 button and slide a second finger on the trackpad. The local pointer usually moves immediately.
@@ -96,15 +96,15 @@ During a drag it follows the video with the zoomed view.
 If the picture stalls, the pointer can move ahead. It realigns when the host echoes a tracked move.
 
 On Hyprland, Local hides the pointer on the host. The first viewer sets the mode until everyone
-disconnects. If hiding fails, the host uses Streamed.
+disconnects. If hiding fails, the host draws the pointer in the video.
 
 ## Coding agents (MCP)
 
 Open the host in Chrome **on the device running the agent**. Both devices must belong to the same
 Tailscale user. MCP is unavailable on the login screen, on tagged clients and with password-only access.
 
-1. Select a **Screen**, then expand **Connect a coding agent (MCP)**. If the screen picker is
-   hidden, set **Size** to **Auto** or **Host**.
+1. Select a **Screen**, then expand **Give a coding agent access (MCP)**. If the screen picker is
+   hidden, set **Desktop size** to **Automatic** or **Same as host**.
 2. Pick **View only** or **View and control** and click **Enable MCP**. Keep the tab open.
 3. Run the generated Claude Code, Codex or OpenCode command once, then reconnect the agent.
    Other clients can use the Streamable HTTP URL.
@@ -122,16 +122,16 @@ disconnect. The saved command contains no password.
 
 ## Picture and responsiveness
 
-Start with **Auto** for bitrate, size and colour detail. Resolution can drop quickly when
+Start with the **Balanced** mode and **Automatic** for data limit, size and colour detail. Resolution can drop quickly when
 bandwidth falls. During motion the host tests the link and can restore detail in steps.
 On a still desktop it can restore full colour if the decoder supports it. Frame rate is a
 ceiling. At 120 fps a busy encoder can fall back to 60 and retry when it has spare capacity.
 
-- **Dragging feels slow.** Move the slider toward **Response**. This can reduce text detail.
-  Even with a Local pointer, the window needs a round trip. Check `tailscale ping <machine>` for a relay.
-- **Text looks soft.** Try **Full** colour detail or move toward **Quality**. Both can cost bandwidth.
-- **Other traffic slows the stream.** Try a bitrate ceiling below your available bandwidth.
-- **The picture stalls.** Check the transport in the session statistics. WebTransport uses UDP with
+- **Dragging feels slow.** Choose the **Fast** mode. This can reduce text detail.
+  Even with a pointer drawn by this device, the window needs a round trip. Check `tailscale ping <machine>` for a relay.
+- **Text looks soft.** Try **Full** colour detail or the **Sharp** mode. Both can cost bandwidth.
+- **Other traffic slows the stream.** Try a data limit below your available bandwidth.
+- **The picture stalls.** Set **Numbers on screen** to **Detailed** and check the transport. WebTransport uses UDP with
   recovery packets. If UDP is unavailable, video uses the WebSocket over TCP, where a lost packet can
   hold up later frames. Check that the chosen port allows both transports.
 
@@ -140,8 +140,7 @@ Windows Media Foundation). Linux uses NVENC or VA-API (with Low-Power VDENC and 
 VideoToolbox (including 10-bit HEVC), and Windows uses NVENC or Media Foundation with D3D11 zero-copy; x264
 is the software fallback. NVENC is limited to one hardware session, and Windows GPU capture/NVENC/MFT paths
 are unverified on physical Windows hardware. The browser client uses WebGL2 with Catmull-Rom bicubic
-upscaling and AMD FidelityFX CAS sharpening, optional Worker `OffscreenCanvas` rendering, a live Stats HUD
-(`Ctrl+Alt+S`), pointer lock, and Xbox 360 gamepad passthrough. Audio uses 128 kbit/s low-latency Opus with
+upscaling and AMD FidelityFX CAS sharpening, live detailed numbers (`Ctrl+Alt+S`), mouse capture, and Xbox 360 gamepad passthrough. Audio uses 128 kbit/s low-latency Opus with
 in-band FEC.
 
 ## Manage the host
@@ -206,7 +205,8 @@ cargo build --release
 To try your build, use the binary in `native/target/release/`. The install commands above fetch
 the latest published release.
 
-The browser client lives in [index.html](index.html). The host separates [platform integration](native/src/platform/),
+The browser client is [index.html](index.html) with its styles and scripts in [client](client/), which the host
+joins into one page. The host separates [platform integration](native/src/platform/),
 [encoding](native/src/stream/), [sessions](native/src/session/) and [rate control](native/src/rate.rs).
 See the [test guide](tests/README.md) for browser and network checks and the [release workflow](.github/workflows/build.yml)
 for cross-compilation.

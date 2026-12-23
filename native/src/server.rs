@@ -34,6 +34,18 @@ const PAGES: [(&str, &str, &[u8]); 7] = [
     ("/JetBrainsMono-Regular.woff2", FONT, include_bytes!("../../fonts/JetBrainsMono-Regular.woff2")),
     ("/JetBrainsMono-Medium.woff2", FONT, include_bytes!("../../fonts/JetBrainsMono-Medium.woff2")),
 ];
+/// The page's styles and scripts, which are files of their own for reading only: they are written into the page
+/// where it names them. So it comes in one answer, and an open page never meets another version's part.
+const PARTS: [(&str, &str); 8] = [
+    ("style.css", include_str!("../../client/style.css")),
+    ("shared.js", include_str!("../../client/shared.js")),
+    ("worker.js", include_str!("../../client/worker.js")),
+    ("settings.js", include_str!("../../client/settings.js")),
+    ("video.js", include_str!("../../client/video.js")),
+    ("session.js", include_str!("../../client/session.js")),
+    ("input.js", include_str!("../../client/input.js")),
+    ("start.js", include_str!("../../client/start.js")),
+];
 /// The typeface does not change from one build to the next as the page does, so a browser may keep it a week.
 const FONT: &str = "font/woff2";
 const FONT_KEEPING: &str = "max-age=604800";
@@ -42,7 +54,17 @@ pub fn served(path: &str) -> Option<(&'static str, Vec<u8>)> {
     let (_, content_type, body) = PAGES.iter().find(|page| page.0 == path)?;
     let mut body = body.to_vec();
     if path == "/" || path == MANIFEST_PATH {
-        body = String::from_utf8_lossy(&body).replace(APP, &app_name(&platform::hostname())).into_bytes();
+        let mut text = String::from_utf8_lossy(&body).into_owned();
+        for (name, part) in PARTS {
+            let (style, script) = (
+                format!("<link rel=\"stylesheet\" href=\"client/{name}\">"),
+                format!(" src=\"client/{name}\"></script>"),
+            );
+            text = text
+                .replace(&style, &format!("<style>\n{part}</style>"))
+                .replace(&script, &format!(">\n{part}</script>"));
+        }
+        body = text.replace(APP, &app_name(&platform::hostname())).into_bytes();
     }
     Some((content_type, body))
 }
@@ -427,7 +449,7 @@ pub(crate) fn empty_response(status: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{app_name, on_tailnet, served};
+    use super::{APP, PARTS, app_name, on_tailnet, served};
 
     #[test]
     fn the_app_has_the_machine_s_name() {
@@ -441,6 +463,9 @@ mod tests {
         assert_eq!(manifest["name"], name);
         let page = String::from_utf8(served("/").unwrap().1).unwrap();
         assert!(page.contains(&format!("<title>{name}</title>")));
+        // Every part is in the page, whole.
+        assert!(!page.contains("client/"));
+        assert!(PARTS.iter().all(|(_, part)| page.contains(&part.replace(APP, &name)) && !part.contains("</script")));
     }
 
     #[test]
