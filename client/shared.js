@@ -51,8 +51,15 @@ const MAX_DECODE_ERRORS = 3;
 // follows all ordinary spare rows, even when probing (see fec::pair).
 const PAIRED = 0x80, EXTRA_ROW = 64;
 const HEAD = 13, NOTHING = 0xFFFFFFFF, DATAGRAM_BACKLOG = 4096;
-// Datagrams to the host, as quic.rs reads them: the token, a kind, and 8 bytes for what that kind tells.
-const TOKEN_LENGTH = 16, STATUS_KIND = 0, SCROLL_KIND = 1, REL_KIND = 2, GAMEPAD_KIND = 3, FIRST_MOVE = 4, DATAGRAM_LENGTH = TOKEN_LENGTH + 1 + 8;
+// Datagrams to the host, as quic.rs reads them: the token, a kind, and what that kind tells in words of 4 bytes.
+const TOKEN_LENGTH = 16, STATUS_KIND = 0, SCROLL_KIND = 1, REL_KIND = 2, GAMEPAD_KIND = 3, KEY_KIND = 4, FIRST_MOVE = 5;
+function toHost(token, kind, ...words) {
+  const datagram = new Uint8Array(TOKEN_LENGTH + 1 + 4 * words.length), view = new DataView(datagram.buffer);
+  datagram.set(token);
+  datagram[TOKEN_LENGTH] = kind;
+  words.forEach((word, i) => view.setUint32(TOKEN_LENGTH + 1 + 4 * i, word));
+  return datagram;
+}
 
 const AGAIN = 3000;  // ms until a failed UDP session is tried anew
 

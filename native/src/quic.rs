@@ -62,21 +62,26 @@ const WRAPPING: u64 = 30;
 
 /// A client's datagrams begin with the token and a byte that says what follows. How it is doing: the number
 /// of the last piece of video it could use, and that of the first it is missing (`NOTHING` if none). Or where
-/// the pointer goes: the count of this move, then x and y.
-/// index.html makes them alike.
+/// the pointer goes: the count of this move, then x and y. Or a key or button, with where the pointer was then:
+/// its place among the client's messages, its code, whether it is down, and that move.
+/// client/shared.js makes them alike.
 const TOKEN: usize = 16;
 const TOLD: usize = 8;
 const STATUS: u8 = 0;
 const SCROLL: u8 = 1;
 const REL: u8 = 2;
 const GAMEPAD: u8 = 3;
-const FIRST_MOVE: u8 = 4;
+const KEY: u8 = 4;
+const FIRST_MOVE: u8 = 5;
 pub const NOTHING: u32 = u32::MAX;
 
 /// What a session does with a move of the pointer that came over UDP: its count, x and y.
 pub type Moved = Box<dyn Fn(u32, u16, u16) + Send + Sync>;
 /// What a session does with a scroll or relative pointer delta that came over UDP: (dx/h, dy/v).
 pub type Delta = Box<dyn Fn(i32, i32) + Send + Sync>;
+/// What a session does with a key that came over UDP: its place, its code, whether it is down, and the move
+/// before it. The WebSocket has it as well.
+pub type Pressed = Box<dyn Fn(u32, u16, bool, (u32, u16, u16)) + Send + Sync>;
 /// What a session does with a gamepad state datagram: (buttons, [lx, ly, rx, ry], [lt, rt]).
 pub type Gamepad = Box<dyn Fn(u16, [i8; 4], [u8; 2]) + Send + Sync>;
 /// A client says how it is doing many times a second. One that has said nothing for this long cannot be
@@ -310,6 +315,7 @@ pub struct Link {
     scrolled: Mutex<Option<Delta>>,
     reled: Mutex<Option<Delta>>,
     gamepad: Mutex<Option<Gamepad>>,
+    pressed: Mutex<Option<Pressed>>,
     over: AtomicBool,
 }
 
@@ -432,6 +438,10 @@ impl Link {
         *self.reled.lock().unwrap() = Some(reled);
     }
 
+    pub fn on_key(&self, pressed: Pressed) {
+        *self.pressed.lock().unwrap() = Some(pressed);
+    }
+
     pub fn on_gamepad(&self, gamepad: Gamepad) {
         *self.gamepad.lock().unwrap() = Some(gamepad);
     }
@@ -456,6 +466,7 @@ impl Link {
         *self.scrolled.lock().unwrap() = None;
         *self.reled.lock().unwrap() = None;
         *self.gamepad.lock().unwrap() = None;
+        *self.pressed.lock().unwrap() = None;
         self.over.store(true, Ordering::Relaxed);
         self.shared.links_dirty.store(true, Ordering::Relaxed);
         self.shared.waker.wake();
@@ -534,6 +545,7 @@ impl Endpoint {
             scrolled: None.into(),
             reled: None.into(),
             gamepad: None.into(),
+            pressed: None.into(),
             over: false.into(),
         });
         self.shared.links.lock().unwrap().push(link.clone());
@@ -567,6 +579,14 @@ impl Client {
             self.link = Some(link.clone());
         }
         let Some(link) = &self.link else { return };
+        if *kind == KEY {
+            if let (Ok(bytes), Some(pressed)) = (<[u8; 2 * TOLD]>::try_from(rest), &*link.pressed.lock().unwrap()) {
+                let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+                let (key, place) = (word(4), word(12));
+                pressed(word(0), (key >> 16) as u16, key & 1 != 0, (word(8), (place >> 16) as u16, place as u16));
+            }
+            return;
+        }
         let Ok(bytes) = <[u8; TOLD]>::try_from(rest) else { return };
         let value = u64::from_be_bytes(bytes);
         match *kind {

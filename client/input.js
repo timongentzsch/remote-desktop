@@ -40,6 +40,7 @@ function key(code, down) {
     moveKind = moveKind === 0xff ? FIRST_MOVE : moveKind + 1;
     if (typeof lastMoveX === 'number' && lastMoveX >= 0 && lastMoveY >= 0) send('move', lastMoveX, lastMoveY, moves);
   }
+  if (udpReady && canSend()) path?.tell(KEY_KIND, sentCount + 1, code << 16 | down, moves, lastMoveX << 16 | lastMoveY & 0xFFFF);
   send('key', code, +down);
 }
 const releaseAll = () => held.forEach(code => key(code, false));
@@ -80,7 +81,7 @@ function moveTo(x, y, forceTcp = false) {
   lastMoveX = x; lastMoveY = y;
   const now = performance.now();
   moves++;
-  path?.move(moves, x, y);
+  path?.tell(moveKind, moves, x << 16 | y);
   if (forceTcp || !udpReady || !path || now - lastTcpMove >= 120) {
     lastTcpMove = now;
     send('move', x, y, moves);
@@ -89,13 +90,13 @@ function moveTo(x, y, forceTcp = false) {
 function sendScroll(h, v) {
   if (!h && !v) return;
   noteInput();
-  if (udpReady && path?.scroll) path.scroll(h, v);
+  if (udpReady && path) path.tell(SCROLL_KIND, h, v);
   else send('scroll', h, v);
 }
 function sendRel(dx, dy) {
   if (!dx && !dy) return;
   noteInput();
-  if (udpReady && path?.rel) path.rel(dx, dy);
+  if (udpReady && path) path.tell(REL_KIND, dx, dy);
   else send('rel', dx, dy);
 }
 
@@ -182,7 +183,10 @@ function pollGamepad() {
   if (keyStr !== lastPadKey) {
     lastPadKey = keyStr;
     noteInput();
-    if (udpReady && path?.gamepad) path.gamepad(buttons, axes, triggers);
+    if (udpReady && path) {
+      const [lx, ly, rx, ry, lt, rt] = [...axes, ...triggers].map(value => value & 0xFF);
+      path.tell(GAMEPAD_KIND, buttons << 16 | lx << 8 | ly, rx << 24 | ry << 16 | lt << 8 | rt);
+    }
     else send('gamepad', buttons, ...axes, ...triggers);
   }
   padRaf = requestAnimationFrame(pollGamepad);

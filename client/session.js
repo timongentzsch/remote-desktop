@@ -306,7 +306,7 @@ async function offerClipboard() {
       if (!canSend(way) || !text || text === clipboard || text.length > LONGEST_MESSAGE) return;
       const message = JSON.stringify(['clipboard', text]);
       if (utf8.encode(message).length > LONGEST_MESSAGE) return;
-      way.send(message);
+      sendTo(way, message);
       clipboard = text;
     } else if (item.types.includes(PNG)) {
       const image = await item.getType(PNG);
@@ -316,7 +316,7 @@ async function offerClipboard() {
       const bytes = new Uint8Array(buffer);
       clipboard = seen;
       send('clipboard', { type: PNG, size: bytes.length });
-      for (let at = 0; at < bytes.length; at += LONGEST_MESSAGE) way.send(tagged(CLIPBOARD, bytes.subarray(at, at + LONGEST_MESSAGE)));
+      for (let at = 0; at < bytes.length; at += LONGEST_MESSAGE) sendTo(way, tagged(CLIPBOARD, bytes.subarray(at, at + LONGEST_MESSAGE)));
     }
   } catch {}  // not permitted, or the window is not focused
 }
@@ -415,7 +415,7 @@ async function upload(files) {
       try { bytes = going() && new Uint8Array(await file.slice(at, at + LONGEST_MESSAGE).arrayBuffer()); }
       catch (error) { if (going()) cancelTransfer(stopped(error.message)); return; }
       if (!going()) return;
-      way.send(tagged(FILE, bytes));
+      sendTo(way, tagged(FILE, bytes));
       mine.done += bytes.length;
       mine.next = Math.max(mine.next ?? 0, performance.now()) + 1000 * bytes.length / mine.rate;
     }
@@ -947,6 +947,7 @@ function connect(retrying = false) {
       hello.screen = settings.screen.value;
     }
     ws.send(JSON.stringify(hello));
+    sentCount = 0;
     greeted = true;
     told.problems([]);
   };

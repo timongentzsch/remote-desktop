@@ -497,6 +497,11 @@ impl Controller {
             || win_deficit
             || (confirmed && queued && (deficit || q_delay > late_limit));
 
+        // Demand begins, as after a still desktop, on a link that has not failed yet: how much it carries is as
+        // open as at the start, and found out as quickly.
+        if self.state == State::Cruise && !self.limited && busy && self.kbps < r.ceiling {
+            self.state = State::Startup;
+        }
         if overuse || r.lost.is_none_or(|lost| lost > PACE_LOSS) {
             self.pace = 0;
         }
@@ -830,6 +835,24 @@ mod tests {
             });
         }
         assert!(v.kbps >= 25_000, "expected fast LAN ramp, got {}", v.kbps);
+    }
+
+    #[test]
+    fn climbs_quickly_when_demand_begins_after_a_still_desktop() {
+        let start = Instant::now();
+        let mut c = Controller::new(start, HIGHEST, 0);
+        let mut sent = 0u64;
+        let mut at = |ms: u64, bytes: u64| {
+            sent += bytes;
+            let r = Reading { written: sent, coarse: 1, ..udp(start + Duration::from_millis(ms), sent) };
+            c.step(&Reading { frames: u32::from(bytes > 0), ..r })
+        };
+        assert!((0..100).map(|step| at(step * 50, 0)).last().is_some_and(|still| !still.climbing));
+        let mut rate = START;
+        for step in 100..130 {
+            rate = at(step * 50, bytes_per_second(rate) / 20).kbps;
+        }
+        assert!(rate >= 30_000, "only {rate} after 1.5 s");
     }
 
     #[test]
