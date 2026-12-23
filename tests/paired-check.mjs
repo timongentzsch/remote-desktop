@@ -5,12 +5,12 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const page = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+const page = ['shared', 'video', 'session'].map(name => readFileSync(new URL(`../client/${name}.js`, import.meta.url), 'utf8')).join('\n');
 const section = (a, b) => page.slice(page.indexOf(a), page.indexOf(b, page.indexOf(a)));
 let transport;
 const browser = { WebTransport: class { constructor() { return transport; } } };
 const { pieceJoiner, PAIRED, datagramPath, DATAGRAM_BACKLOG, HEAD, DATA, TAG_HEAD, MAX_GRACE, NOTHING } = Function('window', 'location', 'WebTransport',
-  section('const PADDING =', 'const AVC =') + section('const PAIRED =', '// ---- Sound')
+  section('const PADDING =', 'const AVC =') + section('const PAIRED =', '// ---- Video ----') + section('// Change the kind on each', '// ---- Sound')
   + '\nreturn { pieceJoiner, PAIRED, datagramPath, DATAGRAM_BACKLOG, HEAD, DATA, TAG_HEAD, MAX_GRACE, NOTHING }')(browser, { hostname: 'test' }, browser.WebTransport);
 
 function fixtures() {

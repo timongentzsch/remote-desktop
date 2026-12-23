@@ -128,8 +128,8 @@ root.mainloop()
 ```
 
 On a disposable host with a still desktop, run `node pointer-check.mjs https://HOST/ auto host 1`.
-Repeat with `no` (Local) and `yes` (Streamed). The script checks the mode and first click, and reports
-pixel changes in the video. With input available, expect pointer pixels only in Streamed mode.
+Repeat with `no` (this device) and `yes` (the host). The script checks the mode and first click, and reports
+pixel changes in the video. With input available, expect pointer pixels only when the host draws it.
 
 Run `node fingers-check.mjs https://HOST/` for mobile Chrome emulation. It checks gestures and
 models delayed, skipped and missing frames during a zoomed drag. It intercepts input in the browser.

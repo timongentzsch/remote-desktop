@@ -69,5 +69,5 @@ await withPage(address, async ({ connect, evaluate }) => {
     releaseAll();
     return sent.map(([name,x,y]) => [name,x,y]);
   })()`);
-  assert.deepEqual(messages, [['move',32768,32768],['key',272,1],['key',272,0]]);
+  assert.deepEqual(messages, [['move',32768,32768],['move',32768,32768],['key',272,1],['move',32768,32768],['key',272,0]]);
 });

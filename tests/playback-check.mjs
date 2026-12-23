@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
-const page = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+const page = ['shared', 'settings', 'video', 'session', 'input', 'start'].map(name => readFileSync(new URL(`../client/${name}.js`, import.meta.url), 'utf8')).join('\n');
 function section(start, end) {
   const from = page.indexOf(start), to = page.indexOf(end, from);
   assert.ok(from >= 0 && to > from);
@@ -101,7 +101,7 @@ for (const fps of [15, 30, 60, 120]) {
     close() {}
   }
   const { player, tag, TAG_HEAD } = runInNewContext(
-    section('const PADDING =', 'const SOUND_RATE') + section('const DECODE_BACKLOG', '// ---- Video over UDP') + `
+    section('const PADDING =', 'const $ =') + section('// Direct WebGL2 renderer', '// ---- Video over UDP') + `
     const tag = new Uint8Array(TAG_HEAD + VIDEO_HEAD + TAG_TAIL);
     tag[0] = VIDEO; tag[3] = VIDEO_HEAD; tag[TAG_HEAD] = AVC;
     ({ player: videoPlayer(), tag, TAG_HEAD })`, {
