@@ -121,7 +121,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
+      # From 1.101 on, Rust's thread locals for this target need binutils 2.44 (rust-lang/rust#159021). Ubuntu
+      # 24.04 has 2.41, whose programs crash as they start.
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: x86_64-pc-windows-gnu
           components: clippy
