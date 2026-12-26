@@ -23,6 +23,7 @@ unsafe extern "C" {
         height: usize,
         fps: c_int,
         cursor: c_int,
+        agent: c_int,
         error: *mut c_char,
         size: c_int,
     ) -> *mut c_void;
@@ -110,8 +111,9 @@ pub fn run(stream: &mut Stream) -> Result<(), String> {
         return Ok(());
     }
     let (mut fps, cursor) = (stream.settings.fps as c_int, stream.settings.cursor as c_int);
+    let agent = stream.shared.granted_screen.is_some() as c_int;
     let capture = super::started(|error, error_size| unsafe {
-        capture_start(display, size.0, size.1, fps, cursor, error, error_size)
+        capture_start(display, size.0, size.1, fps, cursor, agent, error, error_size)
     })
     .map_err(|reason| format!("display {display} cannot be captured: {reason}"))?;
     let mut ended = Ok(());

@@ -111,13 +111,14 @@ Tailscale user. MCP is unavailable on the login screen, on tagged clients and wi
 
 Start with `screenshot`. Request a `region` for fine detail or pass a frame token as `after` to skip
 duplicate images. Control adds mouse and keyboard input, which returns the settled screen. `sequence`
-groups up to eight actions with one final observation. The optional [watch tool](docs/local-computer-use.md#live-video) uses local video
+groups up to eight actions with one final observation. `elements` lists controls by name and
+`use_element` operates them without the pointer, also in windows behind others. The optional [watch tool](docs/local-computer-use.md#live-video) uses local video
 analysis to wait for large changes. See the [agent skill](.agents/skills/remote-desktop/SKILL.md).
 
 **Any app on the enabled device can use this access.** Clients and model providers may retain screen content.
 Keyboard input affects the focused application anywhere on the desktop. Click **Stop MCP** or press
 **Esc** in the granting tab to revoke access. Input from another connected browser stops a control
-grant. Physical input at the host does not. Closing the tab stops access once the host detects the
+grant. Physical input at the host only pauses it, on macOS. Closing the tab stops access once the host detects the
 disconnect. The saved command contains no password.
 
 ## Picture and responsiveness
@@ -166,7 +167,8 @@ is `%LOCALAPPDATA%\Programs\remote-desktop\remote-desktop.exe`.
 
 The installer requests a Tailscale HTTPS certificate and the host handles renewal. The host checks
 incoming addresses. Older installations using their own certificates may still accept clients
-outside the tailnet. Run `remote-desktop install` to migrate them. For manual testing,
+outside the tailnet. Run `remote-desktop install` to migrate them; without a
+password they no longer start. For manual testing,
 `remote-desktop serve ADDRESS` uses the existing settings and certificate.
 
 ## Security

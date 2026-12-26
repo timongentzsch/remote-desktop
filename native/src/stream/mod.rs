@@ -230,7 +230,8 @@ impl Stream {
         if let Some(shot) = &self.shared.snapshot {
             return shot.remaining().min(LONGEST_WAIT);
         }
-        let refinement = if self.refinements_left > 0 {
+        // `refine` makes none while the link is held back, and one that is overdue must not keep it awake.
+        let refinement = if self.refinements_left > 0 && !self.shared.held_back.load(Ordering::Relaxed) {
             self.refinement_interval().saturating_sub(self.encoded.elapsed())
         } else {
             Duration::MAX
@@ -497,7 +498,7 @@ impl Stream {
                 buffer: buffer as c_int,
                 ..Setup::new(width, height, fps, kbps, self.adapt.effort)
             };
-            if let Some(opened) = Encoder::open(setup)
+            if let Some(opened) = Encoder::open_on_gpu(setup)
                 && opened.codec == encode::Codec::Av1
             {
                 encoder = Some(opened);
@@ -511,7 +512,7 @@ impl Stream {
                 buffer: buffer as c_int,
                 ..Setup::new(width, height, fps, kbps, self.adapt.effort)
             };
-            if let Some(opened) = Encoder::open(setup)
+            if let Some(opened) = Encoder::open_on_gpu(setup)
                 && opened.chroma444
             {
                 self.native_444 = true;
@@ -1357,5 +1358,17 @@ mod tests {
         assert_eq!(stream.refinement_interval(), REFINE_INTERVAL);
         shared.held_back.store(true, Ordering::Relaxed);
         assert_eq!(stream.refinement_interval(), REFINE_INTERVAL * 2);
+    }
+
+    #[test]
+    fn a_link_that_is_held_back_lets_the_idle_capture_sleep() {
+        let (mut stream, shared) = test_stream(Settings { kbps: 27_000, ..auto_size_settings() }, 50);
+        feed_picture(&mut stream, 1280, 720);
+        stream.refine_anew();
+        stream.encoded = Instant::now() - Duration::from_secs(5);
+        assert!(stream.patience().is_zero(), "a refinement is due");
+        shared.held_back.store(true, Ordering::Relaxed);
+        stream.refine();
+        assert_eq!(stream.patience(), LONGEST_WAIT);
     }
 }

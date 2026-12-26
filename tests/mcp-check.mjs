@@ -73,7 +73,7 @@ await withPage(address.href, async ({ evaluate, wait }) => {
   assert(!initialized.capabilities.experimental);
   assert.equal((await video()).statusCode, 403);
   assert.equal(await post('notifications/initialized'), 202);
-  assert.deepEqual((await post('tools/list')).tools.map(t => t.name), ['screenshot']);
+  assert.deepEqual((await post('tools/list')).tools.map(t => t.name).filter(name => name !== 'elements'), ['screenshot']);
   const denied = await post('tools/call', {name:'click',arguments:{}});
   assert(denied.isError && denied.content[0].text.includes('View-only'));
   const shot = await post('tools/call', {name:'screenshot',arguments:{}});
@@ -120,7 +120,7 @@ await withPage(address.href, async ({ evaluate, wait }) => {
   const move = {type:'move', x:23, y:35};
   const tools = (await post('tools/list')).tools;
   const schema = tools.find(t => t.name === 'sequence').inputSchema.properties.actions;
-  assert.deepEqual(schema.items.oneOf.map(s => s.properties.type.const), tools.slice(1,-1).map(t => t.name));
+  assert.deepEqual(schema.items.oneOf.map(s => s.properties.type.const), tools.slice(0,-1).map(t => t.name).filter(name => !['screenshot','elements'].includes(name)));
   assert.match((await batch([move])).content[0].text, /screenshot before/);
   const region = {x:0, y:0, width:60, height:48};
   assert((await call('screenshot',{region})).isError);

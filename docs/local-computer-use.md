@@ -19,6 +19,8 @@ does not isolate apps. The client and model provider may retain screenshots.
 Use **Stop MCP** or press **Esc** in the granting tab to revoke access. Input from
 a connected browser viewer ends a control grant, including its video stream.
 View-only grants remain active. Physical input at the host does not revoke access.
+On macOS it does pause control: while somebody uses the keyboard or mouse, input waits up to ten
+seconds, sends nothing and returns the current screen. A sequence stops at its next step.
 
 ## Observe, act, verify
 
@@ -38,8 +40,50 @@ Every input tool returns the screen it led to. The host gives the application 30
 to react and waits until the screen has been still for 150 ms, for two seconds at most.
 For something slower, call `screenshot` with the returned token as `after`.
 
-On Hyprland and Sway a full picture comes with a `Keyboard focus` line: the title and program of the
+On macOS, Hyprland and Sway a full picture comes with a `Keyboard focus` line: the title and program of the
 window that typing goes to. If that window is on a screen you did not grant, the line only says so.
+
+### Captions
+
+Every tool, and every step of a `sequence`, takes an optional `caption` of up to 160 characters. It appears
+like a subtitle, so that the person watching can follow:
+
+```json
+{"x":285,"y":225,"caption":"Opening General to check the macOS version"}
+```
+
+It stays for as long as it takes to read, until the next one or the end of the grant. Clicks go through it. A
+Mac shows it at the bottom of the shared screen, where browser viewers see it too. Linux and Windows hosts
+show it to browser viewers only. The agent's screenshots and video never have it.
+
+### Controls by name
+
+`elements` lists the controls in sight in the focused window. On macOS it adds open menus and system dialogs
+such as permission prompts. Each line has an id, the point to click in full screenshot coordinates, the
+kind, the name and the value.
+
+```text
+#5 285,225 button "General"
+#31 330,80 textfield "Search" focused
+```
+
+Pass `{"find":"search"}` to list only matching controls. In control mode, `use_element` presses a control
+by its id, or replaces the text of a field. It leaves the pointer and the keyboard alone, and refuses
+if the control has changed since it was listed. Several of them in one `sequence` fill a form.
+
+In control mode, `{"window":"notes"}` lists the windows with that in their title or program name instead, also
+those behind others. `use_element` works there without bringing them up. The screenshot does not show it, so list
+the window again to check.
+
+What is listed is up to the application. Terminals and games often tell nothing, and some applications ignore a
+press. Use the screenshot and `click` there. Passwords are never listed.
+
+- **macOS:** pages in Chrome, Edge, Brave and Electron programs are included. Those programs have to be asked for
+  them, which takes about two seconds the first time, and are told to stop when the grant ends. Of a program in
+  another Space only the main window is listed, without its page.
+- **Linux:** needs the desktop's accessibility bus (`at-spi2-core`). On Wayland, and for GTK 4 programs, the lines
+  have no point to click. With several screens, only windows that are known to be on the granted one are listed.
+- **Windows:** through UI Automation. Not tried on a real machine yet.
 
 | Tool or sequence step | Arguments |
 |---|---|
@@ -47,9 +91,10 @@ window that typing goes to. If that window is on a screen you did not grant, the
 | `click` | `x, y`, optional `button` of `left` (default), `right`, `middle`, `double` or `triple` |
 | `drag` | `x, y, to_x, to_y` with optional `via` array of up to 64 intermediate `{"x":10,"y":20}` points, left button held |
 | `scroll` | `x, y, dx, dy` with integer deltas from −4000 to 4000, positive right and down |
-| `press` | `keys` such as `Cmd+f`, `Tab` or `Escape`, up to five distinct keys. Optional `ms` from 1 to 1000 holds the chord |
+| `press` | `keys` such as `Cmd+f`, `Tab` or `Escape`, up to five distinct keys. Optional `ms` from 1 to 10000 holds the chord, `repeat` from 1 to 100 presses it that often |
 | `type_text` | `text` of 1–4000 characters. A line break presses Enter, a tab presses Tab |
-| `wait` | `ms` from 1 to 1000 |
+| `wait` | `ms` from 1 to 10000. Waits and holds of a call take 10 seconds at most in all |
+| `use_element` | `id` from the latest `elements`, optional `text` of up to 4000 characters that replaces what is in the field |
 
 For `click`, `drag` and `scroll`, optional `modifiers` holds a chord such as
 `Ctrl+Shift` during that action. Use `Ctrl`, `Shift`, `Alt` or `Meta` (`Cmd` on Mac).
@@ -128,5 +173,5 @@ groups mouse and keyboard actions before a screenshot.
 [Anthropic's computer tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool#batch-actions)
 also supports ordered groups and reports skipped steps. The MCP sequence follows
 that pattern with its own schema. It cannot run arbitrary code, hold keys across
-steps or detect which app has focus. Translate multi-point paths to `drag` with
+steps. Translate multi-point paths to `drag` with
 `via`. The host has no dedicated shell, file or clipboard tools.

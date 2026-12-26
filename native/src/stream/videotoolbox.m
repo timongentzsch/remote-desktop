@@ -109,11 +109,6 @@ struct vt_encoder {
     uint8_t headers[MOST_PARAMETER_SETS][1024];
     int header_sizes[MOST_PARAMETER_SETS];
     int header_count;
-    /* Shared Metal pipeline for zero-copy BGRA -> 420f conversion/scaling. */
-    id<MTLDevice> mtl_device;
-    id<MTLCommandQueue> mtl_queue;
-    id<MTLComputePipelineState> mtl_pipe;
-    id<MTLComputePipelineState> mtl_pipe_p010;
     CVMetalTextureCacheRef tex_cache;
     /* Temporary output capture inside synchronous callback. */
     CMSampleBufferRef out_sample;
@@ -288,9 +283,28 @@ static void vt_fill_cpu_planes_p010(CVPixelBufferRef dst, int w, int h, uint8_t 
     CVPixelBufferUnlockBaseAddress(dst, 0);
 }
 
+/* The Metal pipelines that convert BGRA, for every encoder this process opens: compiling them takes a while. */
+static id<MTLDevice> device;
+static id<MTLCommandQueue> queue;
+static id<MTLComputePipelineState> to_420f, to_p010;
+
+static BOOL convert_ready(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        device = MTLCreateSystemDefaultDevice();
+        queue = [device newCommandQueue];
+        id<MTLLibrary> library = [device newLibraryWithSource:kBgRaToNv12MSL options:nil error:nil];
+        id<MTLFunction> narrow = [library newFunctionWithName:@"bgra_to_420f"], wide = [library newFunctionWithName:@"bgra_to_p010"];
+        to_420f = narrow ? [device newComputePipelineStateWithFunction:narrow error:nil] : nil;
+        to_p010 = wide ? [device newComputePipelineStateWithFunction:wide error:nil] : nil;
+    });
+    return device != nil;
+}
+
 static int vt_metal_convert(struct vt_encoder *enc, CVPixelBufferRef src, CVPixelBufferRef dst, int stacked)
 {
-    id<MTLComputePipelineState> pipe = enc->bit10 ? enc->mtl_pipe_p010 : enc->mtl_pipe;
+    id<MTLComputePipelineState> pipe = enc->bit10 ? to_p010 : to_420f;
     if (!pipe || !enc->tex_cache)
         return -1;
     size_t sw = CVPixelBufferGetWidth(src), sh = CVPixelBufferGetHeight(src);
@@ -305,7 +319,7 @@ static int vt_metal_convert(struct vt_encoder *enc, CVPixelBufferRef src, CVPixe
         if (tuv) CFRelease(tuv);
         return -1;
     }
-    id<MTLCommandBuffer> cmd = [enc->mtl_queue commandBuffer];
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
     id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
     [ce setComputePipelineState:pipe];
     [ce setTexture:CVMetalTextureGetTexture(ts) atIndex:0];
@@ -529,6 +543,7 @@ static void vt_close(struct encoder *base)
     if (enc->tex_cache)
         CFRelease(enc->tex_cache);
     nal_units_free(&enc->unit);
+    enc->done = nil; /* free releases nothing */
     free(enc);
 }
 
@@ -622,19 +637,8 @@ struct encoder *videotoolbox_open(const struct encoder_setup *setup)
     }
 
     /* Setup Metal compute pipeline for zero-copy GPU BGRA -> 420f / stacked 4:4:4. */
-    enc->mtl_device = MTLCreateSystemDefaultDevice();
-    if (enc->mtl_device) {
-        NSError *err = nil;
-        id<MTLLibrary> lib = [enc->mtl_device newLibraryWithSource:kBgRaToNv12MSL options:nil error:&err];
-        id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"bgra_to_420f"] : nil;
-        if (fn)
-            enc->mtl_pipe = [enc->mtl_device newComputePipelineStateWithFunction:fn error:&err];
-        id<MTLFunction> fn10 = lib ? [lib newFunctionWithName:@"bgra_to_p010"] : nil;
-        if (fn10)
-            enc->mtl_pipe_p010 = [enc->mtl_device newComputePipelineStateWithFunction:fn10 error:&err];
-        enc->mtl_queue = [enc->mtl_device newCommandQueue];
-        CVMetalTextureCacheCreate(NULL, NULL, enc->mtl_device, NULL, &enc->tex_cache);
-    }
+    if (convert_ready())
+        CVMetalTextureCacheCreate(NULL, NULL, device, NULL, &enc->tex_cache);
 
     /* Warm up with one frame so CMFormatDescription (SPS/PPS/VPS) is available before real frame 0. */
     CVPixelBufferRef warm = vt_alloc_buf(enc);

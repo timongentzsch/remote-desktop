@@ -7,6 +7,7 @@ pub mod clipboard;
 mod compositor;
 mod display_config;
 pub mod displays;
+mod elements;
 mod firewall;
 mod gnome;
 pub mod greeter;
@@ -68,14 +69,27 @@ fn tool<T>(command: &mut Command, read: impl FnOnce(&Output) -> Option<T>) -> Re
     })
 }
 
-/// The window that has the keyboard, where the desktop tells: the name of its screen, and its title and program.
-pub fn focused() -> Option<(String, String)> {
-    if hyprland::running() {
-        hyprland::focused()
-    } else if sway::running() {
-        sway::focused()
-    } else {
-        None
+pub struct Desktop;
+
+impl super::agent::Agent for Desktop {
+    const ELEMENTS: bool = true;
+
+    fn elements(screen: &Screen, window: Option<&str>) -> Result<super::agent::Elements, String> {
+        elements::elements(screen, window)
+    }
+
+    fn agent_left() {
+        elements::agent_left();
+    }
+
+    fn focused() -> Option<(String, String)> {
+        if hyprland::running() {
+            hyprland::focused()
+        } else if sway::running() {
+            sway::focused()
+        } else {
+            None
+        }
     }
 }
 

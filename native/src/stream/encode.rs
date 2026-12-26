@@ -234,7 +234,8 @@ pub fn probe() -> bool {
 fn gpu_open(setup: &mut Setup) -> *mut Raw {
     #[cfg(target_os = "macos")]
     {
-        unsafe { videotoolbox_open(setup) }
+        // It has neither, and what it opened instead would only be closed again.
+        if setup.av1 != 0 || setup.chroma444 != 0 { ptr::null_mut() } else { unsafe { videotoolbox_open(setup) } }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -283,7 +284,12 @@ pub struct Encoder {
 impl Encoder {
     /// Opens the GPU's encoder where there is one that takes this picture, and x264 otherwise.
     pub fn open(setup: Setup) -> Option<Self> {
-        gpu_can_encode().then(|| Self::open_on(true, setup)).flatten().or_else(|| Self::open_on(false, setup))
+        Self::open_on_gpu(setup).or_else(|| Self::open_on(false, setup))
+    }
+
+    /// Opens the GPU's encoder, for what x264 is not asked for: AV1 and native 4:4:4.
+    pub fn open_on_gpu(setup: Setup) -> Option<Self> {
+        gpu_can_encode().then(|| Self::open_on(true, setup)).flatten()
     }
 
     fn open_on(gpu: bool, mut setup: Setup) -> Option<Self> {
@@ -372,11 +378,7 @@ impl Encoder {
         let scaled_kbps = (kbps as i64 * opened_fps / fps as i64) as c_int;
         let buffer = buffer_ms(self.gpu, buffer);
         let buffer_kbits = (kbps as i64 * buffer as i64 / super::MILLIS_PER_SECOND as i64) as c_int;
-        let ok = unsafe { (self.ops.set_rate)(self.raw, scaled_kbps, buffer_kbits, quality as c_int) == 0 };
-        if ok {
-            unsafe { (*self.raw).fps = fps as c_int };
-        }
-        ok
+        unsafe { (self.ops.set_rate)(self.raw, scaled_kbps, buffer_kbits, quality as c_int) == 0 }
     }
 
     /// The buffer on the GPU a screen of `width` x `height` can be copied into, where this encoder takes its
@@ -798,6 +800,36 @@ mod tests {
             // No frame may take more than the fifth of a second of the cap that the encoders' buffer allows.
             let most = kbps as usize * LONGEST_BUFFER as usize / 8;
             assert!(sizes.iter().all(|&size| size <= most + most / 10), "refinement frames keep to the bitrate cap");
+        }
+    }
+
+    #[test]
+    fn a_pause_does_not_change_what_a_moving_frame_may_take() {
+        for gpu in [false, true] {
+            let Some(mut encoder) = Encoder::open_on(gpu, Setup::new(640, 360, 60, 4000, 0)) else { continue };
+            let (mut id, mut seed) = (0, 1u32);
+            let mut moving = |encoder: &mut Encoder| {
+                let mut bytes = 0;
+                for _ in 0..40 {
+                    for sample in encoder.planes().into_iter().flatten() {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *sample = 96 + (seed >> 26) as u8;
+                    }
+                    bytes += encoder.encode(id, Want::Next, None).map_or(0, |frame| frame.unit.len());
+                    id += 1;
+                }
+                bytes
+            };
+            let quality = encoder.moving_quality;
+            assert!(encoder.set_rate(4000, 60, quality, 50));
+            moving(&mut encoder);
+            let before = moving(&mut encoder);
+            for _ in 0..2 {
+                assert!(encoder.set_rate(4000, REFINE_FPS, quality, 50));
+                assert!(encoder.set_rate(4000, 60, quality, 50));
+            }
+            let after = moving(&mut encoder);
+            assert!(after * 2 > before, "{}: {before} bytes before a pause, {after} after it", encoder.name);
         }
     }
 }

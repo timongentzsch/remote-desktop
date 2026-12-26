@@ -46,12 +46,13 @@ const feedWorker = bytes => {
         if (data[2] === 1) { resetVDec(); return false; } // stacked 4:4:4 stays on main thread GL unpack
         try {
           const record = data.subarray(VIDEO_HEAD);
+          // Only a picture, or another codec, shows that the decoder works again.
+          if (vCodec !== (data[0] & 0x0F)) vErrors = 0;
           vCodec = data[0] & 0x0F;
           vChroma = data[2];
           const d = ensureVDec();
           if (d.state === 'configured') d.reset();
           vSubmitted.length = 0;
-          vErrors = 0;
           d.configure({
             codec: vCodec === HEVC ? hevcCodec(record) : vCodec === AV1 ? av1Codec(record) : 'avc1.' + [...record.subarray(1, 4)].map(b => b.toString(16).padStart(2, '0')).join(''),
             description: record,
@@ -65,7 +66,7 @@ const feedWorker = bytes => {
       } else {
         if (!vActive || !vdec || vdec.state !== 'configured') return false;
         const now = performance.now();
-        if (vSubmitted.length >= DECODE_BACKLOG || (vSubmitted.length && now - vSubmitted[0].t > DECODE_LIMIT)) {
+        if (vSubmitted.length >= DECODE_BACKLOG && now - vSubmitted[0].t > DECODE_LIMIT) {
           resetVDec(true);
           return true;
         }

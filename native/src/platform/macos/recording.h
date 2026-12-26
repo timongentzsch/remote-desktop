@@ -7,6 +7,8 @@
 @property(nonatomic, strong) SCStream *stream;
 @property(nonatomic, strong) NSCondition *arrived;
 @property(nonatomic) BOOL stopped;
+/* Whether an agent gets the pictures: they leave out the captions it shows (caption.m). */
+@property(nonatomic) BOOL agent;
 @end
 
 /* Starts `recording` of display `display`, or of the first where it is 0, with the screen's output and, if

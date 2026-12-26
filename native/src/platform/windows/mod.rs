@@ -25,11 +25,22 @@ use crate::screen::Screen;
 pub mod audio;
 pub mod capture;
 pub mod clipboard;
+mod elements;
 pub mod fd;
 pub mod input;
 pub mod install;
 mod picture;
 pub mod virtual_screen;
+
+pub struct Desktop;
+
+impl super::agent::Agent for Desktop {
+    const ELEMENTS: bool = true;
+
+    fn elements(screen: &Screen, window: Option<&str>) -> Result<super::agent::Elements, String> {
+        elements::elements(screen, window)
+    }
+}
 
 /// Where the password and the certificate are kept: the user's local application data, which only the user
 /// (and the system's administrators) can read.

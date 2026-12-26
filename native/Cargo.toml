@@ -24,6 +24,7 @@ libc = "0.2"
 
 # and on Linux alone (see src/platform/linux).
 [target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.26", default-features = false, features = ["socket"] } # the addresses that rustbus takes
 pulseaudio = "0.3"
 rustbus = "0.19"
 wayland-client = "0.31"
@@ -63,6 +64,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Variant",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_Accessibility",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

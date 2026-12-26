@@ -25,21 +25,24 @@ const VAAPI: [&str; 3] = ["src/stream/vaapi.c", "src/stream/vaapi_h264.c", "src/
 /// libva's headers, of which va/va_version.h is made from its template, with the version libva's build gives it.
 const LIBVA: &str = "libva";
 const PIPEWIRE: &str = "src/platform/linux/capture/pipewire_stream.c";
-/// macOS's screen capture, sound, clipboard and virtual display, and the frameworks they use.
-const OBJECTIVE_C: [&str; 5] = [
+/// macOS's captions, screen capture, controls on the screen, sound, clipboard and virtual display, and the frameworks they use.
+const OBJECTIVE_C: [&str; 7] = [
+    "src/platform/macos/caption.m",
     "src/platform/macos/capture.m",
+    "src/platform/macos/elements.m",
     "src/platform/macos/sound.m",
     "src/platform/macos/pasteboard.m",
     "src/platform/macos/virtual_screen.m",
     "src/stream/videotoolbox.m",
 ];
-const FRAMEWORKS: [&str; 8] = [
+const FRAMEWORKS: [&str; 9] = [
     "ScreenCaptureKit",
     "CoreMedia",
     "CoreVideo",
     "Foundation",
     "ApplicationServices",
     "AppKit",
+    "QuartzCore",
     "VideoToolbox",
     "Metal",
 ];

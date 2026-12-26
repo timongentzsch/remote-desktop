@@ -47,6 +47,13 @@
 }
 @end
 
+/* The least time between two frames. A tenth less than their distance: one that comes a little early would be left
+   out otherwise, which gives 57 frames a second for 60. */
+static CMTime frame_limit(int fps)
+{
+    return CMTimeMake(9, fps * 10);
+}
+
 /* Waits for a block that takes a completion handler of one NSError, and returns that error. */
 static NSError *wait_for(void (^call)(void (^)(NSError *)))
 {
@@ -71,10 +78,13 @@ BOOL record(Recording *recording, uint32_t display, SCStreamConfiguration *confi
 {
     __block SCShareableContent *content = nil;
     NSError *failed = wait_for(^(void (^done)(NSError *)) {
-        [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *found, NSError *problem) {
-            content = found;
-            done(problem);
-        }];
+        /* Only the displays are needed: listing every window as well takes twice as long. */
+        [SCShareableContent getShareableContentExcludingDesktopWindows:YES
+                                                   onScreenWindowsOnly:YES
+                                                     completionHandler:^(SCShareableContent *found, NSError *problem) {
+                                                         content = found;
+                                                         done(problem);
+                                                     }];
     });
     if (failed)
         return failure(failed.localizedDescription, error, error_size);
@@ -86,6 +96,9 @@ BOOL record(Recording *recording, uint32_t display, SCStreamConfiguration *confi
         return failure(display ? @"the display is gone" : @"there is no display", error, error_size);
     recording.arrived = [[NSCondition alloc] init];
     SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:shown excludingWindows:@[]];
+    for (SCRunningApplication *application in recording.agent ? content.applications : @[])
+        if (application.processID == getpid())
+            filter = [[SCContentFilter alloc] initWithDisplay:shown excludingApplications:@[ application ] exceptingWindows:@[]];
     recording.stream = [[SCStream alloc] initWithFilter:filter configuration:configuration delegate:recording];
     dispatch_queue_t queue = dispatch_queue_create(NULL, DISPATCH_QUEUE_SERIAL);
     if (@available(macOS 13.0, *))
@@ -106,16 +119,18 @@ void stop_recording(Recording *recording)
 
 /* Starts capturing `display` at `width` x `height` pixels, at most `fps` frames a second, with the pointer if
    `cursor`. */
-void *capture_start(uint32_t display, size_t width, size_t height, int fps, int cursor, char *error, int error_size)
+void *capture_start(uint32_t display, size_t width, size_t height, int fps, int cursor, int agent, char *error,
+                    int error_size)
 {
     SCStreamConfiguration *configuration = [[SCStreamConfiguration alloc] init];
     configuration.width = width;
     configuration.height = height;
     configuration.pixelFormat = kCVPixelFormatType_32BGRA;
-    configuration.minimumFrameInterval = CMTimeMake(1, fps > 0 ? fps * 2 : 120);
+    configuration.minimumFrameInterval = frame_limit(fps > 0 ? fps : 60);
     configuration.queueDepth = 3;
     configuration.showsCursor = cursor;
     Capture *capture = [[Capture alloc] init];
+    capture.agent = agent;
     capture.config = configuration;
     return record(capture, display, configuration, NO, error, error_size) ? (__bridge_retained void *)capture : NULL;
 }
@@ -237,7 +252,7 @@ void capture_update_fps(void *handle, int fps)
     Capture *capture = (__bridge Capture *)handle;
     if (!capture.stream || !capture.config || fps <= 0)
         return;
-    capture.config.minimumFrameInterval = CMTimeMake(1, fps * 2);
+    capture.config.minimumFrameInterval = frame_limit(fps);
     capture.config.queueDepth = 3;
     [capture.stream updateConfiguration:capture.config completionHandler:^(NSError *err) { (void)err; }];
 }

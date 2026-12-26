@@ -666,6 +666,7 @@ dependencies = [
  "cc",
  "jpeg-encoder",
  "libc",
+ "nix",
  "pic-scale",
  "pulseaudio",
  "quinn-proto",

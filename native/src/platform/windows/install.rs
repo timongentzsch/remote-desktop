@@ -2,6 +2,7 @@
 //! a firewall rule that lets others reach it, which Windows asks an administrator to allow (see ../../install.rs
 //! for the rest). Nothing of it needs an administrator but the rule.
 
+use base64::prelude::{BASE64_STANDARD, Engine};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -139,21 +140,30 @@ fn end_running(program: &Path) {
 /// Lets the tailnet reach the program, over TCP and UDP alike: the one rule for it, made anew.
 fn open_firewall() {
     let tailnet = format!("{}/{},{}/{}", TAILNET_V4.0, TAILNET_V4.1, TAILNET_V6.0, TAILNET_V6.1);
+    let program = quoted(&format!("program={}", binary().display()));
     let rule = format!(
-        "netsh advfirewall firewall delete rule name={NAME} & netsh advfirewall firewall add rule name={NAME} \
-         dir=in action=allow enable=yes profile=any program=\"{}\" remoteip={tailnet}",
-        binary().display()
+        "netsh advfirewall firewall delete rule name={NAME}; netsh advfirewall firewall add rule name={NAME} \
+         dir=in action=allow enable=yes profile=any {program} 'remoteip={tailnet}'"
     );
     if !as_administrator(&rule) {
         println!("The firewall was left as it is: until it lets {NAME} in, only this computer can reach it.");
     }
 }
 
-/// Runs `commands` in cmd as an administrator, which Windows asks the user to allow. False if they did not.
+/// `text` as PowerShell takes it literally, whatever a user is called. Typographic quotes end a string there too.
+fn quoted(text: &str) -> String {
+    let doubled = |c: char| std::iter::repeat_n(c, if "'\u{2018}\u{2019}\u{201a}\u{201b}".contains(c) { 2 } else { 1 });
+    format!("'{}'", text.chars().flat_map(doubled).collect::<String>())
+}
+
+/// Runs `commands` in PowerShell as an administrator, which Windows asks the user to allow. False if they did not,
+/// or if the last command failed. They travel encoded: an elevated program gets no environment from this one.
 fn as_administrator(commands: &str) -> bool {
-    let quoted = commands.replace('\'', "''");
+    let commands = format!("{commands}; exit $LASTEXITCODE");
+    let encoded = BASE64_STANDARD.encode(commands.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
     let elevated = format!(
-        "$p = Start-Process cmd -ArgumentList '/c {quoted}' -Verb RunAs -Wait -WindowStyle Hidden -PassThru; exit $p.ExitCode"
+        "$p = Start-Process powershell -ArgumentList '-NoProfile -NonInteractive -EncodedCommand {encoded}' \
+         -Verb RunAs -Wait -WindowStyle Hidden -PassThru; exit $p.ExitCode"
     );
     run_quietly("powershell", &["-NoProfile", "-NonInteractive", "-Command", &elevated])
 }
@@ -174,6 +184,22 @@ mod tests {
             let other = program.with_file_name("other-host.exe");
             assert!(check_tcp_port(port, || listens_on(&other, port)).is_err());
         }
+    }
+
+    #[test]
+    fn a_users_name_is_no_command() {
+        assert_eq!(quoted(r"C:\Users\a & b$(c)"), r"'C:\Users\a & b$(c)'");
+        assert_eq!(quoted("O'Neil\u{2019}s"), "'O''Neil\u{2019}\u{2019}s'");
+        let said = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!("[Console]::Out.Write({})", quoted("a'b & $x;")),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(said.stdout, b"a'b & $x;");
     }
 
     #[test]

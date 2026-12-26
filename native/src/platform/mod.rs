@@ -9,6 +9,7 @@ fn poll_millis(limit: std::time::Duration) -> i32 {
     limit.as_nanos().div_ceil(NANOS_PER_MS).min(i32::MAX as u128) as i32
 }
 
+pub mod agent;
 pub mod clip;
 pub mod tcp;
 #[cfg(unix)]
@@ -112,14 +113,6 @@ pub use os::input::Input;
 // hands to the encoder (audio.rs), and the clipboard both ways (`clipboard::{Inbox, run}`, clip.rs).
 pub use os::audio::run as record_sound;
 pub use os::clipboard;
-
-// The window that has the keyboard: the name of its screen, and its title and program.
-#[cfg(target_os = "linux")]
-pub use os::focused;
-#[cfg(not(target_os = "linux"))]
-pub fn focused() -> Option<(String, String)> {
-    None
-}
 
 #[cfg(target_os = "linux")]
 pub use os::greeter::run as login_screen;

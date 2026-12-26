@@ -129,6 +129,7 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
     // The client is told which screens there are and which it is shown, and its pointer is placed on that one.
     let selected = settings.screen.clone();
     let outbox = Arc::new(Outbox::default());
+    host.audience.lock().unwrap().push(Arc::downgrade(&outbox));
     #[cfg(windows)]
     if let Some(screen) = &made {
         tell_scale(&outbox, screen);
