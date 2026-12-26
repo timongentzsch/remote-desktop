@@ -71,8 +71,12 @@ fn port() -> u16 {
     std::fs::read_to_string(port_path()).ok().and_then(|port| port.trim().parse().ok()).unwrap_or(PORT)
 }
 
-/// Where the host listens unless told otherwise: on every interface.
+/// Where the host listens unless told otherwise: on every interface. Not where anybody who reaches it would get in.
 fn listen_everywhere() -> String {
+    let open = std::fs::read(platform::password_path()).is_ok_and(|password| password.trim_ascii().is_empty());
+    if open && certificate::tailscale_name().is_none() {
+        fail("there is neither a password nor Tailscale's certificate; run `remote-desktop install`");
+    }
     format!("0.0.0.0:{}", port())
 }
 

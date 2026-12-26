@@ -6,6 +6,7 @@
 use std::fs::File;
 use std::os::windows::io::IntoRawHandle;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use windows::Win32::Foundation::{HANDLE, HGLOBAL};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput};
@@ -25,11 +26,28 @@ use crate::screen::Screen;
 pub mod audio;
 pub mod capture;
 pub mod clipboard;
+mod elements;
 pub mod fd;
 pub mod input;
 pub mod install;
 mod picture;
 pub mod virtual_screen;
+
+pub struct Desktop;
+
+impl super::agent::Agent for Desktop {
+    fn focused() -> Option<(String, String)> {
+        elements::in_pixels(elements::focused)
+    }
+
+    fn last_input() -> Option<Duration> {
+        elements::last_input()
+    }
+
+    fn elements(screen: &Screen, window: Option<&str>) -> Result<super::agent::Elements, String> {
+        elements::in_pixels(|| elements::elements(screen, window))
+    }
+}
 
 /// Where the password and the certificate are kept: the user's local application data, which only the user
 /// (and the system's administrators) can read.

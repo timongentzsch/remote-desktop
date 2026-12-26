@@ -659,13 +659,14 @@ dependencies = [
 
 [[package]]
 name = "remote-desktop"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "base64",
  "bytes",
  "cc",
  "jpeg-encoder",
  "libc",
+ "nix",
  "pic-scale",
  "pulseaudio",
  "quinn-proto",

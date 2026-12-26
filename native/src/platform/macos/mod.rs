@@ -1,6 +1,6 @@
 //! macOS: the picture and the sound through ScreenCaptureKit (capture.rs, audio.rs), keys and the pointer as
 //! CGEvents (input.rs), the clipboard (clipboard.rs), a virtual display for a client's size
-//! (virtual_screen.rs), and a LaunchAgent (install.rs).
+//! (virtual_screen.rs), what an agent gets besides (agent.rs), and a LaunchAgent (install.rs).
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::PathBuf;
@@ -22,14 +22,17 @@ fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
 }
 
+mod agent;
 pub mod audio;
 pub mod capture;
 pub mod clipboard;
 pub mod input;
 pub mod install;
 pub mod virtual_screen;
+pub use agent::Desktop;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Rect {
     x: f64,
     y: f64,

@@ -68,9 +68,10 @@ fn fetch_tailscale_certificate(name: &str) -> Result<(), String> {
 fn keep_owner() {
     #[cfg(unix)]
     if let Ok(owner) = data_directory().metadata() {
-        use std::os::unix::fs::{MetadataExt, chown};
+        use std::os::unix::fs::{MetadataExt, lchown};
         for file in [path(), key_path()] {
-            let _ = chown(file, Some(owner.uid()), Some(owner.gid()));
+            // Never what a link leads to: the folder is the user's, and root's files are not to be had this way.
+            let _ = lchown(file, Some(owner.uid()), Some(owner.gid()));
         }
     }
 }

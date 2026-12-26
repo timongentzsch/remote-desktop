@@ -100,6 +100,8 @@ disconnects. If hiding fails, the host draws the pointer in the video.
 
 ## Coding agents (MCP)
 
+<img src="docs/agent.jpg" alt="An agent's MCP calls beside the desktop they fill in, with the agent's caption" width="100%">
+
 Open the host in Chrome **on the device running the agent**. Both devices must belong to the same
 Tailscale user. MCP is unavailable on the login screen, on tagged clients and with password-only access.
 
@@ -111,14 +113,18 @@ Tailscale user. MCP is unavailable on the login screen, on tagged clients and wi
 
 Start with `screenshot`. Request a `region` for fine detail or pass a frame token as `after` to skip
 duplicate images. Control adds mouse and keyboard input, which returns the settled screen. `sequence`
-groups up to eight actions with one final observation. The optional [watch tool](docs/local-computer-use.md#live-video) uses local video
-analysis to wait for large changes. See the [agent skill](.agents/skills/remote-desktop/SKILL.md).
+groups up to eight actions with one final observation. `elements` lists controls by name. With control
+access, `use_element` presses them or fills them in without the pointer, also in windows behind others.
+Agents can add a `caption` that tells the person watching what they are doing. The optional
+[watch tool](docs/local-computer-use.md#live-video) uses local video analysis to wait for large changes.
+See [Computer use through MCP](docs/local-computer-use.md) for each system's limits and the
+[agent skill](.agents/skills/remote-desktop/SKILL.md).
 
 **Any app on the enabled device can use this access.** Clients and model providers may retain screen content.
 Keyboard input affects the focused application anywhere on the desktop. Click **Stop MCP** or press
 **Esc** in the granting tab to revoke access. Input from another connected browser stops a control
-grant. Physical input at the host does not. Closing the tab stops access once the host detects the
-disconnect. The saved command contains no password.
+grant. Physical input at the host only pauses it, on macOS and Windows. Closing the tab stops access
+once the host detects the disconnect. The saved command contains no password.
 
 ## Picture and responsiveness
 
@@ -166,7 +172,8 @@ is `%LOCALAPPDATA%\Programs\remote-desktop\remote-desktop.exe`.
 
 The installer requests a Tailscale HTTPS certificate and the host handles renewal. The host checks
 incoming addresses. Older installations using their own certificates may still accept clients
-outside the tailnet. Run `remote-desktop install` to migrate them. For manual testing,
+outside the tailnet. Run `remote-desktop install` to migrate them; without a
+password they no longer start. For manual testing,
 `remote-desktop serve ADDRESS` uses the existing settings and certificate.
 
 ## Security

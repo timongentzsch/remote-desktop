@@ -28,10 +28,16 @@ fn certificate_name(status: &Value) -> Result<String, String> {
     Ok(name.to_string())
 }
 
-/// The owner's untagged device. Both Tailscale addresses identify the same node.
-pub fn owner_device(peer: IpAddr) -> Option<String> {
-    let me = tailscale(&["status", "--json"]).ok().and_then(|status| status["Self"]["UserID"].as_u64());
+/// The owner's untagged device. Both Tailscale addresses identify the same node. A peer that is this machine
+/// itself (`here`) has its user, which saves a local agent's every call one of the two questions. They are not
+/// asked at once: the macOS command then often stalls for a quarter of a second.
+pub fn owner_device(peer: IpAddr, here: bool) -> Option<String> {
     let them = tailscale(&["whois", "--json", &peer.to_canonical().to_string()]).ok()?;
+    let me = if here {
+        them["UserProfile"]["ID"].as_u64()
+    } else {
+        tailscale(&["status", "--json"]).ok().and_then(|status| status["Self"]["UserID"].as_u64())
+    };
     same_user(me, &them).then(|| {
         them["Node"]["StableID"]
             .as_str()

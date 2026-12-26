@@ -4,12 +4,13 @@ use std::fs;
 use std::io::{self, ErrorKind, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rustls::ServerConfig;
 
+use crate::outbox::Outbox;
 use crate::platform::{self, Input};
 use crate::screen::Layout;
 use crate::tls::Connection;
@@ -98,6 +99,8 @@ pub const TAILNET_V6: (Ipv6Addr, u32) = (Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0
 pub struct Host {
     pub input: Input,
     pub agent: Mutex<Option<Arc<session::mcp::Access>>>,
+    /// The clients that are told what an agent says it is doing, where the host cannot show it itself.
+    pub audience: Mutex<Vec<Weak<Outbox>>>,
     /// Current screen layout shared by all viewers for absolute pointer input.
     pub screens: Arc<Layout>,
     /// Empty when the owner chose to allow access without a password.
@@ -130,6 +133,7 @@ impl Host {
         Arc::new(Self {
             input,
             agent: Mutex::default(),
+            audience: Mutex::default(),
             screens: Arc::default(),
             password,
             tailnet_only,
@@ -381,8 +385,11 @@ fn serve_page(host: &Host, path: &str, device: Option<String>) -> Vec<u8> {
 fn answer(socket: TcpStream, host: &Arc<Host>) -> io::Result<()> {
     let peer = socket.peer_addr().ok().map(|peer| peer.ip().to_canonical());
     let from_here = peer.is_some_and(|peer| peer.is_loopback());
+    let same_machine = socket.local_addr().is_ok_and(|local| Some(local.ip().to_canonical()) == peer);
     // On a host that answers the tailnet only, its owner's own devices need no password (see session::run).
-    let owner = || peer.filter(|ip| host.tailnet_only && !ip.is_loopback()).and_then(tailnet::owner_device);
+    let owner = || {
+        peer.filter(|ip| host.tailnet_only && !ip.is_loopback()).and_then(|ip| tailnet::owner_device(ip, same_machine))
+    };
     let configuration = host.tls.lock().unwrap().clone();
     let connection = Arc::new(Connection::accept(&configuration, socket, LOGIN_PATIENCE)?);
     // Keep the TLS socket between agent calls, never the authorization.

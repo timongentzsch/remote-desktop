@@ -15,6 +15,12 @@ const CHANGE_WAIT: Duration = Duration::from_secs(3);
 const REACTION: Duration = Duration::from_millis(300);
 const STILL: Duration = Duration::from_millis(150);
 const MOST_SETTLING: Duration = Duration::from_secs(2);
+/// A part of the screen that still changes after this long is a spinner, a clock or a video rather than a window
+/// that opens, and is not waited for. Parts are squares of `PART` pixels.
+const RESTLESS: Duration = Duration::from_millis(600);
+const PART: usize = 64;
+/// Fewer parts than this that change at once are a caret, a spinner or a clock, and are not waited for either.
+const FEW: usize = 5;
 const QUALITY: u8 = 90;
 const WAIT: Duration = Duration::from_secs(8);
 
@@ -62,7 +68,32 @@ struct Latest {
     red_first: bool,
     token: String,
     first: Instant,
+    /// The last change of a part that is not restless,
     since: Instant,
+    /// and since when each part keeps changing, with its latest change.
+    parts: Vec<Option<(Instant, Instant)>>,
+}
+
+impl Latest {
+    /// Notes which parts `rows` changes, and whether any of them is not restless.
+    fn note<'a>(&mut self, rows: impl Iterator<Item = &'a [u8]>, now: Instant) -> bool {
+        let across = self.size.0.div_ceil(PART);
+        let mut news = 0;
+        for (y, (row, old)) in rows.zip(self.pixels.chunks_exact(self.size.0 * 4)).enumerate() {
+            for (x, (new, old)) in row.chunks(PART * 4).zip(old.chunks(PART * 4)).enumerate() {
+                if new != old {
+                    let part = &mut self.parts[y / PART * across + x];
+                    let counted = part.is_some_and(|(_, last)| last == now);
+                    // One that rested in between and changes again is news.
+                    let began =
+                        part.filter(|(_, last)| now.duration_since(*last) < REACTION).map_or(now, |(began, _)| began);
+                    *part = Some((began, now));
+                    news += usize::from(!counted && now.duration_since(began) < RESTLESS);
+                }
+            }
+        }
+        news >= FEW.min(self.parts.len())
+    }
 }
 
 impl Request {
@@ -118,15 +149,26 @@ impl Request {
             return Ok(());
         }
         let now = Instant::now();
-        *latest = Some(Latest {
-            pixels: rows.collect::<Vec<_>>().concat(),
-            size: (right - left, bottom - top),
-            red_first,
-            token,
-            first: latest.as_ref().map_or(now, |latest| latest.first),
-            since: now,
-        });
+        let size = (right - left, bottom - top);
+        let (mut first, mut since) = (now, now);
+        let mut parts = vec![None; size.0.div_ceil(PART) * size.1.div_ceil(PART)];
+        if let Some(mut before) = latest.take() {
+            first = before.first;
+            if before.size == size {
+                if !before.note(rows.clone(), now) {
+                    since = before.since;
+                }
+                parts = before.parts;
+            }
+        }
+        *latest =
+            Some(Latest { pixels: rows.collect::<Vec<_>>().concat(), size, red_first, token, first, since, parts });
         Ok(())
+    }
+
+    /// What the frame is known by, without the work of making a picture of it.
+    pub fn token(&self) -> Option<String> {
+        self.latest.lock().unwrap().as_ref().map(|latest| latest.token.clone())
     }
 
     /// The frame, once there is none to wait for.
@@ -184,6 +226,55 @@ mod tests {
         assert!(!acted.remaining().is_zero());
         acted.started -= MOST_SETTLING;
         assert!(acted.remaining().is_zero(), "a video never settles");
+    }
+
+    #[test]
+    fn a_spinner_does_not_keep_the_screen_from_settling() {
+        let (width, height) = (PART * 2, PART * FEW);
+        let save = |shot: &Request, left: u8, right: u8| {
+            let row = [[left; PART * 4], [right; PART * 4]].concat();
+            shot.save(&row.repeat(height), width * 4, width, height, false).unwrap();
+        };
+        let mut shot = Request::new(When::Settled);
+        save(&shot, 0, 0);
+        save(&shot, 1, 0);
+        shot.started -= REACTION;
+        assert!(!shot.remaining().is_zero(), "a new change is waited for");
+        {
+            let mut latest = shot.latest.lock().unwrap();
+            let latest = latest.as_mut().unwrap();
+            latest.parts.iter_mut().step_by(2).flatten().for_each(|(began, _)| *began -= RESTLESS);
+            latest.since -= STILL;
+        }
+        save(&shot, 2, 0);
+        assert!(shot.remaining().is_zero(), "the left part is restless");
+        save(&shot, 3, 1);
+        assert!(!shot.remaining().is_zero(), "the right part is news");
+        {
+            let mut latest = shot.latest.lock().unwrap();
+            let latest = latest.as_mut().unwrap();
+            latest.parts.iter_mut().step_by(2).flatten().for_each(|(_, last)| *last -= REACTION);
+            latest.since -= STILL;
+        }
+        save(&shot, 4, 1);
+        assert!(!shot.remaining().is_zero(), "the left part rested before it changed again");
+    }
+
+    #[test]
+    fn a_blinking_caret_is_not_waited_for() {
+        let (width, height) = (PART * FEW, PART);
+        let mut pixels = vec![0; width * height * 4];
+        let mut shot = Request::new(When::Settled);
+        shot.save(&pixels, width * 4, width, height, false).unwrap();
+        shot.started -= REACTION;
+        shot.latest.lock().unwrap().as_mut().unwrap().since -= STILL;
+        pixels[..8].fill(255);
+        shot.save(&pixels, width * 4, width, height, false).unwrap();
+        assert!(shot.remaining().is_zero());
+        assert_eq!(shot.latest.lock().unwrap().as_ref().unwrap().pixels[0], 255, "but it is in the picture");
+        pixels.fill(255);
+        shot.save(&pixels, width * 4, width, height, false).unwrap();
+        assert!(!shot.remaining().is_zero(), "a window that opens is");
     }
 
     #[test]

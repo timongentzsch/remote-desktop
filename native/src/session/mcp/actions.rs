@@ -1,5 +1,5 @@
 //! One bounded input plan. Parsing finishes before any key or button goes down.
-use super::{Access, Host};
+use super::{Access, Host, caption};
 use crate::{
     platform::Input,
     screen::{self, POINTER_RANGE},
@@ -10,7 +10,8 @@ use std::time::Duration;
 
 pub(super) const MAX_SCROLL: i64 = 4000;
 pub(super) const MAX_ACTIONS: usize = 8;
-pub(super) const MAX_WAIT_MS: u64 = 1000;
+pub(super) const MAX_WAIT_MS: u64 = 10_000;
+pub(super) const MAX_REPEAT: u64 = 100;
 /// Characters of a call, typed in pieces of `typing::MOST`.
 pub(super) const MAX_TEXT: usize = 4000;
 pub(super) const MAX_VIA: usize = 64;
@@ -19,11 +20,13 @@ const STEP: Duration = Duration::from_millis(12);
 const ENTER: u16 = 28;
 const TAB: u16 = 15;
 const MAX_CHORD: usize = 5;
+const NO_ELEMENT: &str = "There is no such element. List them again.";
 
 type Point = (i32, i32);
 pub(super) struct Action {
     held: Vec<u16>,
     kind: Step,
+    caption: Option<String>,
 }
 
 enum Step {
@@ -32,7 +35,25 @@ enum Step {
     Drag(Point, Vec<Point>),
     Scroll(Point, i32, i32),
     Type(String),
+    Press(Vec<u16>, Duration, u64),
     Pause(Duration),
+    Use(usize, Option<String>),
+}
+
+impl Action {
+    /// Whether this takes the pointer or the keyboard, which a person at the host may be using.
+    pub(super) fn takes_hands(&self) -> bool {
+        !matches!(self.kind, Step::Pause(_) | Step::Use(..))
+    }
+
+    /// How long this waits or holds keys, at least.
+    fn lasts(&self) -> Duration {
+        match self.kind {
+            Step::Pause(duration) => duration,
+            Step::Press(_, duration, times) => duration * times as u32,
+            _ => Duration::ZERO,
+        }
+    }
 }
 
 // Scope every chord and button press to a single action, even on revocation.
@@ -56,8 +77,16 @@ impl Drop for Held<'_> {
 }
 
 impl Access {
+    /// Whether every control that `actions` use was told of, before the first of them is done.
+    pub(super) fn knows(&self, actions: &[Action]) -> Result<(), String> {
+        let listed = self.listed.lock().unwrap();
+        let unknown = |action: &Action| matches!(action.kind, Step::Use(id, _) if listed.place(id).is_none());
+        if actions.iter().any(unknown) { Err(NO_ELEMENT.into()) } else { Ok(()) }
+    }
+
     pub(super) fn send(&self, host: &Host, action: &Action) -> Result<(), String> {
         let screens = self.check(host)?;
+        self.say(host, action.caption.as_deref())?;
         let input = &host.input;
         if let Some(problem) = input.problems().first() {
             return Err(problem.to_string());
@@ -83,6 +112,7 @@ impl Access {
         match action.kind {
             Step::Type(ref value) => {
                 for piece in value.split_inclusive(['\n', '\t']) {
+                    self.ensure_active(host)?;
                     let text = piece.trim_end_matches(['\n', '\t']);
                     for part in text.chars().collect::<Vec<_>>().chunks(typing::MOST) {
                         input.text(&part.iter().collect::<String>());
@@ -124,7 +154,21 @@ impl Access {
                     last = end;
                 }
             }
+            Step::Press(ref keys, duration, times) => {
+                for time in 0..times {
+                    if time > 0 {
+                        pause(STEP)?;
+                    }
+                    let _keys = Held::new(input, keys);
+                    pause(duration)?;
+                }
+            }
             Step::Pause(duration) => pause(duration)?,
+            Step::Use(id, ref text) => {
+                let listed = self.listed.lock().unwrap();
+                let (index, controls) = listed.place(id).zip(listed.controls.as_ref()).ok_or(NO_ELEMENT)?;
+                controls.act(index, text.as_deref(), &self.screen)?;
+            }
         }
         Ok(())
     }
@@ -132,6 +176,7 @@ impl Access {
 
 fn parse_action(name: Option<&str>, args: &Value, (width, height): (usize, usize)) -> Result<Action, String> {
     let mut fields = args.as_object().ok_or("Expected an object.")?.clone();
+    let caption = caption(&mut fields)?;
     let tag = name.is_none().then(|| fields.remove("type")).flatten();
     let name = name.or_else(|| tag.as_ref()?.as_str()).ok_or("Missing action type.")?;
     let mut held = Vec::new();
@@ -151,16 +196,22 @@ fn parse_action(name: Option<&str>, args: &Value, (width, height): (usize, usize
     };
     let kind = match name {
         "type_text" => {
-            let Some(Value::String(text)) = fields.remove("text") else { return Err("Invalid text.".into()) };
-            let typeable = |c: char| !c.is_control() || matches!(c, '\n' | '\t');
-            if text.is_empty() || text.chars().count() > MAX_TEXT || !text.chars().all(typeable) {
+            let text = typeable(fields.remove("text"))?;
+            if text.is_empty() {
                 return Err("Invalid text.".into());
             }
             Step::Type(text)
         }
+        "use_element" => {
+            let id = fields.remove("id").and_then(|id| id.as_u64()).ok_or("Expected an id.")?;
+            Step::Use(id as usize, fields.remove("text").map(|text| typeable(Some(text))).transpose()?)
+        }
         "press" => {
-            held = shortcut(fields.remove("keys").as_ref().and_then(Value::as_str).ok_or("Expected keys.")?)?;
-            Step::Pause(fields.remove("ms").map(duration).transpose()?.unwrap_or_default())
+            let keys = shortcut(fields.remove("keys").as_ref().and_then(Value::as_str).ok_or("Expected keys.")?)?;
+            let hold = fields.remove("ms").map(duration).transpose()?.unwrap_or_default();
+            let times = fields.remove("repeat").map_or(Some(1), |n| n.as_u64());
+            let times = times.filter(|n| (1..=MAX_REPEAT).contains(n)).ok_or("Invalid repeat.")?;
+            Step::Press(keys, hold, times)
         }
         "move" => Step::Move(point("x", "y")?),
         "click" => {
@@ -207,22 +258,40 @@ fn parse_action(name: Option<&str>, args: &Value, (width, height): (usize, usize
     if !fields.is_empty() {
         return Err("Unexpected argument.".into());
     }
-    Ok(Action { held, kind })
+    Ok(Action { held, kind, caption })
 }
 
 pub(super) fn plan(name: &str, args: &Value, size: (usize, usize)) -> Result<Vec<Action>, String> {
     if name != "sequence" {
-        return Ok(vec![parse_action(Some(name), args, size)?]);
+        return short_enough(vec![parse_action(Some(name), args, size)?]);
     }
     let steps = args["actions"]
         .as_array()
         .filter(|steps| (1..=MAX_ACTIONS).contains(&steps.len()))
         .ok_or("Invalid action list.")?;
-    steps
+    let actions: Result<_, String> = steps
         .iter()
         .enumerate()
         .map(|(i, a)| parse_action(None, a, size).map_err(|e| format!("Step {} invalid. No input sent. {e}", i + 1)))
-        .collect()
+        .collect();
+    short_enough(actions?)
+}
+
+/// A client gives up on a call after a while, and must not have its last steps done after that.
+fn short_enough(actions: Vec<Action>) -> Result<Vec<Action>, String> {
+    if actions.iter().map(Action::lasts).sum::<Duration>() > Duration::from_millis(MAX_WAIT_MS) {
+        return Err("Waits and holds may take 10 seconds in all. No input sent.".into());
+    }
+    Ok(actions)
+}
+
+fn typeable(text: Option<Value>) -> Result<String, String> {
+    let Some(Value::String(text)) = text else { return Err("Invalid text.".into()) };
+    let typeable = |c: char| !c.is_control() || matches!(c, '\n' | '\t');
+    if text.chars().count() > MAX_TEXT || !text.chars().all(typeable) {
+        return Err("Invalid text.".into());
+    }
+    Ok(text)
 }
 
 fn duration(value: Value) -> Result<Duration, String> {
@@ -301,7 +370,10 @@ mod tests {
         let first = json!({"type":"move","x":0,"y":719});
         let next = json!({"type":"press","keys":"Cmd+f"});
         let group = plan("sequence", &json!({"actions":[first,next]}), frame).unwrap();
-        assert!(matches!(group.as_slice(), [Action { kind: Step::Move(_), .. }, Action { kind: Step::Pause(_), .. }]));
+        assert!(matches!(
+            group.as_slice(),
+            [Action { kind: Step::Move(_), .. }, Action { kind: Step::Press(_, _, 1), .. }]
+        ));
         for bad in [
             json!({"type":"click","x":1280,"y":0}),
             json!({"type":"click","x":12,"y":0,"keys":["Shift"]}),
@@ -309,6 +381,10 @@ mod tests {
             json!({"type":"screenshot"}),
             json!({"type":"click","x":0,"y":0,"modifiers":"Ctrl+z"}),
             json!({"type":"press","keys":"Shift","ms":0}),
+            json!({"type":"press","keys":"Down","repeat":0}),
+            json!({"type":"use_element","id":-1}),
+            json!({"type":"use_element","id":1,"text":"\u{1b}"}),
+            json!({"type":"press","keys":"Down","repeat":MAX_REPEAT + 1}),
             json!({"type":"drag","x":0,"y":0,"to_x":3,"to_y":3,"via":[{"x":1,"y":720}]}),
             json!({"type":"drag","x":0,"y":0,"to_x":3,"to_y":3,"via":vec![json!({"x":0,"y":0}); MAX_VIA+1]}),
             json!({"type":"sequence","actions":[first]}),
@@ -316,6 +392,9 @@ mod tests {
             let error = plan("sequence", &json!({"actions":[first,bad]}), frame).err().unwrap();
             assert!(error.contains("Step 2 invalid"));
         }
+        let long = |ms: u64| json!({"type":"press","keys":"Down","ms":ms,"repeat":5});
+        assert!(plan("sequence", &json!({"actions":[long(1000), long(1000)]}), frame).is_ok());
+        assert!(plan("sequence", &json!({"actions":[long(1000), long(1001)]}), frame).is_err());
         for actions in [vec![], vec![first; MAX_ACTIONS + 1]] {
             assert!(plan("sequence", &json!({"actions":actions}), frame).is_err());
         }

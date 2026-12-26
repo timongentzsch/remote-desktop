@@ -62,7 +62,9 @@ function soundPlayer() {
         }
         this.rd = (this.rd + avail) % this.cap;
         this.len -= avail;
-        // Soft exponential fade-out on underrun instead of abrupt zeroing or 16 ms re-prime stalls.
+        // Fade out where the sound ends, and collect the buffer anew: without it every packet that is a little late
+        // is heard as a gap.
+        if (avail < ol.length) this.primed = false;
         for (let i = avail; i < ol.length; i++) {
           ol[i] = this.lastL *= 0.85;
           or[i] = this.lastR *= 0.85;
@@ -130,6 +132,15 @@ function soundPlayer() {
       if (decoder.state !== 'closed') decoder.close();
     },
   };
+}
+
+// What a coding agent on the host says it is doing, for so many milliseconds, or nothing any more.
+let captioned = 0;
+function showCaption(words, lasting) {
+  clearTimeout(captioned);
+  $('caption').textContent = words ?? '';
+  $('caption').hidden = !words;
+  if (words) captioned = setTimeout(showCaption, lasting);
 }
 
 // ---- Pill and panel ----
@@ -434,13 +445,25 @@ async function download() {
   landing = { folder, chain: Promise.resolve(), file: null };
   send('fetch');
 }
+// A file of its own in `folder`: one that is there already is kept, and the new one gets a number.
+async function newFile(folder, name) {
+  const dot = name.lastIndexOf('.'), end = dot > 0 ? dot : name.length;
+  for (let n = 0; ; n++) {
+    const free = n ? `${name.slice(0, end)} (${n})${name.slice(end)}` : name;
+    try { await folder.getFileHandle(free); }
+    catch (error) {
+      if (error.name === 'NotFoundError') return folder.getFileHandle(free, { create: true });
+      if (error.name !== 'TypeMismatchError') throw error;  // a folder of that name
+    }
+  }
+}
 function fileComing(header) {
   const mine = landing;
   if (!mine || !transfer?.down) return;
   mine.chain = mine.chain.then(async () => {
     transfer.index = header.index;
     if (mine.folder) {
-      const handle = await mine.folder.getFileHandle(header.name, { create: true });
+      const handle = await newFile(mine.folder, header.name);
       const writer = await handle.createWritable();
       mine.file = { header, got: 0, write: bytes => writer.write(bytes), close: () => writer.close(), abort: () => writer.abort() };
     } else {
@@ -856,6 +879,7 @@ function connect(retrying = false) {
     cursor: pointer.reset,
     size(width, height) { sourceSize = { width, height }; place(); },
     scale(percent) { windowsScale = percent; },
+    caption: showCaption,
     // A newer version of the host than the one that runs, and whether that one installs it by itself.
     update: showNewer,
     problems(list) { problems = list; showProblems(); },
@@ -985,6 +1009,7 @@ function connect(retrying = false) {
     pointer.reset();
     // A transfer stops with the session; on the host the half-written file is removed.
     dropLanding();
+    showCaption();
     offer = [];
     if (transfer) stopTransfer(stopped('the connection ended'));
     else showTransfer();
