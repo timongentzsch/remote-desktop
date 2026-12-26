@@ -79,8 +79,8 @@ impl Drop for Held<'_> {
 impl Access {
     /// Whether every control that `actions` use was told of, before the first of them is done.
     pub(super) fn knows(&self, actions: &[Action]) -> Result<(), String> {
-        let count = self.listed.lock().unwrap().as_ref().map_or(0, |(count, _)| *count);
-        let unknown = |action: &Action| matches!(action.kind, Step::Use(index, _) if index >= count);
+        let listed = self.listed.lock().unwrap();
+        let unknown = |action: &Action| matches!(action.kind, Step::Use(id, _) if listed.place(id).is_none());
         if actions.iter().any(unknown) { Err(NO_ELEMENT.into()) } else { Ok(()) }
     }
 
@@ -164,9 +164,9 @@ impl Access {
                 }
             }
             Step::Pause(duration) => pause(duration)?,
-            Step::Use(index, ref text) => {
+            Step::Use(id, ref text) => {
                 let listed = self.listed.lock().unwrap();
-                let (_, controls) = listed.as_ref().filter(|(count, _)| index < *count).ok_or(NO_ELEMENT)?;
+                let (index, controls) = listed.place(id).zip(listed.controls.as_ref()).ok_or(NO_ELEMENT)?;
                 controls.act(index, text.as_deref(), &self.screen)?;
             }
         }

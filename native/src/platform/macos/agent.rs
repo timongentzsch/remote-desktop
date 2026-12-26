@@ -1,7 +1,7 @@
 //! What an agent gets of a Mac: the controls through Accessibility (elements.m), and its captions (caption.m).
 
-use super::screens;
-use crate::platform::agent::{Agent, Controls, Element, Elements, no_window};
+use super::{Rect, screens};
+use crate::platform::agent::{self, Agent, Controls, Element, Elements, no_window};
 use crate::screen::Screen;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::time::Duration;
@@ -17,37 +17,19 @@ unsafe extern "C" {
 
     // In elements.m.
     fn focused_window(name: *mut c_char, size: c_int, x: *mut f64, y: *mut f64) -> bool;
-    fn elements(
-        x: f64,
-        y: f64,
-        width: f64,
-        height: f64,
-        named: *const c_char,
-        tell: Found,
-        to: *mut c_void,
-        complete: *mut bool,
-    ) -> *mut c_void;
+    fn elements(screen: Rect, named: *const c_char, tell: Found, to: *mut c_void, complete: *mut bool) -> *mut c_void;
     fn forget_elements(listed: *mut c_void);
     fn let_pages_sleep();
-    fn use_element(
-        listed: *mut c_void,
-        index: usize,
-        value: *const c_char,
-        x: f64,
-        y: f64,
-        width: f64,
-        height: f64,
-    ) -> *const c_char;
+    fn use_element(listed: *mut c_void, index: usize, value: *const c_char, screen: Rect) -> c_int;
 
     // In caption.m.
-    fn caption_show(words: *const c_char, seconds: f64, x: f64, y: f64, width: f64, height: f64);
+    fn caption_show(words: *const c_char, seconds: f64, screen: Rect);
     fn caption_hide();
 }
 
 pub struct Desktop;
 
 impl Agent for Desktop {
-    const ELEMENTS: bool = true;
     const CAPTIONS: bool = true;
 
     fn focused() -> Option<(String, String)> {
@@ -89,8 +71,7 @@ impl Agent for Desktop {
         let window = window.map(CString::new).transpose().map_err(|_| "Invalid text.")?;
         let named = window.as_ref().map_or(std::ptr::null(), |window| window.as_ptr());
         let (mut all, mut complete) = (Vec::<Element>::new(), false);
-        let (x, y, width, height) = bounds(screen);
-        let listed = unsafe { elements(x, y, width, height, named, tell, (&raw mut all).cast(), &mut complete) };
+        let listed = unsafe { elements(bounds(screen), named, tell, (&raw mut all).cast(), &mut complete) };
         if listed.is_null() {
             return Err(no_window(all.into_iter().map(|program| program.label).collect()));
         }
@@ -103,8 +84,7 @@ impl Agent for Desktop {
 
     fn show_caption(words: &str, lasting: Duration, screen: &Screen) {
         let Ok(words) = CString::new(words) else { return };
-        let (x, y, width, height) = bounds(screen);
-        unsafe { caption_show(words.as_ptr(), lasting.as_secs_f64(), x, y, width, height) }
+        unsafe { caption_show(words.as_ptr(), lasting.as_secs_f64(), bounds(screen)) }
     }
 
     fn hide_caption() {
@@ -127,9 +107,15 @@ impl Controls for Listed {
     fn act(&self, index: usize, value: Option<&str>, screen: &Screen) -> Result<(), String> {
         let value = value.map(CString::new).transpose().map_err(|_| "Invalid text.")?;
         let value = value.as_ref().map_or(std::ptr::null(), |value| value.as_ptr());
-        let (x, y, width, height) = bounds(screen);
-        let problem = unsafe { use_element(self.0, index, value, x, y, width, height) };
-        if problem.is_null() { Ok(()) } else { Err(text(problem)) }
+        let problem = match unsafe { use_element(self.0, index, value, bounds(screen)) } {
+            0 => return Ok(()),
+            1 => agent::GONE,
+            2 => agent::DISABLED,
+            3 => agent::NO_TEXT,
+            4 => agent::NO_PRESS,
+            _ => agent::UNCERTAIN,
+        };
+        Err(problem.into())
     }
 }
 
@@ -137,6 +123,6 @@ fn text(from: *const c_char) -> String {
     unsafe { CStr::from_ptr(from) }.to_string_lossy().into_owned()
 }
 
-fn bounds(screen: &Screen) -> (f64, f64, f64, f64) {
-    (screen.x.into(), screen.y.into(), screen.width.into(), screen.height.into())
+fn bounds(screen: &Screen) -> Rect {
+    Rect { x: screen.x.into(), y: screen.y.into(), width: screen.width.into(), height: screen.height.into() }
 }

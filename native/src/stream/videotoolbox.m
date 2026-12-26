@@ -299,7 +299,7 @@ static BOOL convert_ready(void)
         to_420f = narrow ? [device newComputePipelineStateWithFunction:narrow error:nil] : nil;
         to_p010 = wide ? [device newComputePipelineStateWithFunction:wide error:nil] : nil;
     });
-    return device != nil;
+    return queue && to_420f && to_p010;
 }
 
 static int vt_metal_convert(struct vt_encoder *enc, CVPixelBufferRef src, CVPixelBufferRef dst, int stacked)
@@ -414,7 +414,7 @@ static int vt_encode_one(struct vt_encoder *enc, CVPixelBufferRef buf, int64_t i
 static int vt_take_gpu_picture(struct encoder *base, const struct gpu_picture *pic)
 {
     struct vt_encoder *enc = (struct vt_encoder *)base;
-    if (!pic || !pic->handle)
+    if (!pic || !pic->handle || !enc->tex_cache)
         return -1;
     if (enc->pending_gpu) {
         CVPixelBufferRelease(enc->pending_gpu);

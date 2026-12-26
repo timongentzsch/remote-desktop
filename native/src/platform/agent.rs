@@ -6,8 +6,7 @@ use crate::screen::Screen;
 use std::time::Duration;
 
 pub trait Agent {
-    /// Whether `elements` tells of anything, and whether `show_caption` shows anything: clients do otherwise.
-    const ELEMENTS: bool = false;
+    /// Whether `show_caption` shows anything: clients do otherwise.
     const CAPTIONS: bool = false;
 
     /// The window that has the keyboard: the name of its screen, and its title and program.
@@ -22,9 +21,7 @@ pub trait Agent {
 
     /// The controls in sight on `screen`: of the window that has the keyboard and what is open over it, or else of
     /// the windows, also those behind others, whose title or program has `window` in its name.
-    fn elements(_screen: &Screen, _window: Option<&str>) -> Result<Elements, String> {
-        Err("This system does not tell its controls.".into())
-    }
+    fn elements(screen: &Screen, window: Option<&str>) -> Result<Elements, String>;
 
     /// The agent is gone: what programs were asked to do for it, they need not do any longer.
     fn agent_left() {}
@@ -36,7 +33,6 @@ pub trait Agent {
 }
 
 /// The answer where no window is called that, with the programs that have one.
-#[cfg_attr(not(any(target_os = "macos", windows, target_os = "linux")), allow(dead_code))]
 pub fn no_window(mut programs: Vec<String>) -> String {
     programs.sort_unstable();
     programs.dedup();
@@ -55,13 +51,20 @@ pub struct Element {
     pub focused: bool,
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct Elements {
     pub all: Vec<Element>,
     /// Whether there was time for all of them.
     pub complete: bool,
     pub controls: Box<dyn Controls>,
 }
+
+/// Why a control could not be used.
+pub const GONE: &str = "That element is gone or has changed. List them again.";
+pub const DISABLED: &str = "That element is disabled.";
+pub const NO_TEXT: &str = "That element takes no text this way. Click it and type.";
+pub const NO_PRESS: &str = "That element cannot be pressed this way. Click it.";
+pub const UNCERTAIN: &str =
+    "The application did not answer in time, so it may have happened. Look before trying again.";
 
 /// Holds on to the controls that were told of.
 pub trait Controls: Send {

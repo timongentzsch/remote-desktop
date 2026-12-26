@@ -32,6 +32,7 @@ pub mod virtual_screen;
 pub use agent::Desktop;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Rect {
     x: f64,
     y: f64,

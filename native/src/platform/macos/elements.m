@@ -15,7 +15,7 @@ typedef void (*found)(void *to, const char *role, const char *label, const char 
 typedef struct {
     found tell;
     void *to;
-    __unsafe_unretained NSMutableArray *elements, *labels;
+    __unsafe_unretained NSMutableArray *told; /* each element, and what it was called then */
     CFAbsoluteTime end;
     bool complete;
 } Walk;
@@ -71,10 +71,17 @@ bool focused_window(char *name, int name_size, double *x, double *y)
     }
 }
 
+/* A program may answer with anything. */
+static NSArray *list_of(id element, CFStringRef name)
+{
+    id value = attribute(element, name);
+    return [value isKindOfClass:NSArray.class] ? value : nil;
+}
+
 /* The texts below `element`, for one that has no title of its own. */
 static void gather(id element, int depth, NSMutableArray<NSString *> *texts, CFAbsoluteTime end)
 {
-    for (id child in attribute(element, kAXChildrenAttribute)) {
+    for (id child in list_of(element, kAXChildrenAttribute)) {
         if (texts.count >= 3 || CFAbsoluteTimeGetCurrent() > end)
             return;
         NSString *role = text(attribute(child, kAXRoleAttribute));
@@ -130,23 +137,15 @@ static NSString *visible_text(id element)
     return text(CFBridgingRelease(said));
 }
 
-/* The controls that were told of, by their number, and what they were called then. */
-@interface Listed : NSObject
-@property(nonatomic) NSArray *elements, *labels;
-@end
-@implementation Listed
-@end
-
 static void visit(id element, CGRect clip, int depth, Walk *walk)
 {
-    static NSSet *controls, *rows, *clipping;
+    static NSSet *controls, *clipping;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         controls = [NSSet setWithArray:@[ @"AXButton", @"AXCheckBox", @"AXRadioButton", @"AXPopUpButton",
                                           @"AXMenuButton", @"AXTextField", @"AXTextArea", @"AXComboBox", @"AXLink",
                                           @"AXSlider", @"AXIncrementor", @"AXDisclosureTriangle", @"AXColorWell",
                                           @"AXMenuItem", @"AXMenuBarItem", @"AXDockItem" ]];
-        rows = [NSSet setWithArray:@[ @"AXRow" ]];
         clipping = [NSSet setWithArray:@[ @"AXWindow", @"AXSheet", @"AXScrollArea" ]];
     });
     if (depth > DEEPEST || CFAbsoluteTimeGetCurrent() > walk->end) {
@@ -157,6 +156,7 @@ static void visit(id element, CGRect clip, int depth, Walk *walk)
     NSString *role = text(values[ROLE]);
     if (!role)
         return;
+    bool row = [role isEqual:@"AXRow"], control = row || [controls containsObject:role];
     /* A value that is missing comes as an AXValue that holds the error. */
     NSNumber *(^number)(id) = ^NSNumber *(id value) { return [value isKindOfClass:NSNumber.class] ? value : nil; };
     CGRect rect, seen = clip;
@@ -167,11 +167,10 @@ static void visit(id element, CGRect clip, int depth, Walk *walk)
             return;
         if ([clipping containsObject:role])
             clip = seen;
-    } else if ([controls containsObject:role] || [rows containsObject:role]) {
+    } else if (control) {
         return;
     }
-    bool row = [rows containsObject:role];
-    if (row || [controls containsObject:role]) {
+    if (control) {
         bool secret = [values[SUBROLE] isEqual:@"AXSecureTextField"];
         NSString *label = label_of(element, role, values, walk->end);
         /* What is in a password field is nobody's business. */
@@ -182,24 +181,21 @@ static void visit(id element, CGRect clip, int depth, Walk *walk)
             value = @"selected";
         NSString *kind = secret ? @"passwordfield" : [role substringFromIndex:2].lowercaseString;
         if (!row || label) {
-            [walk->elements addObject:element];
-            [walk->labels addObject:label ?: @""];
+            [walk->told addObject:@[ element, label ?: @"" ]];
             walk->tell(walk->to, kind.UTF8String, label.UTF8String ?: "", value.UTF8String ?: "", CGRectGetMidX(seen),
                        CGRectGetMidY(seen), !number(values[ENABLED]) || number(values[ENABLED]).boolValue,
                        number(values[FOCUSED]).boolValue);
         }
     }
     /* A closed menu's items have places too, and a button's parts are no controls of their own. */
-    if ([role isEqual:@"AXMenuBarItem"] && !number(values[SELECTED]).boolValue)
-        return;
-    if ([role isEqual:@"AXMenuItem"] && !number(values[SELECTED]).boolValue)
+    if ([role hasPrefix:@"AXMenu"] && [role hasSuffix:@"Item"] && !number(values[SELECTED]).boolValue)
         return;
     if ([role isEqual:@"AXButton"] || [role isEqual:@"AXTextArea"] || [role isEqual:@"AXTextField"])
         return;
     /* A long list tells which of its rows are in sight. */
     NSArray *children = nil;
     if ([role isEqual:@"AXTable"] || [role isEqual:@"AXOutline"])
-        children = attribute(element, kAXVisibleRowsAttribute);
+        children = list_of(element, kAXVisibleRowsAttribute);
     if (!children)
         children = [values[CHILDREN] isKindOfClass:NSArray.class] ? values[CHILDREN] : nil;
     for (id child in children)
@@ -221,7 +217,7 @@ static NSMutableDictionary<NSNumber *, NSString *> *awake;
 static bool page_told(id element, int depth, CFAbsoluteTime end)
 {
     bool page = [attribute(element, kAXRoleAttribute) isEqual:@"AXWebArea"];
-    for (id child in attribute(element, kAXChildrenAttribute))
+    for (id child in list_of(element, kAXChildrenAttribute))
         if (page || (depth < DEEPEST && CFAbsoluteTimeGetCurrent() < end && page_told(child, depth + 1, end)))
             return true;
     return false;
@@ -245,7 +241,7 @@ static void wake_pages(id application, pid_t pid, id window)
         awake[@(pid)] = way;
     }
     CFAbsoluteTime end = CFAbsoluteTimeGetCurrent() + PAGE_SECONDS;
-    bool here = [attribute(application, kAXWindowsAttribute) containsObject:window];
+    bool here = [list_of(application, kAXWindowsAttribute) containsObject:window];
     while (here && CFAbsoluteTimeGetCurrent() < end && !page_told(window, 0, end))
         usleep(100000);
 }
@@ -287,7 +283,7 @@ static bool visit_named(NSString *name, CGRect screen, Walk *walk)
         NSMutableArray *windows = [NSMutableArray array];
         /* Of those in another Space only the main one is told. */
         NSMutableOrderedSet *all = [NSMutableOrderedSet orderedSet];
-        [all addObjectsFromArray:attribute(application, kAXWindowsAttribute) ?: @[]];
+        [all addObjectsFromArray:list_of(application, kAXWindowsAttribute) ?: @[]];
         id main = attribute(application, kAXMainWindowAttribute);
         if (main)
             [all addObject:main];
@@ -322,18 +318,22 @@ static bool visit_named(NSString *name, CGRect screen, Walk *walk)
    those that ask for a permission. */
 static void visit_focused(CGRect screen, Walk *walk)
 {
-    NSMutableSet *asking = [NSMutableSet set];
     id application = focused_application();
     pid_t focused = 0;
     if (application)
         AXUIElementGetPid((__bridge AXUIElementRef)application, &focused);
-    for (NSDictionary *window in window_list(kCGWindowListOptionOnScreenOnly))
-        if ([window[(id)kCGWindowLayer] intValue] == kCGModalPanelWindowLevel &&
-            [window[(id)kCGWindowOwnerPID] intValue] != focused)
-            [asking addObject:window[(id)kCGWindowOwnerPID]];
-    for (NSNumber *pid in asking)
-        for (id window in attribute(application_of(pid.intValue), kAXWindowsAttribute))
-            visit(window, screen, 0, walk);
+    for (NSDictionary *asking in window_list(kCGWindowListOptionOnScreenOnly)) {
+        pid_t pid = [asking[(id)kCGWindowOwnerPID] intValue];
+        CGRect dialog, rect;
+        if ([asking[(id)kCGWindowLayer] intValue] != kCGModalPanelWindowLevel || pid == focused ||
+            !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)asking[(id)kCGWindowBounds], &dialog))
+            continue;
+        /* Its program's other windows may be behind others. */
+        for (id window in list_of(application_of(pid), kAXWindowsAttribute))
+            if (frame(attribute(window, kAXPositionAttribute), attribute(window, kAXSizeAttribute), &rect) &&
+                CGRectContainsRect(CGRectInset(dialog, -1, -1), rect))
+                visit(window, screen, 0, walk);
+    }
     if (!application)
         return;
     id window = attribute(application, kAXFocusedWindowAttribute);
@@ -347,23 +347,19 @@ static void visit_focused(CGRect screen, Walk *walk)
         visit(bar, screen, 0, walk);
 }
 
-/* Tells of every control in sight on the screen at `x`, `y`: around the keyboard's window, or in the windows that
-   `named` names. `complete` is false where the time ran out before all were seen. Returns what `use_element` takes,
-   for `forget_elements`, or NULL if no window is called that. */
-void *elements(double x, double y, double width, double height, const char *named, found tell, void *to, bool *complete)
+/* Tells of every control in sight on `screen`: around the keyboard's window, or in the windows that `named` names.
+   `complete` is false where the time ran out before all were seen. Returns what `use_element` takes, to be released
+   by `forget_elements`, or NULL if no window is called that. */
+void *elements(CGRect screen, const char *named, found tell, void *to, bool *complete)
 {
     @autoreleasepool {
-        NSMutableArray *kept = [NSMutableArray array], *called = [NSMutableArray array];
-        Walk walk = { tell, to, kept, called, CFAbsoluteTimeGetCurrent() + WALK_SECONDS, true };
-        CGRect screen = CGRectMake(x, y, width, height);
+        NSMutableArray *told = [NSMutableArray array];
+        Walk walk = { tell, to, told, CFAbsoluteTimeGetCurrent() + WALK_SECONDS, true };
         if (!named)
             visit_focused(screen, &walk);
         else if (!visit_named(@(named), screen, &walk))
             return NULL;
         *complete = walk.complete;
-        Listed *told = [[Listed alloc] init];
-        told.elements = kept;
-        told.labels = called;
         return (__bridge_retained void *)told;
     }
 }
@@ -373,27 +369,27 @@ void forget_elements(void *listed)
     CFRelease(listed);
 }
 
-/* Presses the control that was told of as number `index`, selects it where it is a row, or replaces its text with
-   `value` if there is one: without the pointer or the keyboard. It has to be on the screen still. Returns why it
-   could not, or NULL. */
-const char *use_element(void *handle, size_t index, const char *value, double x, double y, double width, double height)
+/* Why a control could not be used, as agent.rs reads it. */
+enum { USED, GONE, DISABLED, NO_TEXT, NO_PRESS, UNCERTAIN };
+
+/* Presses the control at `index` of `listed`, selects it where it is a row, or replaces its text with `value` if there
+   is one: without the pointer or the keyboard. It has to be on the screen still. */
+int use_element(void *listed, size_t index, const char *value, CGRect screen)
 {
     @autoreleasepool {
-        Listed *listed = (__bridge Listed *)handle;
-        id element = listed.elements[index];
-        NSString *label = listed.labels[index];
-        AXUIElementRef target = (__bridge AXUIElementRef)element;
+        NSArray *told = ((__bridge NSArray *)listed)[index];
+        AXUIElementRef target = (__bridge AXUIElementRef)told[0];
         AXUIElementSetMessagingTimeout(target, ANSWER_SECONDS);
         /* Lists use their rows again for other things as they scroll. */
-        NSArray *values = values_of(element);
+        NSArray *values = values_of(told[0]);
         NSString *role = text(values[ROLE]);
-        NSString *now = role ? label_of(element, role, values, CFAbsoluteTimeGetCurrent() + ANSWER_SECONDS) : nil;
+        NSString *now = role ? label_of(told[0], role, values, CFAbsoluteTimeGetCurrent() + ANSWER_SECONDS) : nil;
         CGRect rect;
-        if (!role || ![now ?: @"" isEqual:label] || !frame(values[POSITION], values[SIZE], &rect) ||
-            !CGRectIntersectsRect(CGRectMake(x, y, width, height), rect)) /* a long text reaches far beyond it */
-            return "That element is gone or has changed. List them again.";
+        if (!role || ![now ?: @"" isEqual:told[1]] || !frame(values[POSITION], values[SIZE], &rect) ||
+            !CGRectIntersectsRect(screen, rect)) /* a long text reaches far beyond it */
+            return GONE;
         if ([values[ENABLED] isKindOfClass:NSNumber.class] && ![values[ENABLED] boolValue])
-            return "That element is disabled.";
+            return DISABLED;
         AXError error;
         if (value)
             error = AXUIElementSetAttributeValue(target, kAXValueAttribute, (__bridge CFStringRef)@(value));
@@ -403,9 +399,7 @@ const char *use_element(void *handle, size_t index, const char *value, double x,
             error = AXUIElementPerformAction(target, kAXPressAction);
         /* One that opens a dialog may only answer once that is closed. */
         if (error == kAXErrorCannotComplete)
-            return "The application did not answer in time, so it may have happened. Take a screenshot.";
-        if (error != kAXErrorSuccess)
-            return value ? "That element takes no text this way. Click it and type." : "That element cannot be pressed this way. Click it.";
-        return NULL;
+            return UNCERTAIN;
+        return error == kAXErrorSuccess ? USED : value ? NO_TEXT : NO_PRESS;
     }
 }

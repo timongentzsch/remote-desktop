@@ -11,7 +11,7 @@ use rustbus::wire::ObjectPath;
 use rustbus::wire::unmarshal::traits::Variant;
 use rustbus::{RpcConn, Unmarshal};
 
-use crate::platform::agent::{Agent, Controls, Element, Elements, no_window};
+use crate::platform::agent::{self, Agent, Controls, Element, Elements, no_window};
 use crate::screen::Screen;
 
 /// A program that hangs, or a window of thousands of elements, must not hold up the agent's answer.
@@ -81,8 +81,7 @@ impl Bus {
         let service = Object("org.a11y.Bus".into(), "/org/a11y/bus".into());
         let address: String = session.ask(&service, "org.a11y.Bus", "GetAddress", &[])?;
         if wake && !session.property::<bool>(&service, "org.a11y.Status", "IsEnabled").unwrap_or(true) {
-            session.set_enabled(true);
-            WOKEN.store(true, Ordering::Relaxed);
+            WOKEN.store(session.set_enabled(true), Ordering::Relaxed);
             std::thread::sleep(WAKING);
         }
         let mut parts = address.strip_prefix("unix:")?.split(',').filter_map(|part| part.split_once('='));
@@ -94,11 +93,11 @@ impl Bus {
         Some(Self::new(RpcConn::connect_to_path(address, Timeout::Duration(PATIENCE)).ok()?))
     }
 
-    fn set_enabled(&mut self, on: bool) {
+    fn set_enabled(&mut self, on: bool) -> bool {
         let service = Object("org.a11y.Bus".into(), "/org/a11y/bus".into());
         let value = Param::from(Container::make_variant(Param::from(on)));
         let arguments = ["org.a11y.Status".into(), "IsEnabled".into(), value];
-        self.call(&service, "org.freedesktop.DBus.Properties", "Set", &arguments);
+        self.call(&service, "org.freedesktop.DBus.Properties", "Set", &arguments).is_some()
     }
 
     fn call(&mut self, to: &Object, interface: &str, method: &str, with: &[Param]) -> Option<MarshalledMessage> {
@@ -206,7 +205,7 @@ impl Walk<'_> {
         }
         let place = if self.placed { bus.place(&object) } else { None };
         if let Some(kind) = control(role)
-            && place.is_none_or(|place| meets(place, self.screen))
+            && (!self.placed || place.is_some_and(|place| meets(place, self.screen)))
         {
             let label = bus.label(&object, self.end);
             // What is in a password field is nobody's business, and of a long text some may be scrolled away.
@@ -246,10 +245,9 @@ fn meets((x, y, width, height): (i32, i32, i32, i32), screen: &Screen) -> bool {
 const ELSEWHERE: &str = "The window may be on another screen, so its controls are not told.";
 
 /// Whether a window that does not know its place is on `screen`: with several of them, only the compositor can say
-/// it, of the one that has the keyboard.
-fn surely_on(screen: &Screen, focused: bool) -> bool {
-    super::screens().is_ok_and(|all| all.len() == 1)
-        || focused && super::Desktop::focused().is_some_and(|(name, _)| name == screen.name)
+/// it, of the one that has the keyboard, which `focus` is.
+fn surely_on(screen: &Screen, focus: &Option<(String, String)>) -> bool {
+    super::screens().is_ok_and(|all| all.len() == 1) || focus.as_ref().is_some_and(|(name, _)| *name == screen.name)
 }
 
 pub fn elements(screen: &Screen, window: Option<&str>) -> Result<Elements, String> {
@@ -258,11 +256,16 @@ pub fn elements(screen: &Screen, window: Option<&str>) -> Result<Elements, Strin
     let mut walk = Walk { screen, placed: false, all: Vec::new(), told: Vec::new(), end, complete: true };
     let wanted = window.map(str::to_lowercase);
     let (mut any, mut elsewhere, mut programs) = (false, false, Vec::new());
-    let here = surely_on(screen, window.is_none());
+    let focus = if window.is_none() { super::Desktop::focused() } else { None };
+    let here = surely_on(screen, &focus);
     let root = Object("org.a11y.atspi.Registry".into(), "/org/a11y/atspi/accessible/root".into());
     for program in bus.children(&root) {
         let called = bus.name(&program);
         for object in bus.children(&program) {
+            if Instant::now() > end {
+                walk.complete = false;
+                break;
+            }
             let is = bus.states(&object);
             let named = |name: &str, part: &str| name.to_lowercase().contains(part);
             let this = match &wanted {
@@ -289,7 +292,7 @@ pub fn elements(screen: &Screen, window: Option<&str>) -> Result<Elements, Strin
     if wanted.is_some() && !any {
         return Err(no_window(programs));
     }
-    let controls = Listed { told: walk.told, focused: window.is_none() };
+    let controls = Listed { told: walk.told, focus };
     Ok(Elements { all: walk.all, complete: walk.complete, controls: Box::new(controls) })
 }
 
@@ -310,35 +313,38 @@ struct Told {
 
 struct Listed {
     told: Vec<Told>,
-    focused: bool,
+    /// The window that had the keyboard, if they are of that one.
+    focus: Option<(String, String)>,
 }
 
 impl Controls for Listed {
     fn act(&self, index: usize, text: Option<&str>, screen: &Screen) -> Result<(), String> {
-        const GONE: &str = "That element is gone or has changed. List them again.";
         let Told { object, label, placed } = &self.told[index];
-        let mut bus = Bus::connect(false).ok_or(GONE)?;
+        let mut bus = Bus::connect(false).ok_or(agent::GONE)?;
         let is = bus.states(object);
-        if !placed && !surely_on(screen, self.focused) {
-            return Err(ELSEWHERE.into());
-        }
-        let there = !placed || bus.place(object).is_some_and(|place| meets(place, screen));
+        let there = if *placed {
+            bus.place(object).is_some_and(|place| meets(place, screen))
+        } else {
+            surely_on(screen, &self.focus) && (self.focus.is_none() || super::Desktop::focused() == self.focus)
+        };
         if !is(SHOWING) || !there || bus.label(object, Instant::now() + PATIENCE) != *label {
-            return Err(GONE.into());
+            return Err(agent::GONE.into());
         }
         if !is(SENSITIVE) {
-            return Err("That element is disabled.".into());
+            return Err(agent::DISABLED.into());
         }
-        let (done, otherwise) = match text {
-            Some(text) => (
-                bus.ask(object, "org.a11y.atspi.EditableText", "SetTextContents", &[text.into()]),
-                "That element takes no text this way. Click it and type.",
-            ),
-            None => (
-                bus.ask(object, "org.a11y.atspi.Action", "DoAction", &[0i32.into()]),
-                "That element cannot be pressed this way. Click it.",
-            ),
+        let (interface, method, argument, unable) = match text {
+            Some(text) => ("org.a11y.atspi.EditableText", "SetTextContents", text.into(), agent::NO_TEXT),
+            None => ("org.a11y.atspi.Action", "DoAction", 0i32.into(), agent::NO_PRESS),
         };
-        if done == Some(true) { Ok(()) } else { Err(otherwise.into()) }
+        let can = bus.ask::<Vec<String>>(object, ACCESSIBLE, "GetInterfaces", &[]).unwrap_or_default();
+        if !can.iter().any(|can| can == interface) {
+            return Err(unable.into());
+        }
+        match bus.ask(object, interface, method, &[argument]) {
+            Some(true) => Ok(()),
+            Some(false) => Err(unable.into()),
+            None => Err(agent::UNCERTAIN.into()),
+        }
     }
 }

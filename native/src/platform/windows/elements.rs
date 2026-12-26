@@ -1,23 +1,30 @@
 //! The controls of a window, as programs tell them to screen readers through UI Automation.
 
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage};
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible,
 };
 use windows::core::{BOOL, BSTR, PWSTR};
 
-use crate::platform::agent::{Controls, Element, Elements, no_window};
+use crate::platform::agent::{self, Controls, Element, Elements, no_window};
 use crate::screen::Screen;
 
 /// How long a program may take to answer, in milliseconds: one that hangs must not hold up the agent.
 const PATIENCE: u32 = 1500;
+/// Chromium begins to tell of its page once somebody asks. It gets this long to.
+const WAKING: Duration = Duration::from_secs(2);
 
 fn control(kind: UIA_CONTROLTYPE_ID) -> Option<&'static str> {
     #[allow(non_upper_case_globals)] // they are Windows' names
@@ -46,14 +53,22 @@ fn failed(error: windows::core::Error) -> String {
 
 fn automation() -> windows::core::Result<IUIAutomation2> {
     // COM for every thread of the host: the elements are used from others than the one that found them.
-    static COM: OnceLock<bool> = OnceLock::new();
-    COM.get_or_init(|| unsafe { CoIncrementMTAUsage() }.is_ok());
+    static COM: OnceLock<windows::core::Result<()>> = OnceLock::new();
+    COM.get_or_init(|| unsafe { CoIncrementMTAUsage() }.map(drop)).clone()?;
     unsafe {
         let automation: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
         automation.SetConnectionTimeout(PATIENCE)?;
         automation.SetTransactionTimeout(PATIENCE)?;
         Ok(automation)
     }
+}
+
+/// Runs `work` with places told in the screen's own pixels, also where Windows enlarges what is on it.
+pub fn in_pixels<T>(work: impl FnOnce() -> T) -> T {
+    let before = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let done = work();
+    unsafe { SetThreadDpiAwarenessContext(before) };
+    done
 }
 
 /// The windows that are open, whether or not others cover them.
@@ -75,6 +90,13 @@ fn title(window: HWND) -> String {
     String::from_utf16_lossy(&text[..length as usize])
 }
 
+/// Whether it is of a browser or another program that is built on Chromium.
+fn chromium(window: HWND) -> bool {
+    let mut class = [0; 64];
+    let length = unsafe { GetClassNameW(window, &mut class) };
+    String::from_utf16_lossy(&class[..length as usize]).starts_with("Chrome_WidgetWin")
+}
+
 /// The name of the window's program, without its folder and ending.
 fn program(window: HWND) -> Option<String> {
     let (mut id, mut path, mut length) = (0, [0; 1024], 1024);
@@ -87,6 +109,23 @@ fn program(window: HWND) -> Option<String> {
     }
     let path = String::from_utf16_lossy(&path[..length as usize]);
     Some(std::path::Path::new(&path).file_stem()?.to_string_lossy().into_owned())
+}
+
+/// The screen that the middle of the keyboard's window is on, and the window's title and program.
+pub fn focused() -> Option<(String, String)> {
+    let window = unsafe { GetForegroundWindow() };
+    let mut place = RECT::default();
+    unsafe { GetWindowRect(window, &mut place) }.ok()?;
+    let (x, y) = ((place.left + place.right) / 2, (place.top + place.bottom) / 2);
+    let middle = RECT { left: x, top: y, right: x + 1, bottom: y + 1 };
+    let screen = super::screens().ok()?.into_iter().find(|screen| seen(middle, screen).is_some())?;
+    Some((screen.name, format!("{} ({})", title(window), program(window).unwrap_or_default())))
+}
+
+pub fn last_input() -> Option<Duration> {
+    let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    let idle = unsafe { GetLastInputInfo(&mut last).as_bool().then(|| GetTickCount().wrapping_sub(last.dwTime)) };
+    idle.map(|idle| Duration::from_millis(idle.into()))
 }
 
 /// The part of `place` that is on `screen`, if any.
@@ -118,7 +157,17 @@ pub fn elements(screen: &Screen, window: Option<&str>) -> Result<Elements, Strin
     let (mut all, mut told, mut complete) = (Vec::new(), Vec::new(), true);
     for window in wanted.into_iter().filter(|window| !window.is_invalid()) {
         // One that does not answer in time leaves the others.
-        complete &= unsafe { tell(&automation, window, screen, &mut all, &mut told) }.is_ok();
+        let (asked, before) = (Instant::now(), all.len());
+        loop {
+            all.truncate(before);
+            told.truncate(before);
+            complete &= unsafe { tell(&automation, window, screen, &mut all, &mut told) }.is_ok();
+            let page = !chromium(window) || all[before..].iter().any(|element| element.role == "textarea");
+            if page || asked.elapsed() > WAKING {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
     Ok(Elements { all, complete, controls: Box::new(Listed(told)) })
 }
@@ -161,14 +210,15 @@ unsafe fn tell(
             let name = element.CachedName().unwrap_or_default();
             let secret = element.CachedIsPassword()?.as_bool();
             let said = |property| element.GetCachedPropertyValue(property).ok();
-            // What is in a password field is nobody's business, and of a long text some may be scrolled away.
+            // What is in a password field is nobody's business, of a long text some may be scrolled away,
+            // and a link's address is not on the screen.
             let value = if secret {
                 "hidden".into()
             } else if role == "checkbox" {
                 said(UIA_ToggleToggleStatePropertyId).and_then(|v| i32::try_from(&v).ok()).unwrap_or(0).to_string()
             } else if said(UIA_SelectionItemIsSelectedPropertyId).is_some_and(|v| bool::try_from(&v) == Ok(true)) {
                 "selected".into()
-            } else if role == "textarea" {
+            } else if matches!(role, "textarea" | "link") {
                 String::new()
             } else {
                 let value = said(UIA_ValueValuePropertyId).and_then(|v| BSTR::try_from(&v).ok()).unwrap_or_default();
@@ -198,24 +248,28 @@ impl Controls for Listed {
     fn act(&self, index: usize, text: Option<&str>, screen: &Screen) -> Result<(), String> {
         let (element, name) = &self.0[index];
         unsafe {
-            let place = element.CurrentBoundingRectangle().ok().and_then(|place| seen(place, screen));
-            if place.is_none() || element.CurrentName().unwrap_or_default() != *name {
-                return Err("That element is gone or has changed. List them again.".into());
+            let place = in_pixels(|| element.CurrentBoundingRectangle()).ok().and_then(|place| seen(place, screen));
+            let hidden = element.CurrentIsOffscreen().map_or(true, |hidden| hidden.as_bool());
+            if place.is_none() || hidden || element.CurrentName().as_ref() != Ok(name) {
+                return Err(agent::GONE.into());
             }
             if !element.CurrentIsEnabled().is_ok_and(|enabled| enabled.as_bool()) {
-                return Err("That element is disabled.".into());
+                return Err(agent::DISABLED.into());
             }
+            let why = |error: windows::core::Error, unable: &str| {
+                if error.code().0 as u32 == UIA_E_TIMEOUT { agent::UNCERTAIN } else { unable }.to_owned()
+            };
             if let Some(text) = text {
                 return element
                     .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                     .and_then(|field| field.SetValue(&BSTR::from(text)))
-                    .map_err(|_| "That element takes no text this way. Click it and type.".into());
+                    .map_err(|error| why(error, agent::NO_TEXT));
             }
             // What pressing means to it: pushing a button, ticking a box or choosing a row.
             element
                 .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
                 .and_then(|control| control.DoDefaultAction())
-                .map_err(|_| "That element cannot be pressed this way. Click it.".into())
+                .map_err(|error| why(error, agent::NO_PRESS))
         }
     }
 }

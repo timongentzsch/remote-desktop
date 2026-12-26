@@ -78,7 +78,7 @@ BOOL record(Recording *recording, uint32_t display, SCStreamConfiguration *confi
 {
     __block SCShareableContent *content = nil;
     NSError *failed = wait_for(^(void (^done)(NSError *)) {
-        /* Only the displays are needed: listing every window as well takes twice as long. */
+        /* Only the displays and programs are needed: listing every window as well takes twice as long. */
         [SCShareableContent getShareableContentExcludingDesktopWindows:YES
                                                    onScreenWindowsOnly:YES
                                                      completionHandler:^(SCShareableContent *found, NSError *problem) {

@@ -19,8 +19,9 @@ does not isolate apps. The client and model provider may retain screenshots.
 Use **Stop MCP** or press **Esc** in the granting tab to revoke access. Input from
 a connected browser viewer ends a control grant, including its video stream.
 View-only grants remain active. Physical input at the host does not revoke access.
-On macOS it does pause control: while somebody uses the keyboard or mouse, input waits up to ten
-seconds, sends nothing and returns the current screen. A sequence stops at its next step.
+On macOS and Windows it does pause control: while somebody uses the keyboard or mouse, input waits up to ten
+seconds, sends nothing and returns the current screen. A sequence stops at its next step. `use_element` and
+`wait` go on.
 
 ## Observe, act, verify
 
@@ -37,10 +38,11 @@ coordinates for all input, even after a crop. To wait for a small field to chang
 repeat the same region with its token as `after`.
 
 Every input tool returns the screen it led to. The host gives the application 300 ms
-to react and waits until the screen has been still for 150 ms, for two seconds at most.
+to react and waits until the screen has been still for 150 ms, for two seconds at most. It does not wait for
+small changes such as a caret or a clock, or for a video.
 For something slower, call `screenshot` with the returned token as `after`.
 
-On macOS, Hyprland and Sway a full picture comes with a `Keyboard focus` line: the title and program of the
+On macOS, Windows, Hyprland and Sway a full picture comes with a `Keyboard focus` line: the title and program of the
 window that typing goes to. If that window is on a screen you did not grant, the line only says so.
 
 ### Captions
@@ -54,7 +56,8 @@ like a subtitle, so that the person watching can follow:
 
 It stays for as long as it takes to read, until the next one or the end of the grant. Clicks go through it. A
 Mac shows it at the bottom of the shared screen, where browser viewers see it too. Linux and Windows hosts
-show it to browser viewers only. The agent's screenshots and video never have it.
+show it to browser viewers only. The agent's screenshots never have it. On macOS a
+live video opened before the first caption may show them.
 
 ### Controls by name
 
@@ -76,14 +79,14 @@ those behind others. `use_element` works there without bringing them up. The scr
 the window again to check.
 
 What is listed is up to the application. Terminals and games often tell nothing, and some applications ignore a
-press. Use the screenshot and `click` there. Passwords are never listed.
+press. Use the screenshot and `click` there. What is in password fields is never listed.
 
 - **macOS:** pages in Chrome, Edge, Brave and Electron programs are included. Those programs have to be asked for
   them, which takes about two seconds the first time, and are told to stop when the grant ends. Of a program in
   another Space only the main window is listed, without its page.
 - **Linux:** needs the desktop's accessibility bus (`at-spi2-core`). On Wayland, and for GTK 4 programs, the lines
   have no point to click. With several screens, only windows that are known to be on the granted one are listed.
-- **Windows:** through UI Automation. Not tried on a real machine yet.
+- **Windows:** pages in Chromium browsers are included. Open menus are not.
 
 | Tool or sequence step | Arguments |
 |---|---|

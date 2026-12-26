@@ -6,6 +6,7 @@
 use std::fs::File;
 use std::os::windows::io::IntoRawHandle;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use windows::Win32::Foundation::{HANDLE, HGLOBAL};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput};
@@ -35,10 +36,16 @@ pub mod virtual_screen;
 pub struct Desktop;
 
 impl super::agent::Agent for Desktop {
-    const ELEMENTS: bool = true;
+    fn focused() -> Option<(String, String)> {
+        elements::in_pixels(elements::focused)
+    }
+
+    fn last_input() -> Option<Duration> {
+        elements::last_input()
+    }
 
     fn elements(screen: &Screen, window: Option<&str>) -> Result<super::agent::Elements, String> {
-        elements::elements(screen, window)
+        elements::in_pixels(|| elements::elements(screen, window))
     }
 }
 

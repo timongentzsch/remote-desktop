@@ -38,20 +38,21 @@ static void make(void)
     [panel.contentView addSubview:label];
 }
 
-/* Shows `words` for `seconds` on the screen at `x`, `y`, in place of those before them, and returns once they are there. */
-void caption_show(const char *words, double seconds, double x, double y, double width, double height)
+/* Shows `words` for `seconds` on `screen`, in place of those before them, and returns once they are there. */
+void caption_show(const char *words, double seconds, CGRect screen)
 {
     NSString *said = @(words);
     dispatch_sync(dispatch_get_main_queue(), ^{
         if (!panel)
             make();
         label.stringValue = said;
-        NSSize size = [label sizeThatFits:NSMakeSize(width * WIDEST, height)];
+        NSSize size = [label sizeThatFits:NSMakeSize(screen.size.width * WIDEST, screen.size.height)];
         label.frame = NSMakeRect(PADDING, PADDING, ceil(size.width), ceil(size.height));
         NSSize outer = NSInsetRect(label.frame, -PADDING, -PADDING).size;
         /* AppKit counts from the lower left corner of the first screen. */
-        double bottom = NSMaxY(NSScreen.screens.firstObject.frame) - (y + height);
-        [panel setFrame:NSMakeRect(x + (width - outer.width) / 2, bottom + height * RAISED, outer.width, outer.height)
+        double bottom = NSMaxY(NSScreen.screens.firstObject.frame) - CGRectGetMaxY(screen);
+        [panel setFrame:NSMakeRect(CGRectGetMidX(screen) - outer.width / 2, bottom + screen.size.height * RAISED,
+                                   outer.width, outer.height)
                 display:YES];
         [panel orderFrontRegardless];
         [CATransaction flush];

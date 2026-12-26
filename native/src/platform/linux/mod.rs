@@ -72,8 +72,6 @@ fn tool<T>(command: &mut Command, read: impl FnOnce(&Output) -> Option<T>) -> Re
 pub struct Desktop;
 
 impl super::agent::Agent for Desktop {
-    const ELEMENTS: bool = true;
-
     fn elements(screen: &Screen, window: Option<&str>) -> Result<super::agent::Elements, String> {
         elements::elements(screen, window)
     }

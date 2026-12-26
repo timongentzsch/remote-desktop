@@ -78,23 +78,21 @@ impl Latest {
     /// Notes which parts `rows` changes, and whether any of them is not restless.
     fn note<'a>(&mut self, rows: impl Iterator<Item = &'a [u8]>, now: Instant) -> bool {
         let across = self.size.0.div_ceil(PART);
-        let mut news = std::collections::BTreeSet::new();
+        let mut news = 0;
         for (y, (row, old)) in rows.zip(self.pixels.chunks_exact(self.size.0 * 4)).enumerate() {
             for (x, (new, old)) in row.chunks(PART * 4).zip(old.chunks(PART * 4)).enumerate() {
                 if new != old {
-                    let index = y / PART * across + x;
-                    let part = &mut self.parts[index];
+                    let part = &mut self.parts[y / PART * across + x];
+                    let counted = part.is_some_and(|(_, last)| last == now);
                     // One that rested in between and changes again is news.
                     let began =
                         part.filter(|(_, last)| now.duration_since(*last) < REACTION).map_or(now, |(began, _)| began);
                     *part = Some((began, now));
-                    if now.duration_since(began) < RESTLESS {
-                        news.insert(index);
-                    }
+                    news += usize::from(!counted && now.duration_since(began) < RESTLESS);
                 }
             }
         }
-        news.len() >= FEW.min(self.parts.len())
+        news >= FEW.min(self.parts.len())
     }
 }
 
