@@ -258,7 +258,7 @@ fn capture(
     let started = Instant::now();
     let mut due = started;
     let mut check_displays = started + CHECK_DISPLAYS;
-    let mut staging = None;
+    let (mut last, mut staging) = (None, None);
     let mut movement = 0;
     let mut cursor = LocalCursor::default();
     while stream.wanted() && !closed.load(Ordering::Relaxed) {
@@ -282,55 +282,29 @@ fn capture(
             }
             let surface: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
             let texture: ID3D11Texture2D = unsafe { surface.GetInterface() }?;
-            let mut imported = false;
-            if stream.can_import_gpu() {
-                imported = stream.gpu_import_picture(
-                    texture.as_raw(),
-                    size.Width.max(0) as usize,
-                    size.Height.max(0) as usize,
-                    tag,
-                );
+            // The pool needs its frame back. The copy stays for a resize or colour change while idle.
+            if last.is_none() {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                unsafe { texture.GetDesc(&mut desc) };
+                desc.MiscFlags = 0;
+                unsafe { device.CreateTexture2D(&desc, None, Some(&mut last)) }?;
             }
-            if !imported {
-                if staging.is_none() {
-                    let mut desc = D3D11_TEXTURE2D_DESC::default();
-                    unsafe { texture.GetDesc(&mut desc) };
-                    desc.Usage = D3D11_USAGE_STAGING;
-                    desc.BindFlags = 0;
-                    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-                    desc.MiscFlags = 0;
-                    unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) }?;
-                }
-                unsafe { context.CopyResource(staging.as_ref().unwrap(), &texture) };
-            }
+            unsafe { context.CopyResource(last.as_ref().unwrap(), &texture) };
             movement = tag;
             frame.Close()?;
             due = next_frame(due, now, stream.frame_interval());
-            if imported {
-                if !stream.settings.cursor {
-                    cursor.update(stream, monitor);
-                }
-                let _ = stream.refine();
-                let max_wait = if stream.settings.cursor { LONGEST_WAIT } else { CURSOR_WAIT };
-                let mut wait = stream.patience().min(max_wait);
-                if latest.lock().unwrap().is_some() {
-                    wait = wait.min(due.saturating_duration_since(Instant::now()));
-                }
-                if let Some(w) = &waiter {
-                    w.wait(wait);
-                } else {
-                    thread::park_timeout(wait);
-                }
-                continue;
-            }
         }
-        if let Some(texture) = &staging {
+        if let Some(texture) = &last {
             if !stream.settings.cursor {
                 cursor.update(stream, monitor);
             }
-            // Keep the last texture and its input tag for a resize or colour change while idle.
             if fresh || stream.refine() {
-                present(context, texture, stream, movement)?;
+                let (width, height) = (size.Width.max(0) as usize, size.Height.max(0) as usize);
+                let imported =
+                    stream.can_import_gpu() && stream.gpu_import_picture(texture.as_raw(), width, height, movement);
+                if !imported {
+                    present(device, context, texture, &mut staging, stream, movement)?;
+                }
             }
         } else if started.elapsed() >= FIRST_PICTURE {
             return Err("no first frame from Windows Graphics Capture".into());
@@ -349,10 +323,13 @@ fn capture(
     Ok(())
 }
 
-/// Borrow the mapped rows directly. The stream accepts the driver's padded row pitch.
+/// Hand the stream the picture's pixels, by way of a `staging` texture made once. Borrow the mapped rows directly:
+/// the stream accepts the driver's padded row pitch.
 fn present(
+    device: &ID3D11Device,
     context: &ID3D11DeviceContext,
-    texture: &ID3D11Texture2D,
+    picture: &ID3D11Texture2D,
+    staging: &mut Option<ID3D11Texture2D>,
     stream: &mut Stream,
     movement: u32,
 ) -> windows::core::Result<()> {
@@ -363,7 +340,15 @@ fn present(
         }
     }
     let mut description = D3D11_TEXTURE2D_DESC::default();
-    unsafe { texture.GetDesc(&mut description) };
+    unsafe { picture.GetDesc(&mut description) };
+    if staging.is_none() {
+        description.Usage = D3D11_USAGE_STAGING;
+        description.BindFlags = 0;
+        description.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        unsafe { device.CreateTexture2D(&description, None, Some(&mut *staging)) }?;
+    }
+    let texture = staging.as_ref().unwrap();
+    unsafe { context.CopyResource(texture, picture) };
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     unsafe { context.Map(texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }?;
     let _unmap = Unmap(context, texture);
