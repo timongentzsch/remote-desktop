@@ -100,6 +100,8 @@ disconnects. If hiding fails, the host draws the pointer in the video.
 
 ## Coding agents (MCP)
 
+<img src="docs/agent.jpg" alt="An agent's MCP calls beside the desktop they fill in, with the agent's caption" width="100%">
+
 Open the host in Chrome **on the device running the agent**. Both devices must belong to the same
 Tailscale user. MCP is unavailable on the login screen, on tagged clients and with password-only access.
 
