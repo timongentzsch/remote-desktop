@@ -111,15 +111,18 @@ Tailscale user. MCP is unavailable on the login screen, on tagged clients and wi
 
 Start with `screenshot`. Request a `region` for fine detail or pass a frame token as `after` to skip
 duplicate images. Control adds mouse and keyboard input, which returns the settled screen. `sequence`
-groups up to eight actions with one final observation. `elements` lists controls by name and
-`use_element` operates them without the pointer, with control access also in windows behind others. The optional [watch tool](docs/local-computer-use.md#live-video) uses local video
-analysis to wait for large changes. See the [agent skill](.agents/skills/remote-desktop/SKILL.md).
+groups up to eight actions with one final observation. `elements` lists controls by name. With control
+access, `use_element` presses them or fills them in without the pointer, also in windows behind others.
+Agents can add a `caption` that tells the person watching what they are doing. The optional
+[watch tool](docs/local-computer-use.md#live-video) uses local video analysis to wait for large changes.
+See [Computer use through MCP](docs/local-computer-use.md) for each system's limits and the
+[agent skill](.agents/skills/remote-desktop/SKILL.md).
 
 **Any app on the enabled device can use this access.** Clients and model providers may retain screen content.
 Keyboard input affects the focused application anywhere on the desktop. Click **Stop MCP** or press
 **Esc** in the granting tab to revoke access. Input from another connected browser stops a control
-grant. Physical input at the host only pauses it, on macOS. Closing the tab stops access once the host detects the
-disconnect. The saved command contains no password.
+grant. Physical input at the host only pauses it, on macOS and Windows. Closing the tab stops access
+once the host detects the disconnect. The saved command contains no password.
 
 ## Picture and responsiveness
 

@@ -38,8 +38,8 @@ coordinates for all input, even after a crop. To wait for a small field to chang
 repeat the same region with its token as `after`.
 
 Every input tool returns the screen it led to. The host gives the application 300 ms
-to react and waits until the screen has been still for 150 ms, for two seconds at most. It does not wait for
-small changes such as a caret or a clock, or for a video.
+to react and waits until the screen has been still for 150 ms, for two seconds at most. It does not
+wait for small changes such as a caret or a clock, or for a video.
 For something slower, call `screenshot` with the returned token as `after`.
 
 On macOS, Windows, Hyprland and Sway a full picture comes with a `Keyboard focus` line: the title and program of the
@@ -56,8 +56,8 @@ like a subtitle, so that the person watching can follow:
 
 It stays for as long as it takes to read, until the next one or the end of the grant. Clicks go through it. A
 Mac shows it at the bottom of the shared screen, where browser viewers see it too. Linux and Windows hosts
-show it to browser viewers only. The agent's screenshots never have it. On macOS a
-live video opened before the first caption may show them.
+show it to browser viewers only. The agent's screenshots never have it. On macOS a live
+video opened before the first caption may show it.
 
 ### Controls by name
 
@@ -175,6 +175,6 @@ The [OpenAI computer tool](https://developers.openai.com/api/docs/guides/tools-c
 groups mouse and keyboard actions before a screenshot.
 [Anthropic's computer tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool#batch-actions)
 also supports ordered groups and reports skipped steps. The MCP sequence follows
-that pattern with its own schema. It cannot run arbitrary code, hold keys across
-steps. Translate multi-point paths to `drag` with
+that pattern with its own schema. It cannot run arbitrary code or hold keys
+across steps. Translate multi-point paths to `drag` with
 `via`. The host has no dedicated shell, file or clipboard tools.

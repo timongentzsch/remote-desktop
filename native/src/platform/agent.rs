@@ -1,5 +1,5 @@
 //! What a coding agent gets of a desktop besides its picture and input (session/mcp.rs). Each system's `Desktop`
-//! has what it can tell or show. The rest is as here: the tools that need it are then not offered.
+//! has what it can tell or show, and the rest is as here.
 
 pub use super::os::Desktop;
 use crate::screen::Screen;
