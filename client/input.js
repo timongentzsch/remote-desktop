@@ -164,7 +164,9 @@ if (lockBtn) {
 }
 
 // Gamepad passthrough: poll standard Xbox-layout controllers only while one is connected and state changes.
-let padRaf = 0, lastPadKey = '';
+// A lost datagram must not leave a button held: the state is told again after so many ms.
+const PAD_REPEAT = 100;
+let padRaf = 0, lastPadKey = '', padTold = 0;
 function pollGamepad() {
   padRaf = 0;
   if (!connected() || typeof navigator.getGamepads !== 'function') return;
@@ -180,10 +182,11 @@ function pollGamepad() {
   const axes = [toI8(pad.axes[0]), toI8(pad.axes[1]), toI8(pad.axes[2]), toI8(pad.axes[3])];
   const triggers = [Math.round((pad.buttons[6]?.value || 0) * 255), Math.round((pad.buttons[7]?.value || 0) * 255)];
   const keyStr = `${buttons}:${axes.join(',')}:${triggers.join(',')}`;
-  if (keyStr !== lastPadKey) {
-    lastPadKey = keyStr;
-    noteInput();
-    if (udpReady && path) {
+  const changed = keyStr !== lastPadKey, byUdp = udpReady && path, now = performance.now();
+  if (changed || byUdp && now - padTold >= PAD_REPEAT) {
+    [lastPadKey, padTold] = [keyStr, now];
+    if (changed) noteInput();
+    if (byUdp) {
       const [lx, ly, rx, ry, lt, rt] = [...axes, ...triggers].map(value => value & 0xFF);
       path.tell(GAMEPAD_KIND, buttons << 16 | lx << 8 | ly, rx << 24 | ry << 16 | lt << 8 | rt);
     }

@@ -146,8 +146,8 @@ Windows Media Foundation). Linux uses NVENC or VA-API (with Low-Power VDENC and 
 VideoToolbox (including 10-bit HEVC), and Windows uses NVENC or Media Foundation with D3D11 zero-copy; x264
 is the software fallback. NVENC is limited to one hardware session, and Windows GPU capture/NVENC/MFT paths
 are unverified on physical Windows hardware. The browser client uses WebGL2 with Catmull-Rom bicubic
-upscaling and AMD FidelityFX CAS sharpening, live detailed numbers (`Ctrl+Alt+S`), mouse capture, and Xbox 360 gamepad passthrough. Audio uses 128 kbit/s low-latency Opus with
-in-band FEC.
+upscaling and AMD FidelityFX CAS sharpening, live detailed numbers (`Ctrl+Alt+S`), mouse capture, and Xbox 360 gamepad passthrough. Audio uses 128 kbit/s low-latency Opus,
+sent more than once over a link that loses packets.
 
 ## Manage the host
 

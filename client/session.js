@@ -20,7 +20,7 @@ function soundPlayer() {
   // Closing the decoder cannot stop sources already scheduled on the shared context.
   let output, packets = 0, playAt = 0, workletNode = null, workletLoading = false;
   function silence() {
-    workletNode?.disconnect();
+    workletNode?.port.postMessage(null);  // what it still holds is old by the time sound goes on
     output?.disconnect();
     output = null;
     playAt = 0;
@@ -35,6 +35,7 @@ function soundPlayer() {
         this.l = new Float32Array(this.cap); this.r = new Float32Array(this.cap);
         this.rd = 0; this.wr = 0; this.len = 0; this.primed = false; this.lastL = 0; this.lastR = 0;
         this.port.onmessage = ({ data }) => {
+          if (!data) { this.len = 0; this.wr = this.rd; this.primed = false; return; }
           const [pl, pr] = data, n = pl.length;
           if (this.len + n > this.cap) {
             const drop = this.len + n - this.target;
@@ -129,6 +130,7 @@ function soundPlayer() {
     close() {
       session.abort();
       silence();
+      workletNode?.disconnect();
       if (decoder.state !== 'closed') decoder.close();
     },
   };

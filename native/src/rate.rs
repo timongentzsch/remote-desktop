@@ -28,6 +28,8 @@ const USED: f64 = 0.70;
 const CARRIED: f64 = 0.90;
 const HEAVY_LOSS: f64 = 0.10;
 const SHALLOW_LOSS: f64 = 0.25;
+/// `Reading::lost` tells of a burst for as long as this.
+const LOSS_TOLD: Duration = Duration::from_secs(2);
 
 const BASE_MEMORY: Duration = Duration::from_secs(15);
 const REBASE_AFTER: Duration = Duration::from_millis(1500);
@@ -260,6 +262,8 @@ pub struct Controller {
     elevated: Option<Elevated>,
     overuse_since: Option<Instant>,
     drain_until: Instant,
+    /// The last cut: when, and what had been written and lost by then.
+    cut: Option<(Instant, u64, u64)>,
     rest_until: Instant,
     backoff: Duration,
     prev_cap: Option<u32>,
@@ -284,6 +288,7 @@ impl Controller {
             elevated: None,
             overuse_since: None,
             drain_until: now,
+            cut: None,
             rest_until: now,
             backoff: REST_INITIAL,
             prev_cap: None,
@@ -504,7 +509,8 @@ impl Controller {
             });
         let heavy_loss = self.window.frames > 0
             && (lasted >= self.step_span(base) || q_delay > queue_warn)
-            && r.lost.is_some_and(|l| l > HEAVY_LOSS);
+            && r.lost.is_some_and(|l| l > HEAVY_LOSS)
+            && self.lost_since_cut(r);
         let late = self.window.frames > 0 && q_delay > late_limit;
         let deficit = win_deliv.or(arrived).is_some_and(|rate| rate < demand * USED);
         // Over UDP frames also wait for the rate itself, as a whole picture does at a low one. That is the link's
@@ -581,6 +587,14 @@ impl Controller {
         }
     }
 
+    /// Whether the loss goes on at the bitrate it was answered with: one burst must not cut it again and again.
+    fn lost_since_cut(&self, r: &Reading) -> bool {
+        self.cut.is_none_or(|(at, written, lost)| {
+            r.now.saturating_duration_since(at) >= LOSS_TOLD
+                || r.lost_bytes.saturating_sub(lost) as f64 > HEAVY_LOSS * r.written.saturating_sub(written) as f64
+        })
+    }
+
     fn enter_drain(
         &mut self,
         r: &Reading,
@@ -614,6 +628,7 @@ impl Controller {
         self.prev_cap = Some(self.prev_cap.unwrap_or(0).max(was));
         let drain = (self.srtt.unwrap_or_default() * 2).max(DRAIN_MIN);
         self.drain_until = r.now + drain;
+        self.cut = Some((r.now, r.written, r.lost_bytes));
         self.rest_until = self.rest_until.max(r.now + self.backoff);
         if !was_draining {
             let cap = if r.lost.is_none_or(|l| l < 0.02) { Duration::from_secs(6) } else { REST_LIMIT };
@@ -740,6 +755,44 @@ mod tests {
         };
         let v = cc.step(&r);
         assert_eq!(v.kbps, LOWEST);
+    }
+
+    /// The bitrate two seconds after a fifth was lost for 0.7 s, of which a reading tells for a second, and `later` since.
+    fn after_a_burst(later: f64) -> u32 {
+        let start = Instant::now();
+        let mut cc = Controller::new(start, HIGHEST, 0);
+        (cc.kbps, cc.state) = (16_000, State::Cruise);
+        let (mut written, mut lost) = (0u64, 0f64);
+        for step in 0..320u32 {
+            let now = start + Duration::from_millis(10) * step;
+            let bytes = f64::from(cc.kbps) * BYTES_PER_KBIT as f64 / 100.0;
+            written += bytes as u64;
+            lost += bytes
+                * if (50..120).contains(&step) {
+                    0.2
+                } else if step >= 120 {
+                    later
+                } else {
+                    0.0
+                };
+            let told = if step < 120 {
+                0.0
+            } else if step < 220 {
+                0.14
+            } else {
+                later
+            };
+            let received = Some((now, written - lost as u64));
+            cc.step(&Reading { written, received, lost: Some(told), lost_bytes: lost as u64, ..reading(now) });
+        }
+        cc.kbps
+    }
+
+    #[test]
+    fn one_burst_of_loss_cuts_the_bitrate_once() {
+        let (once, lasting) = (after_a_burst(0.0), after_a_burst(0.2));
+        assert!(once >= HIGHEST * 7 / 10, "{once} kbit/s after one burst");
+        assert!(lasting < once / 4, "{lasting} kbit/s where the loss goes on, {once} where it ended");
     }
 
     #[test]
