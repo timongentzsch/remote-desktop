@@ -358,6 +358,10 @@ impl Stream {
         if self.shared.snapshot.is_some() || !self.ready(width, height) {
             return false;
         }
+        // The same picture then comes again as pixels, and its motion must not count twice.
+        if !self.encoder.as_ref().is_some_and(Encoder::can_import_gpu) {
+            return false;
+        }
         let started = Instant::now();
         let (gap, reopen) = self.adapt.note_motion(&mut self.settings, &self.shared, self.stacked, started);
         self.reopen |= reopen;
@@ -365,10 +369,7 @@ impl Stream {
             return false;
         }
         let stacked = self.stacked;
-        let imported = self
-            .encoder
-            .as_mut()
-            .is_some_and(|e| e.can_import_gpu() && e.import_gpu_picture(handle, width, height, stacked));
+        let imported = self.encoder.as_mut().is_some_and(|e| e.import_gpu_picture(handle, width, height, stacked));
         if !imported {
             return false;
         }

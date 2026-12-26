@@ -3,8 +3,8 @@
 
 use unsafe_libopus::{
     OPUS_APPLICATION_RESTRICTED_LOWDELAY, OPUS_OK, OPUS_SET_BITRATE_REQUEST, OPUS_SET_COMPLEXITY_REQUEST,
-    OPUS_SET_DTX_REQUEST, OPUS_SET_INBAND_FEC_REQUEST, OPUS_SET_PACKET_LOSS_PERC_REQUEST, OpusEncoder, opus_encode,
-    opus_encoder_create, opus_encoder_ctl, opus_encoder_destroy,
+    OPUS_SET_DTX_REQUEST, OPUS_SET_PACKET_LOSS_PERC_REQUEST, OpusEncoder, opus_encode, opus_encoder_create,
+    opus_encoder_ctl, opus_encoder_destroy,
 };
 
 /// The sound as it is recorded: samples a second, and channels, interleaved as 16-bit integers. The client
@@ -79,7 +79,6 @@ impl Encoder {
             opus_encoder_ctl!(raw, OPUS_SET_BITRATE_REQUEST, BITRATE);
             opus_encoder_ctl!(raw, OPUS_SET_DTX_REQUEST, 1i32);
             opus_encoder_ctl!(raw, OPUS_SET_COMPLEXITY_REQUEST, COMPLEXITY);
-            opus_encoder_ctl!(raw, OPUS_SET_INBAND_FEC_REQUEST, 1i32);
             opus_encoder_ctl!(raw, OPUS_SET_PACKET_LOSS_PERC_REQUEST, EXPECTED_LOSS_PERC);
         }
         Ok(Self(raw))

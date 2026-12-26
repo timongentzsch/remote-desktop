@@ -238,4 +238,39 @@ assert.ok(connected && connected !== first);
 assert.equal(starts.at(-1), now + .07);
 sound.close();
 assert.equal(connected, null);
+
+// With a worklet, sound goes on after the page was suspended, as on a phone that was locked, without old samples.
+{
+  const heard = [];
+  let node = null, plugged = false;
+  class Worklet extends AudioContext {
+    audioWorklet = { addModule: async () => {} };
+    destination = {};
+  }
+  class AudioWorkletNode {
+    constructor() { node = this; }
+    port = { postMessage: samples => heard.push(samples) };
+    connect() { plugged = true; }
+    disconnect() { plugged = false; }
+  }
+  class Decoder extends AudioDecoder {
+    decode() { this.output({ numberOfChannels: 2, numberOfFrames: 4, copyTo() {}, close() {} }); }
+  }
+  const { sound, speaker } = runInNewContext(section('const CUSHION', '// ---- Pill') + '({ sound: soundPlayer(), speaker })', {
+    AbortController, AudioContext: Worklet, AudioWorkletNode, AudioDecoder: Decoder, Blob, Float32Array,
+    URL: { createObjectURL: () => '', revokeObjectURL() {} }, EncodedAudioChunk: class {}, window: { AudioDecoder: Decoder },
+    SOUND_RATE: 48000, SOUND_CHANNELS: 2, settings: { sound: { value: 'on' } },
+  });
+  await new Promise(done => setTimeout(done));
+  assert.ok(node && plugged);
+  for (const state of ['suspended', 'running']) {
+    speaker.state = state;
+    speaker.dispatchEvent(new Event('statechange'));
+  }
+  assert.equal(heard.at(-1), null);
+  sound.play(new Uint8Array());
+  assert.ok(plugged && heard.at(-1)?.length === 2, 'no sound after the page was suspended');
+  sound.close();
+  assert.ok(!plugged);
+}
 console.log('Passed video sizing, drag synchronization, bounded fallback, pacing at all frame rates, audio recovery, queue and buffer checks.');

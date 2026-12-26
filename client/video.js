@@ -26,10 +26,6 @@ let decodesAv1 = (async () => (await VideoDecoder.isConfigSupported({ codec: AV1
 const unpacker = (() => {
   const surface = new OffscreenCanvas(2, 2), gl = surface.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false });
   if (!gl) return null;
-  if ('drawingBufferColorSpace' in gl) {
-    const p3 = typeof matchMedia === 'function' && matchMedia('(color-gamut: p3)').matches;
-    try { gl.drawingBufferColorSpace = p3 ? 'display-p3' : 'srgb'; } catch { gl.drawingBufferColorSpace = 'srgb'; }
-  }
   const compiled = (type, text) => {
     const shader = gl.createShader(type);
     gl.shaderSource(shader, text);
@@ -131,10 +127,6 @@ function createDirectGL(target) {
     desynchronized: true, preserveDrawingBuffer: false, powerPreference: 'high-performance',
   });
   if (!gl) return null;
-  if ('drawingBufferColorSpace' in gl) {
-    const p3 = typeof matchMedia === 'function' && matchMedia('(color-gamut: p3)').matches;
-    try { gl.drawingBufferColorSpace = p3 ? 'display-p3' : 'srgb'; } catch { gl.drawingBufferColorSpace = 'srgb'; }
-  }
   const compile = (type, src) => {
     const s = gl.createShader(type);
     gl.shaderSource(s, src);

@@ -38,7 +38,10 @@ pub fn run(
             Ok(Some(Frame::Cpu(picture))) => {
                 retry = None;
                 let now = Instant::now();
-                last = Some((picture.pixels.to_vec(), picture.stride, picture.width, picture.height));
+                let mut pixels = last.take().map(|(pixels, ..)| pixels).unwrap_or_default();
+                pixels.clear();
+                pixels.extend_from_slice(picture.pixels);
+                last = Some((pixels, picture.stride, picture.width, picture.height));
                 if now + early >= due {
                     due = crate::capture::next_frame(due, now, stream.frame_interval());
                     stream.picture(
