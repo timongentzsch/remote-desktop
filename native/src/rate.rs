@@ -57,8 +57,10 @@ const PACE: u32 = 2;
 const PACE_PROOF: u64 = 32 * 1024;
 const PACE_LOSS: f64 = 0.01;
 
-/// Allow a burst between UDP acknowledgements.
-pub(crate) const UDP_HEADROOM: u64 = 32 * 1024;
+/// Allow a burst between UDP acknowledgements, on a slow link no more than it carries in a tenth of a second.
+fn udp_headroom(kbps: u32) -> u64 {
+    (bytes_per_second(kbps) / 10).min(32 * 1024)
+}
 
 pub fn start(ceiling: u32) -> u32 {
     START.min(ceiling)
@@ -317,8 +319,9 @@ impl Controller {
             let prio = Priority::from_duration(patience);
             let eff_jitter = swing.max(self.jitter).min(MAX_JITTER);
             let eff_rtt = base + eff_jitter * 2 + prio.flight_slack() / 2;
-            let budget = (bytes_per_second(self.kbps) as f64 * eff_rtt.as_secs_f64()) as u64 + UDP_HEADROOM;
-            under_way <= budget || (stale && now.saturating_duration_since(last_ack.unwrap()) >= rtt.unwrap_or(base))
+            let budget = (bytes_per_second(self.kbps) as f64 * eff_rtt.as_secs_f64()) as u64 + udp_headroom(self.kbps);
+            // What a full queue dropped counts as under way for long. While one drains, acknowledgements keep coming.
+            under_way <= budget || (stale && now.saturating_duration_since(last_ack.unwrap()) >= base)
         } else {
             if stale {
                 return true;
@@ -445,7 +448,7 @@ impl Controller {
     }
 
     pub fn step(&mut self, r: &Reading) -> Verdict {
-        if self.base_rtt.get().is_none() && r.lost.is_none() && r.round_trip.is_some_and(|rtt| rtt > LONG_RTT) {
+        if self.base_rtt.get().is_none() && r.round_trip.is_some_and(|rtt| rtt > LONG_RTT) {
             self.kbps = self.kbps.min(DISTANT_START);
         }
         self.update_model(r);
@@ -1041,5 +1044,29 @@ mod tests {
         let unacked = bytes_per_second(START) * 140 / 1000;
         assert!(!c.tcp_room(now, unacked, Some((now, 0)), Duration::from_millis(25)));
         assert!(c.tcp_room(now, unacked, Some((now, 0)), Duration::from_millis(400)));
+    }
+
+    #[test]
+    fn a_slow_link_is_not_given_half_a_second_of_video() {
+        let now = Instant::now();
+        let mut c = Controller::new(now, LOWEST, 0);
+        c.step(&reading(now));
+        let room = |ms: u64| {
+            let bytes = bytes_per_second(LOWEST) * ms / 1000;
+            c.has_room(now, bytes, Some(RTT), Some(Duration::ZERO), Some(now), PATIENCE)
+        };
+        assert!(room(100));
+        assert!(!room(400));
+        // The queue has drained when no acknowledgement comes for as long as the link takes without one.
+        let (lost, inflated) = (bytes_per_second(LOWEST), Duration::from_millis(1500));
+        let later = now + STALE_FEEDBACK;
+        assert!(c.has_room(later, lost, Some(inflated), Some(Duration::ZERO), Some(now), PATIENCE));
+    }
+
+    #[test]
+    fn a_distant_link_starts_gently_over_udp_too() {
+        let now = Instant::now();
+        let mut c = Controller::new(now, HIGHEST, 0);
+        assert_eq!(c.step(&Reading { round_trip: Some(LONG_RTT * 2), ..udp(now, 0) }).kbps, DISTANT_START);
     }
 }
