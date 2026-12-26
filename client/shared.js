@@ -134,7 +134,7 @@ const after = piece => piece[0] === DATA ? read32(piece, TAG_HEAD) : null;
 
 // Deliver in order. After a gap resume only at a configuration or a reference we still have.
 // Allow more reordering on paths where later pieces routinely overtake earlier ones.
-const MIN_GRACE = 4, MAX_GRACE = 16, GRACE_DECAY = .98, MOST_OPEN = 512;
+const MIN_GRACE = 4, MAX_GRACE = 48, GRACE_DECAY = .98, MOST_OPEN = 512;
 function pieceJoiner(use, ask) {
   const open = new Map();  // by number: the pieces under way and those whole but not yet due
   let previous;            // last delivered single block, for a later shared spare
@@ -154,8 +154,9 @@ function pieceJoiner(use, ask) {
     ask();
   }
   function advance() {
-    // A late original or shared repair can win the race with a requested recovery frame.
-    if (missing !== NOTHING && open.get(due)?.bytes) missing = NOTHING;
+    // A late original or shared repair can win the race with a requested recovery frame: the request came too soon.
+    const hasty = missing !== NOTHING && !!open.get(due)?.bytes;
+    if (hasty) missing = NOTHING;
     if (due === null || missing !== NOTHING) {
       let start = Infinity;
       for (const [number, piece] of open) {
@@ -176,7 +177,7 @@ function pieceJoiner(use, ask) {
       previous = piece.k ? piece : undefined;
       use(piece.bytes);
     }
-    grace = timer ? Math.min(MAX_GRACE, grace * 2) : Math.max(MIN_GRACE, grace * GRACE_DECAY);
+    grace = timer || hasty ? Math.min(MAX_GRACE, grace * 2) : Math.max(MIN_GRACE, grace * GRACE_DECAY);
     clearTimeout(timer);
     timer = 0;
     if (open.size > (open.has(due) ? 1 : 0)) watchGap();

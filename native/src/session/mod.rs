@@ -336,6 +336,8 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
             host_g.input.gamepad(buttons, axes, triggers);
             shared_g.wake_capture();
         }));
+        let outbox = outbox.clone();
+        link.on_missed(Box::new(move || outbox.wake()));
     }
     let mut pasted = Incoming::default();
     let (mut upload, mut sending) = (Upload::default(), Sending::default());
@@ -473,7 +475,10 @@ pub fn run(connection: &Arc<Connection>, host: &Arc<Host>, owner: Option<String>
                     sending.start(offered.lock().unwrap().clone(), outbox.clone(), room)
                 }
             },
-            Some("refresh") => shared.fresh.store(true, Ordering::Relaxed),
+            Some("refresh") => {
+                shared.fresh.store(true, Ordering::Relaxed);
+                shared.wake_capture();
+            }
             Some("decode") => shared.decode_micros.store(number(1).clamp(0, u32::MAX.into()) as u32, Ordering::Relaxed),
             // Echoed, with the time the client put into it, so that it can tell the round trip. It also carries
             // the round trip measured last and how many bytes have arrived, which the bitrate is set by.
@@ -649,6 +654,7 @@ fn send(
                     Need::Keyframe => shared.fresh.store(true, Ordering::Release),
                     Need::Recover => shared.recover.store(true, Ordering::Release),
                 }
+                shared.wake_capture(); // a still desktop has no next frame to carry it
             }
         }
         patience = if verdict.probing {

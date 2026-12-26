@@ -84,6 +84,8 @@ pub type Delta = Box<dyn Fn(i32, i32) + Send + Sync>;
 pub type Pressed = Box<dyn Fn(u32, u16, bool, (u32, u16, u16)) + Send + Sync>;
 /// What a session does with a gamepad state datagram: (buttons, [lx, ly, rx, ry], [lt, rt]).
 pub type Gamepad = Box<dyn Fn(u16, [i8; 4], [u8; 2]) + Send + Sync>;
+/// What a session does once its client says that a piece is missing.
+pub type Missed = Box<dyn Fn() + Send + Sync>;
 /// A client says how it is doing many times a second. One that has said nothing for this long cannot be
 /// reached this way any more, or its page is hidden and its browser lets it do little; one whose page is in
 /// sight, as it says over its connection, cannot be reached this way after a shorter silence.
@@ -316,6 +318,7 @@ pub struct Link {
     reled: Mutex<Option<Delta>>,
     gamepad: Mutex<Option<Gamepad>>,
     pressed: Mutex<Option<Pressed>>,
+    missed: Mutex<Option<Missed>>,
     over: AtomicBool,
 }
 
@@ -451,6 +454,10 @@ impl Link {
         *self.gamepad.lock().unwrap() = Some(gamepad);
     }
 
+    pub fn on_missed(&self, missed: Missed) {
+        *self.missed.lock().unwrap() = Some(missed);
+    }
+
     /// Only accept moves following this button transition once the reliable input has been injected.
     /// A premature datagram still has its ordered copy on the WebSocket.
     pub fn button(&self) {
@@ -472,6 +479,7 @@ impl Link {
         *self.reled.lock().unwrap() = None;
         *self.gamepad.lock().unwrap() = None;
         *self.pressed.lock().unwrap() = None;
+        *self.missed.lock().unwrap() = None;
         self.over.store(true, Ordering::Relaxed);
         self.shared.links_dirty.store(true, Ordering::Relaxed);
         self.shared.waker.wake();
@@ -551,6 +559,7 @@ impl Endpoint {
             reled: None.into(),
             gamepad: None.into(),
             pressed: None.into(),
+            missed: None.into(),
             over: false.into(),
         });
         self.shared.links.lock().unwrap().push(link.clone());
@@ -596,8 +605,14 @@ impl Client {
         let value = u64::from_be_bytes(bytes);
         match *kind {
             STATUS => {
-                link.status.store(value, Ordering::Relaxed);
+                let before = link.status.swap(value, Ordering::Relaxed);
                 link.heard.store(shared.started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                if value as u32 != NOTHING
+                    && value as u32 != before as u32
+                    && let Some(missed) = &*link.missed.lock().unwrap()
+                {
+                    missed();
+                }
             }
             SCROLL => {
                 if let Some(scrolled) = &*link.scrolled.lock().unwrap() {

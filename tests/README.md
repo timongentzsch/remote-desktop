@@ -159,14 +159,15 @@ To vary both directions, run the same profiles on each build and alternate which
 
 ```sh
 for seed in 811 933; do
-  for link in lan edge jitter upstream cellular burst long; do
+  for link in lan edge jitter upstream cellular burst slow reorder long; do
     SEED=$seed ./loss-test.sh cubic "$link" 20
   done
 done
 ```
 
 [Profiles](loss-test.sh) cover a fast LAN, a 20 ms round trip at 35 Mbit/s, jitter, input-path loss,
-a constrained link, clustered drops and long delay. They are synthetic. Seeds differ by direction.
+a constrained link, clustered drops, a link below 1 Mbit/s,
+packets that overtake each other and long delay. They are synthetic. Seeds differ by direction.
 Use `TCP=1` for fallback, `DETAIL=1` for per-second samples. The numeric form still accepts
 RTT, loss percentage, duration and jitter. `SET` and `TELL` run JavaScript before and after the test.
 

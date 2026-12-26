@@ -137,6 +137,20 @@ reset.feed([packet(6, 2)]);
 assert.equal(reset.seen.length, 5);
 // Two incomplete neighbours cannot unlock each other.
 assert.equal((await gap([...A.slice(1), shared(b), ...B.slice(1)], 1)).seen.length, 1);
+// Where packets keep overtaking each other, the joiner learns to wait instead of asking for each again.
+{
+  const reports = [], unknown = 999, wait = ms => new Promise(done => setTimeout(done, ms));
+  const joiner = pieceJoiner(() => {}, () => { if (joiner.status()[1] !== NOTHING) reports.push(joiner.status()[1]); });
+  joiner.take(Uint8Array.from(config[0]));
+  for (let number = 1; number < 20; number += 2) {
+    joiner.take(packet(number + 1, unknown));
+    await wait(12);
+    joiner.take(packet(number, unknown));
+  }
+  assert.equal(joiner.status()[0], 20);
+  assert(reports.length > 0 && reports.length < 5, `${reports.length} of 10 late packets were asked for again`);
+  joiner.close();
+}
 // Both browser APIs must set the receive queue and carry status. A late read after close is stale.
 for (const modern of [true, false]) {
   const sent = [], received = [];

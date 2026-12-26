@@ -49,6 +49,7 @@ struct Pending {
     /// taken was one of them.
     bulk: VecDeque<(u8, Vec<u8>)>,
     bulk_last: bool,
+    woken: bool,
     closed: bool,
 }
 
@@ -61,7 +62,7 @@ pub enum Next {
     Video(Vec<u8>, Instant, Option<Frame>),
     /// A packet of sound, which may take another way than the rest.
     Sound(Vec<u8>),
-    /// Nothing came up in the time given.
+    /// Nothing came up in the time given, or before `wake`.
     Nothing,
     Closed,
 }
@@ -144,6 +145,12 @@ impl Outbox {
         self.writable.notify_all();
     }
 
+    /// Ends the wait in `next`, for the writer to look at what else has changed.
+    pub fn wake(&self) {
+        self.pending.lock().unwrap().woken = true;
+        self.readable.notify_one();
+    }
+
     /// Wait up to `patience` for a message that can leave on its transport.
     pub fn next(&self, patience: Duration, room: Room) -> Next {
         let video = room == Room::All;
@@ -153,10 +160,12 @@ impl Outbox {
                 && pending.audio.is_empty()
                 && pending.control.is_empty()
                 && (pending.bulk.is_empty() || !bulk)
+                && !pending.woken
                 && !pending.closed
         };
         let (mut guard, _) = self.readable.wait_timeout_while(self.pending.lock().unwrap(), patience, idle).unwrap();
         let pending = &mut *guard;
+        pending.woken = false;
         // What a session has yet to say as it closes, such as why it does, still goes out.
         let mut woke_writer = false;
         let next = if let Some(message) = pending.control.pop_front() {
@@ -248,6 +257,8 @@ mod tests {
         assert!(second.join().unwrap());
         assert_eq!(next(), Some((vec![3], true)));
         assert_eq!(next(), None, "an empty outbox is not waited on for longer than asked");
+        outbox.wake();
+        assert_eq!(outbox.next(Duration::from_secs(60), Room::All), Next::Nothing);
         outbox.close();
         assert_eq!(outbox.next(Duration::from_secs(60), Room::All), Next::Closed);
         assert!(!outbox.push_video(vec![4], None));

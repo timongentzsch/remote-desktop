@@ -13,8 +13,10 @@ case "$2" in
   upstream) down='delay 18ms 2ms loss 0.1%'; up='delay 46ms 15ms loss 4% rate 1200kbit';;
   cellular) down='delay 52ms 16ms loss 1% rate 8mbit'; up='delay 37ms 11ms loss 0.4% rate 1500kbit';;
   burst) down='delay 37ms 6ms loss gemodel 0.5% 20%'; up='delay 20ms 3ms loss 0.3%';;
+  slow) down='delay 40ms 5ms rate 700kbit'; up='delay 30ms 3ms rate 400kbit';;
+  reorder) down='delay 30ms 25ms'; up='delay 20ms 5ms';;
   long) down='delay 93ms 14ms loss 0.8% rate 12mbit'; up='delay 67ms 7ms loss 0.5% rate 2mbit';;
-  *[!0-9]*|'') echo "Expected lan, edge, jitter, upstream, cellular, burst, long or RTT in ms" >&2; exit 2;;
+  *[!0-9]*|'') echo "Expected lan, edge, jitter, upstream, cellular, burst, slow, reorder, long or RTT in ms" >&2; exit 2;;
   *)
     limit=10000
     down="delay $(($2 / 2))ms ${5:-0}ms loss ${LOSS:-$3%}"
