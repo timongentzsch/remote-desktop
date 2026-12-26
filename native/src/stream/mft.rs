@@ -716,7 +716,7 @@ unsafe extern "C" fn mft_close(raw: *mut Raw) {
 #[cfg(test)]
 mod tests {
     use windows::Win32::Foundation::HMODULE;
-    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
         D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_USAGE_STAGING, D3D11CreateDevice,
@@ -724,16 +724,16 @@ mod tests {
 
     use super::*;
 
-    /// The values are those of convert.rs's `known_colours`.
+    /// The values are those of convert.rs's `known_colours`. Needs a GPU that converts video.
     #[test]
     fn the_gpu_makes_the_colours_the_cpu_makes() {
         const SIDE: usize = 64;
         let (mut device, mut context) = (None, None);
         let (none, flags) = (HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT);
-        unsafe {
+        let opened = unsafe {
             D3D11CreateDevice(
                 None,
-                D3D_DRIVER_TYPE_WARP,
+                D3D_DRIVER_TYPE_HARDWARE,
                 none,
                 flags,
                 None,
@@ -742,14 +742,14 @@ mod tests {
                 None,
                 Some(&mut context),
             )
-        }
-        .unwrap();
-        let (device, context) = (device.unwrap(), context.unwrap());
+        };
         let size = (SIDE as u32, SIDE as u32);
-        let Some(pipe) = D3dPipeline::new(&device, size, size, 60) else {
-            println!("skipped: Windows' software renderer does not convert video here");
+        let pipe = opened.ok().and_then(|()| D3dPipeline::new(device.as_ref()?, size, size, 60));
+        let Some(pipe) = pipe else {
+            println!("skipped: no GPU here converts video to these colours");
             return;
         };
+        let (device, context) = (device.unwrap(), context.unwrap());
         for (bgra, expected) in [
             ([255, 255, 255, 255], [255, 128, 128]),
             ([0, 0, 0, 255], [0, 128, 128]),
