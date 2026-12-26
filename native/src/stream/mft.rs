@@ -12,10 +12,14 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
-    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11Texture2D, ID3D11VideoContext,
-    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorOutputView,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11Texture2D, ID3D11VideoContext1,
+    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorEnumerator1,
+    ID3D11VideoProcessorOutputView,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_TYPE, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
     CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncVideoForceKeyFrame,
@@ -37,10 +41,15 @@ use super::encode::{Codec, GpuPicture, Ops, Raw, Request, Setup};
 
 static NAME: &[u8] = b"mft\0";
 
+/// The screen's colours, and those the client expects of every encoder: BT.709 in full range. Left to itself the
+/// GPU makes others.
+const SCREEN_COLOURS: DXGI_COLOR_SPACE_TYPE = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+const VIDEO_COLOURS: DXGI_COLOR_SPACE_TYPE = DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709;
+
+/// Turns a BGRA texture into an NV12 one of the encoder's size on the GPU, in the colours convert.rs makes.
 struct D3dPipeline {
-    _manager: IMFDXGIDeviceManager,
     video_device: ID3D11VideoDevice,
-    video_context: ID3D11VideoContext,
+    video_context: ID3D11VideoContext1,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
     nv12_tex: ID3D11Texture2D,
@@ -68,7 +77,7 @@ struct MftRaw {
     quality: i32,
     kbps: i32,
     buffer_kbits: i32,
-    d3d: Option<D3dPipeline>,
+    d3d: Option<(IMFDXGIDeviceManager, D3dPipeline)>,
     d3d_disabled: bool,
     pending_gpu_buf: Option<IMFMediaBuffer>,
 }
@@ -289,15 +298,17 @@ fn ensure_d3d(state: &mut MftRaw, src_tex: &ID3D11Texture2D, in_w: u32, in_h: u3
     if state.d3d_disabled {
         return None;
     }
-    if let Some(pipe) = &state.d3d
+    if let Some((_, pipe)) = &state.d3d
         && pipe.in_size == (in_w, in_h)
     {
         return Some(());
     }
     let device: ID3D11Device = unsafe { src_tex.GetDevice() }.ok()?;
-    let context = unsafe { device.GetImmediateContext() }.ok()?;
-    let video_device: ID3D11VideoDevice = device.cast().ok()?;
-    let video_context: ID3D11VideoContext = context.cast().ok()?;
+    let Some(pipe) = D3dPipeline::new(&device, (in_w, in_h), (state.width as u32, state.height as u32), state.fps)
+    else {
+        state.d3d_disabled = true;
+        return None;
+    };
 
     let mut reset_token = 0u32;
     let mut manager: Option<IMFDXGIDeviceManager> = None;
@@ -309,58 +320,94 @@ fn ensure_d3d(state: &mut MftRaw, src_tex: &ID3D11Texture2D, in_w: u32, in_h: u3
         state.d3d_disabled = true;
         return None;
     }
-
-    let (out_w, out_h) = (state.width as u32, state.height as u32);
-    let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
-        InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-        InputFrameRate: DXGI_RATIONAL { Numerator: state.fps.max(1), Denominator: 1 },
-        InputWidth: in_w,
-        InputHeight: in_h,
-        OutputFrameRate: DXGI_RATIONAL { Numerator: state.fps.max(1), Denominator: 1 },
-        OutputWidth: out_w,
-        OutputHeight: out_h,
-        Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
-    };
-    let enumerator = unsafe { video_device.CreateVideoProcessorEnumerator(&content) }.ok()?;
-    let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }.ok()?;
-
-    let tex_desc = D3D11_TEXTURE2D_DESC {
-        Width: out_w,
-        Height: out_h,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_NV12,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-        CPUAccessFlags: 0,
-        MiscFlags: 0,
-    };
-    let mut nv12_tex: Option<ID3D11Texture2D> = None;
-    unsafe { device.CreateTexture2D(&tex_desc, None, Some(&mut nv12_tex)) }.ok()?;
-    let nv12_tex = nv12_tex?;
-    let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-        ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-        Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-            Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPOV { MipSlice: 0 },
-        },
-    };
-    let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
-    unsafe { video_device.CreateVideoProcessorOutputView(&nv12_tex, &enumerator, &ov_desc, Some(&mut out_view)) }
-        .ok()?;
-    let out_view = out_view?;
-
-    state.d3d = Some(D3dPipeline {
-        _manager: manager,
-        video_device,
-        video_context,
-        enumerator,
-        processor,
-        nv12_tex,
-        out_view,
-        in_size: (in_w, in_h),
-    });
+    state.d3d = Some((manager, pipe));
     Some(())
+}
+
+impl D3dPipeline {
+    /// None if the GPU cannot make these colours: the CPU then converts.
+    fn new(device: &ID3D11Device, in_size: (u32, u32), (out_w, out_h): (u32, u32), fps: u32) -> Option<Self> {
+        let context = unsafe { device.GetImmediateContext() }.ok()?;
+        let video_device: ID3D11VideoDevice = device.cast().ok()?;
+        let video_context: ID3D11VideoContext1 = context.cast().ok()?;
+        let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL { Numerator: fps.max(1), Denominator: 1 },
+            InputWidth: in_size.0,
+            InputHeight: in_size.1,
+            OutputFrameRate: DXGI_RATIONAL { Numerator: fps.max(1), Denominator: 1 },
+            OutputWidth: out_w,
+            OutputHeight: out_h,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+        };
+        let enumerator = unsafe { video_device.CreateVideoProcessorEnumerator(&content) }.ok()?;
+        let able = unsafe {
+            enumerator.cast::<ID3D11VideoProcessorEnumerator1>().ok()?.CheckVideoProcessorFormatConversion(
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                SCREEN_COLOURS,
+                DXGI_FORMAT_NV12,
+                VIDEO_COLOURS,
+            )
+        };
+        if !able.ok()?.as_bool() {
+            return None;
+        }
+        let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }.ok()?;
+        unsafe {
+            video_context.VideoProcessorSetStreamColorSpace1(&processor, 0, SCREEN_COLOURS);
+            video_context.VideoProcessorSetOutputColorSpace1(&processor, VIDEO_COLOURS);
+        }
+
+        let tex_desc = D3D11_TEXTURE2D_DESC {
+            Width: out_w,
+            Height: out_h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut nv12_tex: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&tex_desc, None, Some(&mut nv12_tex)) }.ok()?;
+        let nv12_tex = nv12_tex?;
+        let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
+        unsafe { video_device.CreateVideoProcessorOutputView(&nv12_tex, &enumerator, &ov_desc, Some(&mut out_view)) }
+            .ok()?;
+        let out_view = out_view?;
+        Some(Self { video_device, video_context, enumerator, processor, nv12_tex, out_view, in_size })
+    }
+
+    /// Fills `nv12_tex` with the picture in `src_tex`.
+    fn convert(&self, src_tex: &ID3D11Texture2D) -> windows::core::Result<()> {
+        let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 },
+            },
+        };
+        let mut in_view = None;
+        unsafe {
+            self.video_device.CreateVideoProcessorInputView(src_tex, &self.enumerator, &iv_desc, Some(&mut in_view))
+        }?;
+        let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: std::mem::ManuallyDrop::new(in_view),
+            ..Default::default()
+        }];
+        let blt = unsafe { self.video_context.VideoProcessorBlt(&self.processor, &self.out_view, 0, &streams) };
+        let _ = unsafe { std::mem::ManuallyDrop::take(&mut streams[0].pInputSurface) };
+        blt
+    }
 }
 
 /// Imports a D3D11 BGRA capture texture on the GPU, converts/scales it to NV12 via `ID3D11VideoProcessor`,
@@ -381,30 +428,8 @@ unsafe extern "C" fn mft_import_gpu_picture(raw: *mut Raw, pic: *const GpuPictur
     if ensure_d3d(state, src_tex, pic.width as u32, pic.height as u32).is_none() {
         return -1;
     }
-    let pipe = state.d3d.as_ref().unwrap();
-    let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-        FourCC: 0,
-        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-        Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-            Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 },
-        },
-    };
-    let mut in_view = None;
-    if unsafe {
-        pipe.video_device.CreateVideoProcessorInputView(src_tex, &pipe.enumerator, &iv_desc, Some(&mut in_view))
-    }
-    .is_err()
-    {
-        return -1;
-    }
-    let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
-        Enable: true.into(),
-        pInputSurface: std::mem::ManuallyDrop::new(in_view),
-        ..Default::default()
-    }];
-    let blt = unsafe { pipe.video_context.VideoProcessorBlt(&pipe.processor, &pipe.out_view, 0, &streams) };
-    let _ = unsafe { std::mem::ManuallyDrop::take(&mut streams[0].pInputSurface) };
-    if blt.is_err() {
+    let (_, pipe) = state.d3d.as_ref().unwrap();
+    if pipe.convert(src_tex).is_err() {
         return -1;
     }
     let Ok(buf) = (unsafe { MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &pipe.nv12_tex, 0, false) }) else {
@@ -685,5 +710,86 @@ unsafe extern "C" fn mft_close(raw: *mut Raw) {
     let state = unsafe { Box::from_raw(raw.cast::<MftRaw>()) };
     unsafe {
         let _ = state.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_USAGE_STAGING, D3D11CreateDevice,
+    };
+
+    use super::*;
+
+    /// The values are those of convert.rs's `known_colours`. Needs a GPU that converts video.
+    #[test]
+    fn the_gpu_makes_the_colours_the_cpu_makes() {
+        const SIDE: usize = 64;
+        let (mut device, mut context) = (None, None);
+        let (none, flags) = (HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT);
+        let opened = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                none,
+                flags,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        };
+        let size = (SIDE as u32, SIDE as u32);
+        let pipe = opened.ok().and_then(|()| D3dPipeline::new(device.as_ref()?, size, size, 60));
+        let Some(pipe) = pipe else {
+            println!("skipped: no GPU here converts video to these colours");
+            return;
+        };
+        let (device, context) = (device.unwrap(), context.unwrap());
+        for (bgra, expected) in [
+            ([255, 255, 255, 255], [255, 128, 128]),
+            ([0, 0, 0, 255], [0, 128, 128]),
+            ([0, 0, 255, 255], [54, 99, 255]),
+            ([255, 0, 0, 255], [18, 255, 116]),
+        ] {
+            let pixels: Vec<u8> = bgra.repeat(SIDE * SIDE);
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { pipe.nv12_tex.GetDesc(&mut desc) };
+            let screen = D3D11_TEXTURE2D_DESC { Format: DXGI_FORMAT_B8G8R8A8_UNORM, ..desc };
+            let data = D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixels.as_ptr().cast(),
+                SysMemPitch: (SIDE * 4) as u32,
+                SysMemSlicePitch: 0,
+            };
+            let (mut source, mut staging) = (None, None);
+            unsafe { device.CreateTexture2D(&screen, Some(&data), Some(&mut source)) }.unwrap();
+            pipe.convert(source.as_ref().unwrap()).unwrap();
+            let read = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..desc
+            };
+            unsafe { device.CreateTexture2D(&read, None, Some(&mut staging)) }.unwrap();
+            let staging: ID3D11Texture2D = staging.unwrap();
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            let made = unsafe {
+                context.CopyResource(&staging, &pipe.nv12_tex);
+                context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+                let (bytes, pitch) = (mapped.pData.cast::<u8>(), mapped.RowPitch as usize);
+                let middle = SIDE / 2;
+                let colour = bytes.add(pitch * (SIDE + middle / 2) + middle);
+                let made = [*bytes.add(pitch * middle + middle), *colour, *colour.add(1)];
+                context.Unmap(&staging, 0);
+                made
+            };
+            let near = made.iter().zip(expected).all(|(&made, expected)| i32::from(made).abs_diff(expected) <= 2);
+            assert!(near, "{bgra:?} became {made:?}, not {expected:?}");
+        }
+        println!("checked four colours");
     }
 }

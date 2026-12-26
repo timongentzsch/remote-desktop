@@ -7,17 +7,20 @@ use std::time::Duration;
 
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient,
-    IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eConsole, eRender,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eConsole, eRender,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::core::Owned;
 
 use crate::audio::{CHANNELS, RATE, Sound};
 use crate::capture::Shared;
 
 /// WAVE_FORMAT_PCM, integer samples.
 const PCM: u16 = 1;
-/// How much the loopback holds, in units of 100 ns, and how often it is emptied.
+/// How much the loopback holds, in units of 100 ns, and how often it is emptied where Windows does not say that
+/// there is more, as while nothing plays.
 const BUFFERED: i64 = 2_000_000;
 const LOOK: Duration = Duration::from_millis(10);
 
@@ -39,13 +42,17 @@ pub fn run(shared: Arc<Shared>, sound: &mut Sound) -> Result<(), String> {
         wBitsPerSample: 16,
         cbSize: 0,
     };
-    let flags =
-        AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+        | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFERED, 0, &format, None) }.map_err(failed)?;
+    let more = unsafe { Owned::new(CreateEventW(None, false, false, None).map_err(failed)?) };
+    unsafe { client.SetEventHandle(*more) }.map_err(failed)?;
     let capture: IAudioCaptureClient = unsafe { client.GetService() }.map_err(failed)?;
     unsafe { client.Start() }.map_err(failed)?;
     while !shared.stop.load(Ordering::Relaxed) {
-        std::thread::sleep(LOOK);
+        unsafe { WaitForSingleObject(*more, LOOK.as_millis() as u32) };
         while unsafe { capture.GetNextPacketSize() }.map_err(failed)? > 0 {
             let (mut data, mut frames, mut state) = (std::ptr::null_mut(), 0, 0);
             unsafe { capture.GetBuffer(&mut data, &mut frames, &mut state, None, None) }.map_err(failed)?;
